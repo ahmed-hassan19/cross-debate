@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   SECRET_PATTERNS, usage, nowIso, newEventId, readJsonIfExists, loadLaneConfig,
-  findScript, relaySupportsReadOnly, loadSession, splitPlan, runDir, headSha, porcelainStatus,
+  findScript, relaySupportsReadOnly, loadSession, splitPlan, runDir, headSha, porcelainStatus, laneDials,
 } from './common.mjs';
 
 export function diagnostic(text) {
@@ -127,7 +127,7 @@ export function resolveReviewOverride(cwd, laneName, { globalOnly = false, confi
   if (!relaySupportsReadOnly(relay)) throw usage(`reviewer ${entry.implementer} lacks a read-only relay`);
   const dials = entry.dials || entry;
   return { reviewer: { implementer: entry.implementer, lane: laneName, model: dials.model ?? null,
-    effort: dials.effort ?? dials.variant ?? null, source: entry.source }, relay };
+    effort: dials.effort ?? dials.variant ?? null, source: entry.source }, relay, dials: laneDials(dials) };
 }
 function runtimeModels(file, { from = null, to = null, transcript = false } = {}) {
   let contents;

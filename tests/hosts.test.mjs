@@ -70,16 +70,90 @@ test('cursor and opencode render a denied push in their own formats; the generat
   const oc = hooks.handleHook('opencode', 'tool.execute.before', { sessionID: 'ses_1', directory: repo, tool: 'bash', args: { command: 'git push origin main' } }, { home: HOME });
   assert.equal(oc.output.deny, true);
   assert.match(oc.output.reason, /approve-push/);
+  assert.equal(hooks.handleHook('opencode', 'tool.execute.before', { sessionID: 'ses_1', directory: repo, tool: 'shell', args: { command: 'git push origin main' } }, { home: HOME }).output.deny, true, 'OpenCode 2.x names the tool shell');
   assert.equal(hooks.handleHook('opencode', 'tool.execute.before', { sessionID: 'ses_1', directory: repo, tool: 'read', args: { filePath: 'x' } }, { home: HOME }).output, null);
   assert.equal(hooks.handleHook('cursor', 'beforeShellExecution', { conversation_id: 'c1', command: 'git status', cwd: repo }, { home: HOME }).output, null);
 
-  const pluginFile = path.join(SCRATCH, 'plugin', 'debate.mjs'); // Node 18 needs .mjs for ESM; OpenCode (Bun) loads the .js
-  fs.mkdirSync(path.dirname(pluginFile), { recursive: true });
-  fs.writeFileSync(pluginFile, setup.opencodePlugin(CLI));
-  const { DebateGitGate } = await import(pathToFileURL(pluginFile).href);
-  const gate = await DebateGitGate({ directory: repo });
-  await assert.rejects(gate['tool.execute.before']({ tool: 'bash', sessionID: 'ses_1', callID: 'c' }, { args: { command: 'git push origin main' } }), /unsupported push command/);
-  await gate['tool.execute.before']({ tool: 'bash', sessionID: 'ses_1', callID: 'c' }, { args: { command: 'git status' } });
+  const gate1 = await (await opencodePluginModule('plugin-v1', 1)).DebateGitGate({ directory: repo });
+  await assert.rejects(gate1['tool.execute.before']({ tool: 'bash', sessionID: 'ses_1', callID: 'c' }, { args: { command: 'git push origin main' } }), /unsupported push command/);
+  await gate1['tool.execute.before']({ tool: 'bash', sessionID: 'ses_1', callID: 'c' }, { args: { command: 'git status' } });
+
+  const shell2 = await opencode2Shell('plugin-v2', repo);
+  for (const tool of ['shell', 'bash']) assert.throws(() => shell2({ tool, sessionID: 'ses_1', command: 'git push origin main', cwd: repo }), /unsupported push command/);
+  shell2({ tool: 'shell', sessionID: 'ses_1', command: 'git status', cwd: repo });
+});
+
+test('the OpenCode 2.x plugin gates the directory a shell command runs in, not the plugin directory', async () => {
+  const optedOut = enrolledRepo('gate-opted-out');
+  assert.equal(spawnSync('git', ['config', 'debate.enabled', 'false'], { cwd: optedOut }).status, 0);
+  const gated = enrolledRepo('gate-target');
+  const shell2 = await opencode2Shell('plugin-v2-cd', optedOut);
+  shell2({ tool: 'shell', sessionID: 'ses_cd', command: 'git push origin main', cwd: optedOut });
+  assert.throws(() => shell2({ tool: 'shell', sessionID: 'ses_cd', command: 'git push origin main', cwd: gated }), /unsupported push command/, 'after a cd into a gated repository');
+  for (const cwd of ['.', path.relative(optedOut, gated)]) {
+    for (const command of ['git push origin main', 'git commit -m candidate']) {
+      assert.throws(() => shell2({ tool: 'shell', sessionID: 'ses_cd', command, cwd }), /directory this Git command would run in is unknown/, `${command} in relative cwd ${cwd}`);
+    }
+    shell2({ tool: 'shell', sessionID: 'ses_cd', command: 'git status', cwd });
+  }
+});
+
+test('the OpenCode 2.x plugin never lets overlapping identical commands borrow or lose a session', async () => {
+  const repo = enrolledRepo('gate-overlap');
+  assert.equal(run(['code', 'begin', '--seat', 'opencode', '--session', 'overlap-owner', '--cwd', repo]).status, 0);
+  const { tool, after, shell } = await opencode2Hooks('plugin-v2-overlap', repo);
+  const call = (sessionID) => tool({ tool: 'shell', sessionID, input: { command: 'git commit -m candidate' } });
+  const start = () => shell({ command: 'git commit -m candidate', cwd: repo, timeout: 0, shell: '/bin/sh', env: {} });
+  call('overlap-owner'); call('overlap-owner');
+  start(); start();
+  call('overlap-owner'); call('overlap-foreign');
+  assert.throws(start, /opencode-unattributed/, 'two sessions queued the same command');
+  assert.throws(start, /overlap-foreign/);
+  assert.throws(start, /opencode-unattributed/, 'nothing queued');
+  call('overlap-owner');
+  after({ tool: 'shell', sessionID: 'overlap-owner', input: { command: 'git commit -m candidate' }, status: 'error' });
+  assert.throws(start, /opencode-unattributed/, 'a tool call that ended without starting its shell leaves nothing to inherit');
+});
+
+test('the OpenCode 2.x plugin reports the bash tool so cross-debate 0.5.6 and earlier still gate it', async () => {
+  const record = path.join(SCRATCH, 'payload-v2.json'), fakeCli = path.join(SCRATCH, 'fake-hook-cli.mjs');
+  fs.writeFileSync(fakeCli, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(record)}, fs.readFileSync(0, 'utf8')); process.stdout.write('{}');\n`);
+  const file = path.join(SCRATCH, 'plugin', 'plugin-v2-payload.mjs');
+  fs.writeFileSync(file, setup.opencodePlugin(fakeCli, 2));
+  const registered = {};
+  const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
+  await (await import(pathToFileURL(file).href)).default.setup({ location: { directory: SCRATCH }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') } });
+  registered['tool.execute.before']({ tool: 'shell', sessionID: 'ses_payload', input: { command: 'git status' } });
+  registered['shell.create.before']({ command: 'git status', cwd: SCRATCH, timeout: 0, shell: '/bin/sh', env: {} });
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { sessionID: 'ses_payload', directory: SCRATCH, cwdUnknown: false, tool: 'bash', args: { command: 'git status' } });
+});
+
+// Node 18 needs .mjs for ESM; OpenCode (Bun) loads the .js
+async function opencodePluginModule(name, major) {
+  const file = path.join(SCRATCH, 'plugin', `${name}.mjs`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, setup.opencodePlugin(CLI, major));
+  return import(pathToFileURL(file).href);
+}
+/** Load the 2.x plugin against a minimal ctx and return its tool and shell hooks. */
+async function opencode2Hooks(name, directory) {
+  const registered = {};
+  const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
+  await (await opencodePluginModule(name, 2)).default.setup({ location: { directory }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') } });
+  return { tool: registered['tool.execute.before'], after: registered['tool.execute.after'], shell: registered['shell.create.before'] };
+}
+/** The returned call runs one shell tool call through both hooks; without tool, only the shell hook runs. */
+async function opencode2Shell(name, directory) {
+  const hooks2 = await opencode2Hooks(name, directory);
+  return ({ tool, sessionID, command, cwd }) => {
+    if (tool) hooks2.tool({ tool, sessionID, input: { command } });
+    hooks2.shell({ command, cwd, timeout: 0, shell: '/bin/sh', env: {} });
+  };
+}
+
+test('the OpenCode plugin shape follows the installed major version and defaults to 2.x when unknown', () => {
+  assert.equal(setup.opencodePluginMajor(setup.opencodePlugin(CLI, 1)), 1);
+  for (const major of [2, 3, null]) assert.equal(setup.opencodePluginMajor(setup.opencodePlugin(CLI, major)), 2, String(major));
 });
 
 test('unmapped events pass through for every host, and an unknown agent is a usage error', () => {
@@ -529,7 +603,11 @@ async function init(clis, ask, { runner = () => 0, home, xdg } = {}) {
   process.env.PATH = binWith(clis);
   const write = process.stdout.write;
   let text = '';
-  process.stdout.write = (chunk) => { text += chunk; return true; };
+  // The test runner reports results as Buffers on this same stream; swallowing them hides other tests' results.
+  process.stdout.write = (chunk, ...rest) => {
+    if (typeof chunk !== 'string') return write.call(process.stdout, chunk, ...rest);
+    text += chunk; return true;
+  };
   try {
     await setup.runInit({ ask, runner });
   } finally {
@@ -721,10 +799,11 @@ test('native subagent shell calls use their supplied ID while other subagent eve
 test('generated OpenCode plugin forwards native identity for active-candidate commits', async () => {
   const repo = enrolledRepo('native-plugin');
   assert.equal(run(['code', 'begin', '--seat', 'opencode', '--session', 'native-plugin-owner', '--cwd', repo]).status, 0);
-  const pluginFile = path.join(SCRATCH, 'native-plugin.mjs');
-  fs.writeFileSync(pluginFile, setup.opencodePlugin(CLI));
-  const { DebateGitGate } = await import(pathToFileURL(pluginFile).href);
-  const gate = await DebateGitGate({ directory: repo });
+  const gate = await (await opencodePluginModule('native-plugin-v1', 1)).DebateGitGate({ directory: repo });
   await gate['tool.execute.before']({ tool: 'bash', sessionID: 'native-plugin-owner' }, { args: { command: 'git commit -m candidate' } });
   await assert.rejects(gate['tool.execute.before']({ tool: 'bash', sessionID: 'native-plugin-foreign' }, { args: { command: 'git commit -m candidate' } }), /native-plugin-foreign/);
+  const shell2 = await opencode2Shell('native-plugin-v2', repo);
+  shell2({ tool: 'shell', sessionID: 'native-plugin-owner', command: 'git commit -m candidate', cwd: repo });
+  assert.throws(() => shell2({ tool: 'shell', sessionID: 'native-plugin-foreign', command: 'git commit -m candidate', cwd: repo }), /native-plugin-foreign/);
+  assert.throws(() => shell2({ sessionID: null, command: 'git commit -m candidate', cwd: repo }), /opencode-unattributed/, 'a shell with no shell tool call fails closed');
 });

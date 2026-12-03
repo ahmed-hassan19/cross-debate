@@ -8,7 +8,7 @@ import path from 'node:path';
 import {
   SESSION_RE, SHELLS, SKILL_DIR, usage, nowIso, log, newEventId, debateHome, ensureHome, automationOff, readStdin, cliCommand,
   loadRun, loadSession, updateSession, loadLedger, updateLedger, auditEvent, sessionKey, ownsCandidate, repoIdentity, headSha, emptyTreeSha, branchOf,
-  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, planPathFromTranscript, extractProposedPlan, gitGateDecision, isPidAlive,
+  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, planPathFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, isPidAlive,
   repositoryScope, worktreeRoots, gitCommonDir, treeOf, remoteContains, git, appendAuditRow,
 } from './lib/common.mjs';
 import { checkReceipt } from './plan.mjs';
@@ -66,9 +66,10 @@ export const HOSTS = {
     render: denyOnly(text => ({ permission: 'deny', user_message: text, agent_message: text })),
   },
   // Experimental: the Git commit/push gate only. The generated plugin forwards { sessionID, directory, tool, args } and throws on deny.
+  // OpenCode 1.x names its shell tool bash; 2.x names it shell. cwdUnknown: the 2.x plugin could not resolve the shell's directory.
   opencode: {
     events: { 'tool.execute.before': 'PreToolUse' }, planGate: null, remindAlways: false,
-    parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: null, tool: p.tool === 'bash' ? 'shell' : null, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: false, stopHookActive: false, lastMessage: null }),
+    parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: false, stopHookActive: false, lastMessage: null }),
     render: denyOnly(text => ({ deny: true, reason: text })),
   },
 };
@@ -152,6 +153,9 @@ function onPreToolUse(ctx) {
   if (host.planGate === 'tool' && input.tool === 'exit_plan') return repositoryScope(cwd, { home, ...gitOpts }).effective ? exitPlanGate(ctx) : { output: null, note: 'outside automatic scope' };
   if (input.tool !== 'shell') return { output: null, note: 'not a shell tool' };
   if (!input.command) return { output: null, note: 'no command' };
+  if (input.cwdUnknown && analyzeCommand(input.command).mutations.length) {
+    return { output: deny('debate-code: the directory this Git command would run in is unknown: OpenCode resolves a relative workdir against the session\'s current directory, which the gate cannot see. Pass an absolute workdir.'), note: 'denied: unknown directory' };
+  }
   const decision = gitGateDecision({ command: input.command, cwd: input.toolCwd || cwd, home, caller: { seat, sessionId }, gitOpts });
   if (decision.decision === 'deny') return { output: deny(decision.reason), note: 'denied' };
   return { output: null, note: decision.approvalId ? `push permitted under approval ${decision.approvalId}` : 'pass' };
