@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   SECRET_PATTERNS, usage, nowIso, newEventId, readJsonIfExists, loadLaneConfig,
-  findScript, relaySupportsReadOnly, loadSession, splitPlan, runDir, headSha, porcelainStatus, laneDials,
+  findScript, relaySupportsReadOnly, loadSession, splitPlan, runDir, headSha, porcelainStatus, laneDials, isolationHint,
 } from './common.mjs';
 
 export function diagnostic(text) {
@@ -25,7 +25,7 @@ export function failureDetails(result = {}, failure = 'internal', error = '', st
   }
   const resetLine = raw.split('\n').find(line => /\bresets?\b|retry.after/i.test(line));
   return { failureClass, stage, status: result.status ?? null, error: diagnostic(result.error || error),
-    finalMessage: diagnostic(result.finalMessage), stderrTail: diagnostic(result.stderrTail), resetHint: failureClass === 'sandbox_denied' ? 'reviewer permission was denied; external_directory can block reads too; allow only the required trusted paths while preserving read-only permissions' : resetLine ? diagnostic(resetLine) : null };
+    finalMessage: diagnostic(result.finalMessage), stderrTail: diagnostic(result.stderrTail), resetHint: failureClass === 'sandbox_denied' ? 'reviewer permission was denied; external_directory can block reads too; allow only the required trusted paths while preserving read-only permissions' : isolationHint(result) ?? (resetLine ? diagnostic(resetLine) : null) };
 }
 export function failReviewAttempt(run, round, attempt, failure, error, result = null) {
   attempt.status = 'failed';

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin } from '../skills/cross-debate/scripts/setup.mjs';
+import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin, lanesCommand } from '../skills/cross-debate/scripts/setup.mjs';
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
@@ -205,4 +205,85 @@ test('doctor warns when the OpenCode plugin shape does not match the installed O
     assert.match(result.stdout, /✓ hooks opencode: definition marker found/);
     assert.equal(shapeRow.test(result.stdout), warned, `${version} with a ${shape}.x plugin:\n${result.stdout}`);
   }
+});
+
+test('doctor checks that each OpenCode lane model reaches an isolated reviewer keeping the configured plugins', () => {
+  // The fake lists plug/model-a only when an isolated config root carries provider.js, as a provider plugin would.
+  const provider = path.join(home, '.config/opencode/plugins/provider.js');
+  write(provider, 'export default { id: "provider" };\n');
+  write(path.join(home, 'bin/opencode'), `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+if (process.argv.includes('--version')) { console.log(process.env.FAKE_VERSION); process.exit(0); }
+if (process.argv[2] !== 'models' || !process.argv.includes('--standalone') || process.env.OPENCODE_DISABLE_PROJECT_CONFIG !== '1') process.exit(3);
+console.log('openai/gpt-test');
+if (fs.existsSync(path.join(process.env.OPENCODE_CONFIG_DIR, 'plugins', 'provider.js'))) console.log('plug/model-a');
+`);
+  fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
+  fs.symlinkSync(process.execPath, path.join(home, 'bin/node'));
+  const lanes = fleet('claude').lanes;
+  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'review-debate': { implementer: 'opencode', model: 'plug/model-a' } } }));
+  const settings = path.join(process.env.DEBATE_HOME, 'settings.json');
+  const run = (version) => { process.env.FAKE_VERSION = version; return doctor('--agent', 'claude').stdout; };
+
+  let out = run('opencode v2.4.4');
+  assert.match(out, /✓ opencode isolation: reviewers run on a private server keeping no plugins/);
+  assert.match(out, new RegExp(`✗ isolated plug/model-a: not available to an isolated reviewer\\. If a plugin defines its provider, keep it; your plugins: ${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  write(settings, JSON.stringify({ opencodeKeepPlugins: [provider] }));
+  out = run('opencode v2.4.4');
+  assert.match(out, new RegExp(`✓ opencode isolation: reviewers run on a private server keeping ${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.doesNotMatch(out, /isolated plug\/model-a/);
+
+  // A #variant suffix is not part of the listed ID; a model only the optional judge uses warns instead of failing.
+  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'review-debate': { implementer: 'opencode', model: 'plug/model-a#high' },
+    'plan-judge': { implementer: 'opencode', model: 'other/judge' } } }));
+  const result = (process.env.FAKE_VERSION = 'opencode v2.4.4', doctor('--agent', 'claude'));
+  assert.doesNotMatch(result.stdout, /isolated plug\/model-a/);
+  assert.match(result.stdout, /! isolated other\/judge: not available to an isolated reviewer/);
+  assert.equal(result.status, 0, result.stdout);
+  // With only the optional judge on OpenCode, a broken kept-plugin path warns instead of failing doctor.
+  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'plan-judge': { implementer: 'opencode', model: 'plug/model-a' } } }));
+  write(settings, JSON.stringify({ opencodeKeepPlugins: [path.join(home, 'deleted.js')] }));
+  const judgeOnly = doctor('--agent', 'claude');
+  assert.match(judgeOnly.stdout, /! opencode isolation: .*deleted\.js/);
+  assert.equal(judgeOnly.status, 0, judgeOnly.stdout);
+  write(settings, JSON.stringify({ opencodeKeepPlugins: [provider] }));
+  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'review-debate': { implementer: 'opencode', model: 'plug/model-a' } } }));
+
+  // A hand-edited list the relay would refuse fails doctor even when the remaining plugin lists the model.
+  const twin = path.join(home, 'twin', path.basename(provider));
+  write(twin, fs.readFileSync(provider, 'utf8'));
+  for (const [keep, error] of [[[provider, twin], /two kept plugins are called/], [[path.basename(provider)], /needs an absolute path/]]) {
+    write(settings, JSON.stringify({ opencodeKeepPlugins: keep }));
+    const bad = (process.env.FAKE_VERSION = 'opencode v2.4.4', doctor('--agent', 'claude'));
+    assert.match(bad.stdout, new RegExp(`✗ opencode isolation: .*${error.source}.*refuse to start`));
+    assert.notEqual(bad.status, 0, bad.stdout);
+  }
+  write(settings, JSON.stringify({ opencodeKeepPlugins: [provider] }));
+
+  assert.match(run('1.17.13'), /! opencode isolation: not isolated: opencode 1 has no private server/);
+  write(settings, '{ not json');
+  assert.match(run('opencode v2.4.4'), /✗ opencode isolation: .*settings\.json is not valid JSON/);
+});
+
+test('setup lanes --opencode-keep-plugin saves absolute plugin paths and keeps other settings', async () => {
+  const settings = path.join(process.env.DEBATE_HOME, 'settings.json');
+  write(settings, JSON.stringify({ other: true }));
+  const plugin = path.join(home, 'plugins/provider.js');
+  write(plugin, 'export default {};\n');
+  const cwd = process.cwd();
+  process.chdir(home);
+  try {
+    await lanesCommand({ opencodeKeepPlugin: ['plugins/provider.js'], write: true }, () => 'y');
+  } finally { process.chdir(cwd); }
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')), { other: true, opencodeKeepPlugins: [plugin] });
+
+  write(path.join(home, 'plugins/provider.mjs'), '');
+  write(path.join(home, 'other/Provider.js'), '');
+  for (const [paths, error] of [[[path.join(home, 'plugins/provider.mjs')], /must be a \.js or \.ts file/],
+    [[path.join(home, 'plugins/missing.js')], /not a readable regular file/],
+    [[plugin, path.join(home, 'other/Provider.js')], /two kept plugins are called Provider\.js/]]) {
+    await assert.rejects(lanesCommand({ opencodeKeepPlugin: paths, write: true }, () => 'y'), error);
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')).opencodeKeepPlugins, [plugin], 'a rejected list writes nothing');
 });

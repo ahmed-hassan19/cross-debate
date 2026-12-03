@@ -177,6 +177,18 @@ checkout quarantine and standards supplied from the base commit. Plan reviews us
 without quarantine; put required project guidance in the review input. An explicit `DELEGATE_SKILLS_DIR`
 override must provide a Codex relay supporting `--no-project-doc`.
 
+### OpenCode isolation
+
+Every OpenCode 2.x reviewer launch (plan, judge and code reviews) passes the relay's `--isolated`, which runs a
+private server with an empty config root. A provider defined by a plugin (for example `agent-platform`) disappears
+with the rest, so keep its plugin: `setup lanes --opencode-keep-plugin <path> --write` saves the list in
+`<DEBATE_HOME>/settings.json` as `opencodeKeepPlugins`, and the relay copies each file into the isolated root.
+Only readable `.js` and `.ts` files load, each copied on its own, so a plugin that imports sibling files will not
+load. `setup doctor` lists the models an isolated server reaches with those plugins (`opencode models
+--standalone`, no reviewer launch) and fails each OpenCode lane whose model is missing, or a saved list the relay
+would refuse. On 1.x, where `--isolated` is unavailable, doctor warns that reviewers are not isolated. When
+`opencode --version` cannot be read, reviewers still ask for isolation; the relay probes again and refuses it on 1.x.
+
 Review child processes set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` so Claude reviewers do not add advisor calls
 inside a cross-debate pass. This covers plan reviews, judges, and code/PR reviews, including retries. The
 parent process and saved Claude advisor preference are unchanged.

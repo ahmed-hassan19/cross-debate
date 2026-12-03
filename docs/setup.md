@@ -69,7 +69,8 @@ writable_roots = ["/absolute/path/to/your-home/.local/share/debate"]
 ```
 
 Preview individual settings with `node "$D" setup lanes` or `node "$D" setup hooks --agent claude`.
-Add `--write` only in your own terminal. OpenCode lanes require `--opencode-model provider/model`.
+Add `--write` only in your own terminal. OpenCode lanes require `--opencode-model provider/model`. On OpenCode 2.x,
+reviewers run isolated; if a plugin defines a lane's provider, keep it with `--opencode-keep-plugin /path/to/plugin.js`.
 Restart; in Codex, run `/hooks` and trust the cross-debate hooks; then follow [your first review](../README.md#your-first-review).
 
 The manual wizard also offers optional [ponytail](https://github.com/DietrichGebert/ponytail) complexity
