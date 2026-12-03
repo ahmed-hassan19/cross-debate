@@ -37,11 +37,6 @@ else {
 }
 `, { mode: 0o755 });
 const model = 'cloudflare/@cf/meta/llama';
-const configDir = path.join(process.env.XDG_CONFIG_HOME, 'delegate-skills');
-fs.mkdirSync(configDir, { recursive: true });
-fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1',
-  lanes: { reviewer: { implementer: 'opencode', model, variant: 'high' },
-    'codex-reviewer': { implementer: 'codex', model: 'review-model', effort: 'high' } } }));
 
 for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
   test(`bundled Codex: ${shape} suppresses project docs and stays read-only`, () => {
@@ -61,10 +56,9 @@ for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
     } else {
       const briefPath = path.join(dir, 'brief.md');
       fs.writeFileSync(briefPath, 'Review only.');
-      const extraArgs = shape === 'judge' ? ['--model', 'judge-model', '--effort', 'medium']
-        : shape === 'resume' ? ['--session', 'thread-test'] : [];
-      const response = runRelay({ implementer: 'codex', lane: 'codex-reviewer', briefPath, cwd: repo, outDir,
-        timeout: '10s', extraArgs });
+      const dials = shape === 'judge' ? { model: 'judge-model', effort: 'medium' } : { model: 'review-model', effort: 'high' };
+      const response = runRelay({ implementer: 'codex', dials, briefPath, cwd: repo, outDir,
+        timeout: '10s', extraArgs: shape === 'resume' ? ['--session', 'thread-test'] : [] });
       assert.equal(response.exitCode, 0, response.stderrTail);
       result = response.result;
     }
@@ -113,8 +107,7 @@ for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge'
     } else {
       const briefPath = path.join(dir, 'brief.md');
       fs.writeFileSync(briefPath, 'Review only.');
-      const response = runRelay({ implementer: 'opencode', lane: 'reviewer', briefPath, cwd: repo, outDir,
-        timeout: '10s', extraArgs: shape === 'judge' ? ['--model', model, '--variant', variant] : [] });
+      const response = runRelay({ implementer: 'opencode', dials: { model, variant }, briefPath, cwd: repo, outDir, timeout: '10s' });
       assert.equal(response.exitCode, 0, response.stderrTail);
       result = response.result;
     }

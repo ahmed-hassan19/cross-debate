@@ -289,6 +289,24 @@ test('custom reviewers validate model input and persist models and reasoning eff
   assert.ok(texts.includes('Plan review · Challenger effort: low, medium, high, xhigh, max, or ultracode (medium or high recommended; Enter for the CLI default)'));
 });
 
+test('the installer and setup lanes --write keep an existing agents map unchanged', async () => {
+  const agents = { claude: { lanes: { 'plan-main': { implementer: 'codex', model: 'agent-main', effort: 'high' } } }, 'cursor-1': { lanes: { docs: { implementer: 'claude' } } } };
+  const agentsText = () => JSON.stringify(json(config).agents);
+  write(config, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { docs: fleet.lanes.docs }, agents }, null, 2));
+  const selections = ['custom', 'codex', 'other', 'claude', 'other', 'same'], answers = ['example-codex', 'high', 'example-claude', 'medium'];
+  const ui = { intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, multiselect: async () => ['codex'],
+    select: async () => selections.shift(), confirm: async () => true, text: async () => answers.shift(), cancel: message => assert.fail(message) };
+  assert.equal(await install(ui, home), 0);
+  assert.equal(json(config).lanes['plan-main'].model, 'example-claude');
+  assert.equal(agentsText(), JSON.stringify(agents));
+
+  const doc = json(config); delete doc.lanes['review-main']; write(config, JSON.stringify(doc, null, 2));
+  const { lanesCommand } = await import('../skills/cross-debate/scripts/setup.mjs');
+  await lanesCommand({ write: true }, () => 'y');
+  assert.ok(json(config).lanes['review-main'], 'setup lanes added the missing lane');
+  assert.equal(agentsText(), JSON.stringify(agents));
+});
+
 test('custom code reviewers can differ from plan reviewers', async () => {
   const selections = ['custom', 'codex', 'other', 'claude', 'other', 'separate', 'codex', 'other', 'claude', 'other'];
   const answers = ['plan-codex', 'high', 'plan-claude', 'high', 'code-codex', 'low', 'code-claude', 'medium'];

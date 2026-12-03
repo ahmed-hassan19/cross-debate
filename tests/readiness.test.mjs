@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { reviewerReadiness, hookEntries, mergeHooks } from '../skills/cross-debate/scripts/setup.mjs';
+import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin } from '../skills/cross-debate/scripts/setup.mjs';
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
@@ -193,4 +193,16 @@ test('optional judge uses shared lane precedence and project trust', async () =>
   project({ 'plan-judge': { implementer: 'claude', model: 'project-model' } }, { trust: true });
   ready = await reviewerReadiness(repo);
   assert.equal(ready.optionalChecks[0].ok, true); assert.equal(ready.optionalChecks[0].entry.model, 'project-model');
+});
+
+test('doctor warns when the OpenCode plugin shape does not match the installed OpenCode major version', () => {
+  const plugin = path.join(home, '.config/opencode/plugins/debate.js');
+  const shapeRow = /! opencode plugin shape: .*uses the OpenCode (\d)\.x plugin API but opencode (\d)\.x is installed/;
+  for (const [version, shape, warned] of [['opencode v2.4.4', 1, true], ['opencode v2.4.4', 2, false], ['1.17.13', 2, true], ['1.17.13', 1, false]]) {
+    write(path.join(home, 'bin/opencode'), `#!/bin/sh\necho '${version}'\n`); fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
+    write(plugin, opencodePlugin(cli, shape));
+    const result = doctor('--agent', 'opencode');
+    assert.match(result.stdout, /✓ hooks opencode: definition marker found/);
+    assert.equal(shapeRow.test(result.stdout), warned, `${version} with a ${shape}.x plugin:\n${result.stdout}`);
+  }
 });

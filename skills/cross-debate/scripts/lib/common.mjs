@@ -976,6 +976,16 @@ export function loadLaneConfig(cwd) {
   if (r.error || r.status !== 0) throw new Error((r.stderr || 'lane config load failed').trim());
   return JSON.parse(r.stdout);
 }
+let opencodeMajorProbe;
+/** Major version of the opencode on PATH, or null when `opencode --version` cannot be read. Probed once per process. */
+export function opencodeMajor() {
+  if (opencodeMajorProbe === undefined) {
+    const r = spawnSync('opencode', ['--version'], { encoding: 'utf8', timeout: 60_000 });
+    const match = /(\d+)\.\d+\.\d+/.exec(r.stdout || '');
+    opencodeMajorProbe = match ? Number(match[1]) : null;
+  }
+  return opencodeMajorProbe;
+}
 const readOnlyProbe = new Map();
 export function relaySupportsReadOnly(relayPath) {
   if (!readOnlyProbe.has(relayPath)) {
@@ -984,9 +994,19 @@ export function relaySupportsReadOnly(relayPath) {
   }
   return readOnlyProbe.get(relayPath);
 }
-function relayArgs({ implementer, lane, briefPath, cwd, outDir, timeout, extraArgs = [] }) {
+/** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
+export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant', provider: '--provider' };
+export function laneDials(entry) {
+  return Object.fromEntries(Object.keys(DIAL_FLAGS).filter(field => entry?.[field] !== undefined).map(field => [field, entry[field]]));
+}
+export function dialArgs(dials = {}) {
+  return Object.entries(dials).flatMap(([field, value]) => [DIAL_FLAGS[field], String(value)]);
+}
+// Dials are passed resolved, never --lane: the relay would resolve the lane again with its own rules
+// (lane.mjs refuses a shared lane an agents fleet overrides) and could disagree with this preflight.
+function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [] }) {
   const relay = findScript(`${implementer}-delegate`, 'relay.mjs');
-  return [relay, '--brief', briefPath, '--cd', cwd, '--lane', lane, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...extraArgs];
+  return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...extraArgs];
 }
 /** Run one relay read-only. Returns { result, seconds, exitCode } where result is result.json or null. */
 export function runRelay(options) {

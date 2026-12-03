@@ -106,6 +106,44 @@ fs.writeFileSync(path.join(get('--out-dir'), 'result.json'), JSON.stringify({sta
   call('verdict', '--run', id, '--round', '1', '--plan', path.join(root, 'plan.md'), '--verdicts', path.join(root, 'verdict.json'));
   assert.equal(call('finish', '--run', id).outcome, 'completed');
 });
+test('an agents fleet overriding shared plan lanes leaves plan, judge, readiness and doctor on the shared dials', async () => {
+  const shared = { 'plan-main': { implementer: 'codex', model: 'shared-main', effort: 'high' }, 'plan-debate': { implementer: 'claude', model: 'shared-debate', effort: 'low' }, 'plan-judge': { implementer: 'opencode', model: 'stub/model', variant: 'high' } };
+  write(file, { version: 'delegate-fleet.v1', lanes: shared, agents: { claude: { lanes: { 'plan-main': { implementer: 'codex', model: 'agent-main' }, 'plan-judge': { implementer: 'opencode', model: 'agent/model' } } } } });
+  for (const who of ['codex', 'claude']) { write(path.join(root, 'bin', who), '#!/bin/sh\nexit 99\n'); fs.chmodSync(path.join(root, 'bin', who), 0o755); }
+  const override = path.join(root, 'delegates');
+  for (const who of ['codex', 'claude', 'opencode']) write(path.join(override, `${who}-delegate/scripts/relay.mjs`), `import fs from 'node:fs'; import path from 'node:path';
+const args = process.argv.slice(2), get = name => args[args.indexOf(name) + 1];
+if (args.includes('--help')) { console.log('--read-only'); process.exit(0); }
+const judging = fs.readFileSync(get('--brief'), 'utf8').includes('DISPUTES AND OPPOSING POSITIONS');
+fs.writeFileSync(path.join(${JSON.stringify(root)}, 'argv-${who}' + (judging ? '-judge' : '') + '.json'), JSON.stringify(args));
+fs.writeFileSync(path.join(get('--out-dir'), 'result.json'), JSON.stringify({status:'completed', model:get('--model'), cost:0.01, readOnlyViolation:false, finalMessage:JSON.stringify(judging ? ${JSON.stringify(report())} : ${JSON.stringify(review(1))})}));
+`);
+  process.env.DELEGATE_SKILLS_DIR = override;
+  const argv = name => JSON.parse(fs.readFileSync(path.join(root, `argv-${name}.json`), 'utf8'));
+  const dialsOf = args => ({ lane: args.includes('--lane'), model: args[args.indexOf('--model') + 1], effort: args.includes('--effort') ? args[args.indexOf('--effort') + 1] : undefined, variant: args.includes('--variant') ? args[args.indexOf('--variant') + 1] : undefined });
+
+  const id = common.createRun(home, plan.newPlanRun({ seat: 'codex', sessionId: 'test', cwd, sourcePath: null, origin: 'stdin', timeout: '2m' })).runId;
+  const preflight = plan.planPreflight('codex', cwd); assert.equal(preflight.ok, true, preflight.reason);
+  plan.startRound(home, id, body); plan.startAttempt(home, id, preflight.reviewers);
+  await plan.runAttempt(home, id, 1, 1);
+  assert.equal(get(id).status, 'awaiting_verdict');
+  assert.deepEqual(dialsOf(argv('codex')), { lane: false, model: 'shared-main', effort: 'high', variant: undefined });
+  assert.deepEqual(dialsOf(argv('claude')), { lane: false, model: 'shared-debate', effort: 'low', variant: undefined });
+
+  const cli = path.resolve('skills/cross-debate/scripts/debate.mjs'), disputes = path.join(root, 'disputes.json'); write(disputes, payload());
+  const call = (...args) => { const r = spawnSync(process.execPath, [cli, 'plan', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
+  call('judge', '--run', id, '--disputes', disputes, '--detach');
+  assert.equal(call('wait', '--run', id, '--max-wait', '5s').runStatus, 'awaiting_verdict');
+  assert.deepEqual(dialsOf(argv('opencode-judge')), { lane: false, model: 'stub/model', effort: undefined, variant: 'high' });
+
+  const { reviewerReadiness } = await import('../skills/cross-debate/scripts/setup.mjs');
+  const ready = await reviewerReadiness(cwd, { seats: ['codex'] });
+  assert.equal(ready.checks.find(c => c.lane === 'plan-main').entry.model, 'shared-main');
+  assert.equal(ready.optionalChecks[0].entry.model, 'stub/model');
+  const doctor = spawnSync(process.execPath, [cli, 'setup', 'doctor', '--cwd', cwd, '--agent', 'codex'], { encoding: 'utf8' });
+  assert.match(doctor.stdout, /lane plan-main: codex shared-main effort=high/);
+  assert.match(doctor.stdout, /optional lane plan-judge: opencode stub\/model/);
+});
 test('failed preflight during recovery preserves the saved request and free resume authorization', () => {
   const id = ready(); judge.prepareJudge(home, id, { payload: payload() }); ingest(id, {}, { status: 'failed', error: '429 rate limit' }); fleet(null);
   judge.prepareJudge(home, id, { resume: true, seat: 'codex', session: 'test', reason: 'user authorized: provider recovered' });

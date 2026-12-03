@@ -108,7 +108,7 @@ export function planPreflight(seat, cwd, override = null) {
     try {
       const lane = i === 0 && override ? override : lanes[i];
       const selected = resolveReviewOverride(cwd, lane);
-      reviewers.push({ ...selected.reviewer, role });
+      reviewers.push({ ...selected.reviewer, role, dials: selected.dials });
     } catch (e) {
       return { ok: false, reason: `${role} reviewer preflight: ${e.message}` };
     }
@@ -449,7 +449,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
         fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
         if (stage) entry.staging = fs.mkdtempSync(path.join(stageParent, 'debate-plan-relay-'));
         const extraArgs = reviewer.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
-        entry.options = { implementer: reviewer.implementer, lane: reviewer.lane, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs };
+        entry.options = { implementer: reviewer.implementer, dials: reviewer.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs };
       } catch (error) { entry.launchError = error.message; }
       return entry;
     });

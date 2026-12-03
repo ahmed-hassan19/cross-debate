@@ -3,12 +3,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './shell.mjs';
-import { findScript, loadLaneConfig, relaySupportsReadOnly, childEnv, cliCommand, extractJson as extractJsonDocument } from './common.mjs';
+import { findScript, loadLaneConfig, relaySupportsReadOnly, childEnv, cliCommand, laneDials, dialArgs, extractJson as extractJsonDocument } from './common.mjs';
 
 // ---------- lanes ----------
-
-/** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
-const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant', provider: '--provider' };
 
 /**
  * These project controls supplement checkout quarantine. Claude's also skips the user's CLAUDE.md;
@@ -35,8 +32,7 @@ export function resolveRole(role, { explicit, lane, cwd }) {
   if (entry.source === 'project' && !config.projectTrusted) {
     throw new Error(`lane "${lane}" comes from an untrusted project config; trust it with delegate-setup or use a global lane`);
   }
-  const dials = Object.fromEntries(Object.entries(DIAL_FLAGS).filter(([field]) => entry[field] !== undefined).map(([field]) => [field, entry[field]]));
-  return { implementer: entry.implementer, lane, dials };
+  return { implementer: entry.implementer, lane, dials: laneDials(entry) };
 }
 
 // ---------- dispatch ----------
@@ -59,7 +55,7 @@ export function dispatch({ role, who, brief, cwd, outDir, timeout }) {
   fs.writeFileSync(briefPath, brief);
 
   const args = [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', dir, '--timeout', timeout];
-  for (const [field, value] of Object.entries(who.dials || {})) args.push(DIAL_FLAGS[field], String(value));
+  args.push(...dialArgs(who.dials));
   if (who.implementer === 'codex') args.push('--ignore-user-config', '--no-project-doc');
 
   log(`${role}: ${who.implementer}${who.lane ? ` (lane ${who.lane})` : ''} …`);

@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   usage, nowIso, debateHome, loadLaneConfig, loadRun, updateRun, runDir, splitPlan, readJsonIfExists,
-  extractJson, usageFromRelayDir, runRelay, repoIdentity,
+  extractJson, usageFromRelayDir, runRelay, repoIdentity, laneDials,
 } from './common.mjs';
 import { resolveReviewOverride, reviewTooling, modelIdentity, diagnostic, failureDetails, requireAuthorization } from './recovery.mjs';
 
@@ -208,9 +208,8 @@ export function runJudgeAttempt(home, runId, roundNo, attemptNo) {
     const dir = path.join(runDir(home, runId), attempt.dir), briefPath = path.join(dir, 'brief.md');
     fs.writeFileSync(briefPath, buildJudgeBrief(run, body), { mode: 0o600 });
     const relayDir = path.join(dir, 'relay'); fs.mkdirSync(relayDir, { mode: 0o700 });
-    const extraArgs = Object.entries(reviewer.binding).filter(([k]) => ['model', 'effort', 'variant', 'provider'].includes(k)).flatMap(([k, v]) => [`--${k}`, v]);
-    if (reviewer.implementer === 'codex' && !repoIdentity(run.cwd)) extraArgs.push('--skip-git-repo-check');
-    const result = runRelay({ implementer: reviewer.implementer, lane: reviewer.lane, briefPath, cwd: run.cwd,
+    const extraArgs = reviewer.implementer === 'codex' && !repoIdentity(run.cwd) ? ['--skip-git-repo-check'] : [];
+    const result = runRelay({ implementer: reviewer.implementer, dials: laneDials(reviewer.binding), briefPath, cwd: run.cwd,
       outDir: relayDir, timeout: run.timeout, extraArgs });
     return ingestJudge(home, runId, roundNo, attemptNo, relayDir, result);
   } catch (error) {
