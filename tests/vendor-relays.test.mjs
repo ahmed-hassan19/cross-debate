@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runRelay } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { runRelay, resetOpencodeMajor, isolationArgs } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { dispatch } from '../skills/cross-debate/scripts/lib/dispatch.mjs';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-vendor-')));
@@ -23,6 +23,8 @@ const fs = require('node:fs');
 if (process.argv.includes('--version')) console.log(process.env.FAKE_VERSION);
 else {
   fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(process.argv.slice(2)));
+  const plugins = process.env.OPENCODE_CONFIG_DIR && require('node:path').join(process.env.OPENCODE_CONFIG_DIR, 'plugins');
+  fs.writeFileSync(process.env.FAKE_ARGV + '.plugins', JSON.stringify(plugins && fs.existsSync(plugins) ? fs.readdirSync(plugins) : null));
   console.log(JSON.stringify({type:'text',part:{id:'answer',type:'text',text:'review complete'}}));
 }
 `, { mode: 0o755 });
@@ -37,6 +39,11 @@ else {
 }
 `, { mode: 0o755 });
 const model = 'cloudflare/@cf/meta/llama';
+const keptPlugin = path.join(scratch, 'plugins', 'provider.js');
+fs.mkdirSync(path.dirname(keptPlugin), { recursive: true });
+fs.writeFileSync(keptPlugin, 'export default { id: "provider" };\n');
+fs.mkdirSync(process.env.DEBATE_HOME, { recursive: true });
+fs.writeFileSync(path.join(process.env.DEBATE_HOME, 'settings.json'), JSON.stringify({ opencodeKeepPlugins: [keptPlugin] }));
 
 for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
   test(`bundled Codex: ${shape} suppresses project docs and stays read-only`, () => {
@@ -80,6 +87,17 @@ for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
   });
 }
 
+test('only a confirmed OpenCode 1.x drops isolation; an unreadable version still asks the relay for it', () => {
+  const expect = { '1.17.13': [], '2.2.5': ['--isolated', '--keep-plugin', keptPlugin], '': ['--isolated', '--keep-plugin', keptPlugin] };
+  for (const [version, args] of Object.entries(expect)) {
+    process.env.FAKE_VERSION = version;
+    resetOpencodeMajor();
+    assert.deepEqual(isolationArgs('opencode'), args, `version ${JSON.stringify(version)}`);
+  }
+  assert.deepEqual(isolationArgs('codex'), []);
+  resetOpencodeMajor();
+});
+
 for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge', 'dispatch']) {
   test(`bundled OpenCode ${version}: ${shape} dials and read-only completion`, () => {
     const dir = fs.mkdtempSync(path.join(scratch, 'case-'));
@@ -96,6 +114,7 @@ for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge'
     git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init']);
     const head = git(['rev-parse', 'HEAD']);
     Object.assign(process.env, { FAKE_VERSION: version, FAKE_ARGV: path.join(dir, 'argv.json') });
+    resetOpencodeMajor();
     const variant = shape === 'plan' ? 'high' : 'low';
     const outDir = path.join(dir, 'output');
     let result;
@@ -120,6 +139,12 @@ for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge'
     if (version.startsWith('1')) assert.equal(argv[argv.indexOf('--variant') + 1], variant);
     assert.equal(argv[argv.indexOf('--agent') + 1], 'plan');
     assert.equal(argv.includes('--auto'), false);
+    // 2.x reviewers run isolated on a private server, keeping only the plugins named in settings; 1.x has neither.
+    const isolated = version.startsWith('2');
+    assert.equal(argv.includes('--standalone'), isolated);
+    assert.equal(result.isolated, isolated);
+    assert.deepEqual(result.keptPlugins, isolated ? [keptPlugin] : []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(`${process.env.FAKE_ARGV}.plugins`)), isolated ? ['provider.js'] : null);
     assert.equal(git(['status', '--porcelain']), '');
     assert.equal(git(['rev-parse', 'HEAD']), head);
     assert.equal(fs.readFileSync(path.join(repo, 'source.txt'), 'utf8'), 'unchanged\n');

@@ -178,6 +178,11 @@ test('failure diagnostics classify and redact results, while served-model identi
     assert.equal(denied.failureClass, 'sandbox_denied');
     assert.match(denied.resetHint, /external_directory can block reads too/);
   }
+  const eventsPath = path.join(SCRATCH, 'no-route-events.jsonl');
+  fs.writeFileSync(eventsPath, `${JSON.stringify({ type: 'error', error: { type: 'provider.no-route', message: 'Model unavailable: agent-platform/m' } })}\n`);
+  const noRoute = { status: 'failed', finalMessage: '', eventsPath, isolated: true };
+  assert.match(recovery.failureDetails(noRoute, 'relay').resetHint, /setup lanes --opencode-keep-plugin <path> --write/);
+  assert.equal(recovery.failureDetails({ ...noRoute, isolated: false }, 'relay').resetHint, null, 'only an isolated run gets the keep-plugin hint');
   assert.equal(recovery.diagnostic('x'.repeat(3000)).length, 2048);
   const dir = path.join(SCRATCH, 'identity');
   writeRelayResult(dir, { extra: { model: 'requested-alias' } });

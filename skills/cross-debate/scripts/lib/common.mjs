@@ -986,6 +986,8 @@ export function opencodeMajor() {
   }
   return opencodeMajorProbe;
 }
+/** Forget the probed version; for tests that swap the opencode binary within one process. */
+export function resetOpencodeMajor() { opencodeMajorProbe = undefined; }
 const readOnlyProbe = new Map();
 export function relaySupportsReadOnly(relayPath) {
   if (!readOnlyProbe.has(relayPath)) {
@@ -1002,11 +1004,46 @@ export function laneDials(entry) {
 export function dialArgs(dials = {}) {
   return Object.entries(dials).flatMap(([field, value]) => [DIAL_FLAGS[field], String(value)]);
 }
+/** User-level cross-debate settings, <DEBATE_HOME>/settings.json; {} when the file is absent. */
+export const settingsPath = (home = debateHome()) => path.join(home, 'settings.json');
+export function readSettings(home = debateHome()) {
+  const file = settingsPath(home);
+  if (!fs.existsSync(file)) return {};
+  let doc;
+  try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${file} is not valid JSON: ${e.message}`); }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error(`${file} must hold a JSON object`);
+  const keep = doc.opencodeKeepPlugins;
+  if (keep !== undefined && (!Array.isArray(keep) || !keep.every(p => typeof p === 'string'))) throw new Error(`${file}: opencodeKeepPlugins must be an array of paths`);
+  return doc;
+}
+/**
+ * OpenCode 2.x reviewers run isolated: a private server with no user or project config, plugins or instructions,
+ * apart from the plugins kept in settings (a provider such as agent-platform is itself a plugin). 1.x has no
+ * private server, so its reviewers keep today's environment. An unreadable version still asks for isolation: the
+ * relay probes again and refuses --isolated on 1.x, so a failed probe here can't silently drop it on 2.x.
+ */
+export function isolationArgs(implementer, home = debateHome()) {
+  if (implementer !== 'opencode') return [];
+  const major = opencodeMajor();
+  if (major !== null && major < 2) return [];
+  return ['--isolated', ...(readSettings(home).opencodeKeepPlugins ?? []).flatMap(file => ['--keep-plugin', file])];
+}
+/**
+ * The fix when an isolated OpenCode reviewer cannot reach its model, usually a provider defined by a plugin; else null.
+ * The relay leaves OpenCode's provider.no-route error event in events.jsonl only, so that is read too.
+ */
+export function isolationHint(result) {
+  if (result?.isolated !== true || result.status === 'completed') return null;
+  let events = '';
+  try { if (typeof result.eventsPath === 'string' && path.isAbsolute(result.eventsPath)) events = fs.readFileSync(result.eventsPath, 'utf8'); } catch { events = ''; }
+  if (!/provider\.no-route|model unavailable/i.test(`${result.error ?? ''}\n${result.finalMessage ?? ''}\n${events}`)) return null;
+  return `the isolated OpenCode reviewer cannot reach its model; if a plugin defines its provider, keep it: in your terminal, ${cliCommand('setup lanes --opencode-keep-plugin <path> --write')}, then check with setup doctor`;
+}
 // Dials are passed resolved, never --lane: the relay would resolve the lane again with its own rules
 // (lane.mjs refuses a shared lane an agents fleet overrides) and could disagree with this preflight.
 function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [] }) {
   const relay = findScript(`${implementer}-delegate`, 'relay.mjs');
-  return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...extraArgs];
+  return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...isolationArgs(implementer), ...extraArgs];
 }
 /** Run one relay read-only. Returns { result, seconds, exitCode } where result is result.json or null. */
 export function runRelay(options) {
@@ -1450,11 +1487,13 @@ export function extractProposedPlan(message) {
 
 // ---------- CLI plumbing shared by both entry points ----------
 
-export function parseArgs(argv, { booleans = [], values = [] } = {}) {
+/** lists are repeatable values, collected into an array. */
+export function parseArgs(argv, { booleans = [], values = [], lists = [] } = {}) {
   const flags = {};
   const positional = [];
   const bool = new Set(booleans);
-  const val = new Set(values);
+  const list = new Set(lists);
+  const val = new Set([...values, ...lists]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') { flags.help = true; continue; }
@@ -1465,7 +1504,7 @@ export function parseArgs(argv, { booleans = [], values = [] } = {}) {
     if (!val.has(name)) throw usage(`unknown option ${arg}`);
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
     if (value === undefined) throw usage(`${arg} requires a value`);
-    flags[name] = value;
+    flags[name] = list.has(name) ? [...(flags[name] ?? []), value] : value;
   }
   return { flags, positional };
 }

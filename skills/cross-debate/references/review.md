@@ -32,9 +32,10 @@ node "<cross-debate-dir>/scripts/debate.mjs" review <pr-url | number> [--dry-run
   Claude reviewers also receive `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, which skips the user's `~/.claude/CLAUDE.md` too.
   Codex receives `--no-project-doc` on every launch to suppress automatic project instruction loading, including
   overrides and fallback filenames. Quarantine remains necessary because the flag does not prevent tool reads.
-  OpenCode receives `OPENCODE_DISABLE_PROJECT_CONFIG=1`; on OpenCode 2, its shared server may retain its own
-  environment, so this child-process setting alone does not guarantee suppression. Private-server relay support
-  is tracked in [delegate-skills #167](https://github.com/amElnagdy/delegate-skills/pull/167).
+  OpenCode 2.x reviewers run isolated: on a private server (`--standalone`) with an empty config root, so the
+  user's and the project's OpenCode config, plugins and instructions stay out. The plugins listed in
+  `opencodeKeepPlugins` (see [operations](operations.md#opencode-isolation)) are the exception. OpenCode 1.x has no private
+  server; its reviewers receive `OPENCODE_DISABLE_PROJECT_CONFIG=1` and still load user config and plugins.
 - Standards (`CONTRIBUTING.md`, `CODING_STANDARDS.md`, `CLAUDE.md`, `AGENTS.md`, the PR template,
   `.github/copilot-instructions.md`, `.cursorrules`, `docs/agents/`, `.cursor/rules/`, plus `CLAUDE.md` and
   `AGENTS.md` in each parent directory of a changed path) are read from the base commit, not the head, and

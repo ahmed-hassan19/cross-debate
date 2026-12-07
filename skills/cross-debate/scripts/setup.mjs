@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   CLI, PLAN_LANES, CODE_REVIEW_LANES, usage, parseArgs, debateHome, probeWritable, findScript, skillRoots, VENDOR_SKILLS_DIR,
-  loadLaneConfig, sleepMs, skillVersion, repositoryScope, opencodeMajor,
+  loadLaneConfig, sleepMs, skillVersion, repositoryScope, opencodeMajor, readSettings, settingsPath,
 } from './lib/common.mjs';
 import { resolveReviewOverride } from './lib/recovery.mjs';
 import { discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
@@ -19,7 +19,7 @@ const HELP = `debate.mjs setup — configure reviewer lanes and host hooks, then
 
 Usage:
   setup init
-  setup lanes [--opencode-model <provider/model>] [--write]
+  setup lanes [--opencode-model <provider/model>] [--opencode-keep-plugin <path>]... [--write]
   setup hooks --agent claude|codex|cursor|opencode [--write]
   setup doctor [--agent claude|codex|cursor|opencode] [--cwd <dir>]
 
@@ -30,6 +30,8 @@ The Lead reviewer finds code issues and makes the final call; the Challenger que
 issues. On plans, each gives an independent opinion. Use your most capable model for the Lead and a different family for the Challenger.
 lanes proposes only lanes missing from the global delegate-skills config (plan-main[-<seat>], plan-debate,
 review-main, review-debate) for the reviewer CLIs on PATH. hooks prints the exact entries for one agent.
+--opencode-keep-plugin sets the plugins OpenCode 2.x reviewers keep when they run isolated, such as the plugin that
+defines a lane's provider; repeat it for more. It replaces the saved list in <DEBATE_HOME>/settings.json.
 --write shows the change and asks y/N; it needs an interactive terminal and keeps a *.debate-bak backup.
 Run setup through the same path your agent uses (the skill catalog path): permission allowlists match literally.
 doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in/native hook trust.
@@ -161,6 +163,7 @@ async function delegateConfig() {
 }
 export async function lanesCommand(flags, ask = null) {
   if (flags.opencodeModel && !/^[^/\s]+\/\S+$/.test(flags.opencodeModel)) throw usage('--opencode-model must be provider/model');
+  if (flags.opencodeKeepPlugin) keepPluginsStep(flags.opencodeKeepPlugin, flags.write, ask);
   const config = await delegateConfig();
   const file = config.globalConfigPath();
   const current = config.readConfigFile(file)?.document ?? { version: 'delegate-fleet.v1', lanes: {} };
@@ -174,7 +177,7 @@ export async function lanesCommand(flags, ask = null) {
   for (const w of proposal.warnings) out.write(`warning: ${w}\n`);
   if (Object.keys(proposal.templates).length) {
     out.write(`\nopencode lanes need a model; rerun with --opencode-model <provider/model>. Template:\n${JSON.stringify(proposal.templates, null, 2)}\n`);
-    throw usage('--opencode-model <provider/model> is required for the opencode lanes above; nothing was written');
+    throw usage('--opencode-model <provider/model> is required for the opencode lanes above; no lanes were written');
   }
   if (!Object.keys(proposal.lanes).length) out.write('all debate lanes already exist; nothing to add\n');
   else out.write(`\nlanes to add (existing lanes are never changed):\n${JSON.stringify(proposal.lanes, null, 2)}\n`);
@@ -184,6 +187,81 @@ export async function lanesCommand(flags, ask = null) {
     confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => config.writeAtomic(f, parsed.document), ask);
   } else if (Object.keys(proposal.lanes).length) out.write('\ndry run: add --write in your own terminal to apply\n');
   return 0;
+}
+
+/** Why the relay would refuse these kept plugins at review time, or null. */
+function keptPluginProblem(files) {
+  const names = new Set();
+  for (const file of files) {
+    if (!path.isAbsolute(file)) return `a kept plugin needs an absolute path: ${file}`;
+    if (!['.js', '.ts'].includes(path.extname(file))) return `a kept plugin must be a .js or .ts file (OpenCode loads no other): ${file}`;
+    try { fs.accessSync(file, fs.constants.R_OK); if (!fs.statSync(file).isFile()) throw new Error(); } catch { return `a kept plugin is not a readable regular file: ${file}`; }
+    const name = path.basename(file).toLowerCase();
+    if (names.has(name)) return `two kept plugins are called ${path.basename(file)}`;
+    names.add(name);
+  }
+  return null;
+}
+
+/** Save the plugins isolated OpenCode reviewers keep. Checked here as the relay will check them at review time. */
+function keepPluginsStep(paths, write, ask) {
+  const files = paths.map(p => path.resolve(p));
+  const problem = keptPluginProblem(files);
+  if (problem) throw usage(`--opencode-keep-plugin: ${problem}`);
+  const file = settingsPath();
+  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const after = `${JSON.stringify({ ...readSettings(), opencodeKeepPlugins: files }, null, 2)}\n`;
+  process.stdout.write(`plugins isolated OpenCode reviewers keep: ${files.join(', ')}\n`);
+  if (write) confirmAndWrite(file, before, after, undefined, ask);
+  else if (before !== after) process.stdout.write(`dry run: add --write in your own terminal to save them in ${file}\n`);
+}
+
+/** Model IDs an isolated OpenCode reviewer keeping these plugins can reach, from a listing (no reviewer launch). */
+function isolatedOpencodeModels(keep) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-opencode-isolated-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'config', 'plugins'), { recursive: true });
+    for (const file of keep) fs.copyFileSync(file, path.join(dir, 'config', 'plugins', path.basename(file)));
+    // The relay's --isolated environment: inherited config inputs dropped, an empty config root plus the kept plugins.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^OPENCODE_(CONFIG|CONFIG_CONTENT|CONFIG_PROJECT_DISABLE|CONFIG_DIR|DISABLE_PROJECT_CONFIG|DISABLE_CLAUDE_CODE)$/i.test(key)));
+    const r = spawnSync('opencode', ['models', '--standalone'], { cwd: dir, encoding: 'utf8', timeout: 120_000,
+      env: { ...env, OPENCODE_CONFIG_DIR: path.join(dir, 'config'), OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1' } });
+    if (r.error || r.status !== 0) return { error: `opencode models --standalone failed: ${(r.error?.message || r.stderr || `exit ${r.status}`).trim().split('\n').pop()}` };
+    return { models: new Set(r.stdout.split('\n').map(line => line.trim()).filter(line => /^\S+\/\S+$/.test(line))) };
+  } catch (e) {
+    return { error: e.message };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Doctor rows: can each OpenCode lane's model be reached by an isolated reviewer? A model only optional lanes use
+ * (the judge) warns instead of failing. The listing has no variants, so a lane's #variant suffix is ignored.
+ */
+function opencodeIsolationRows(checks, optionalChecks = []) {
+  const opencodeModels = list => list.filter(c => c.ok && c.entry?.implementer === 'opencode' && c.entry.model).map(c => c.entry.model);
+  const required = new Set(opencodeModels(checks));
+  const models = [...new Set([...required, ...opencodeModels(optionalChecks)])];
+  if (!models.length) return [];
+  const major = opencodeMajor();
+  const severity = required.size ? 'fail' : 'warn';
+  if (major !== null && major < 2) return [['warn', 'opencode isolation', `not isolated: opencode ${major} has no private server, so reviewers load your OpenCode config, plugins and instructions`]];
+  let keep;
+  try { keep = readSettings().opencodeKeepPlugins ?? []; } catch (e) { return [[severity, 'opencode isolation', e.message]]; }
+  const problem = keptPluginProblem(keep);
+  if (problem) return [[severity, 'opencode isolation', `${problem}; reviewers will refuse to start. Fix it in your terminal: node ${JSON.stringify(invokedCli())} setup lanes --opencode-keep-plugin <path> --write`]];
+  const listed = isolatedOpencodeModels(keep);
+  if (listed.error) return [[severity, 'opencode isolation', listed.error]];
+  const missing = models.filter(model => !listed.models.has(model.split('#')[0]));
+  const rows = [['ok', 'opencode isolation', `reviewers run on a private server keeping ${keep.length ? keep.join(', ') : 'no plugins'}`]];
+  if (missing.length) {
+    let plugins = [];
+    try { plugins = fs.readdirSync(path.join(opencodeHome(), 'plugins')).filter(name => /\.(js|ts)$/.test(name)).map(name => path.join(opencodeHome(), 'plugins', name)); } catch { plugins = []; }
+    const hint = plugins.length ? ` If a plugin defines its provider, keep it; your plugins: ${plugins.join(', ')}.` : '';
+    for (const model of missing) rows.push([required.has(model) ? 'fail' : 'warn', `isolated ${model}`, `not available to an isolated reviewer.${hint} In your terminal: node ${JSON.stringify(invokedCli())} setup lanes --opencode-keep-plugin <path> --write`]);
+  }
+  return rows;
 }
 
 // ---------- hooks ----------
@@ -421,6 +499,7 @@ async function doctorCommand(flags) {
     const binding = entry ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''} (${entry.source})` : '';
     add(ok ? 'ok' : 'fail', `lane ${lane}`, ok ? binding : [binding, error].filter(Boolean).join(': '));
   }
+  for (const row of opencodeIsolationRows(checks, optionalChecks)) add(...row);
   if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', 'run npx --yes cross-debate in your own terminal; inspect project overrides and their trust if reported above');
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
   if (lanes['review-main'] && lanes['review-debate'] && lanes['review-main'].implementer === lanes['review-debate'].implementer
@@ -609,7 +688,7 @@ export async function runInit({ ask = terminalAsk, runner = defaultRunner } = {}
 
 export async function main(argv) {
   const [cmd, ...rest] = argv;
-  const { flags } = parseArgs(rest, { booleans: ['write'], values: ['agent', 'opencodeModel', 'cwd'] });
+  const { flags } = parseArgs(rest, { booleans: ['write'], values: ['agent', 'opencodeModel', 'cwd'], lists: ['opencodeKeepPlugin'] });
   if (!cmd || cmd === '--help' || cmd === '-h' || flags.help) { process.stdout.write(HELP); return cmd ? 0 : 2; }
   if (cmd === 'init') { requireTty('setup init'); return runInit(); }
   if (cmd === 'lanes') return lanesCommand(flags);

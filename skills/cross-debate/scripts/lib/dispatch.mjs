@@ -3,13 +3,13 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './shell.mjs';
-import { findScript, loadLaneConfig, relaySupportsReadOnly, childEnv, cliCommand, laneDials, dialArgs, extractJson as extractJsonDocument } from './common.mjs';
+import { findScript, loadLaneConfig, relaySupportsReadOnly, childEnv, cliCommand, laneDials, dialArgs, isolationArgs, isolationHint, extractJson as extractJsonDocument } from './common.mjs';
 
 // ---------- lanes ----------
 
 /**
- * These project controls supplement checkout quarantine. Claude's also skips the user's CLAUDE.md;
- * shortcut: OpenCode 2 may reuse the server's environment; adopt private-server relay support when available.
+ * These project controls supplement checkout quarantine. Claude's also skips the user's CLAUDE.md. OpenCode 2.x
+ * reviewers run isolated (isolationArgs), whose private server sets its own; 1.x still reads this one.
  */
 const NO_PROJECT_INSTRUCTIONS = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', OPENCODE_DISABLE_PROJECT_CONFIG: '1' };
 
@@ -57,6 +57,7 @@ export function dispatch({ role, who, brief, cwd, outDir, timeout }) {
   const args = [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', dir, '--timeout', timeout];
   args.push(...dialArgs(who.dials));
   if (who.implementer === 'codex') args.push('--ignore-user-config', '--no-project-doc');
+  args.push(...isolationArgs(who.implementer));
 
   log(`${role}: ${who.implementer}${who.lane ? ` (lane ${who.lane})` : ''} …`);
   const started = Date.now();
@@ -69,7 +70,8 @@ export function dispatch({ role, who, brief, cwd, outDir, timeout }) {
   }
   const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
   if (result.status !== 'completed') {
-    throw new Error(`${role}: relay finished with status "${result.status}" (see ${dir})`);
+    const hint = isolationHint(result);
+    throw new Error(`${role}: relay finished with status "${result.status}" (see ${dir})${hint ? `; ${hint}` : ''}`);
   }
   if (result.readOnlyViolation === true) {
     throw new Error(`${role}: relay reported a read-only violation; its output is discarded (inspect ${dir})`);
