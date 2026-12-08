@@ -5,7 +5,7 @@ This skill bundles and adapts MIT-licensed code. Each upstream license is reprod
 ## delegate-skills
 
 - Source: https://github.com/amElnagdy/delegate-skills
-- Pinned commit: `96beba915381d186a28d52401af7df56f722191c`
+- Pinned commit: `5c04175f4e067da5f0985837ef2dd540e09c8ba4`
 - Bundled unmodified under `vendor/delegate-skills/`:
   - `claude-delegate/scripts/relay.mjs`
   - `codex-delegate/scripts/relay.mjs`
