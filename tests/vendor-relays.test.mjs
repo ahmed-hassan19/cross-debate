@@ -25,6 +25,7 @@ else {
   fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(process.argv.slice(2)));
   const plugins = process.env.OPENCODE_CONFIG_DIR && require('node:path').join(process.env.OPENCODE_CONFIG_DIR, 'plugins');
   fs.writeFileSync(process.env.FAKE_ARGV + '.plugins', JSON.stringify(plugins && fs.existsSync(plugins) ? fs.readdirSync(plugins) : null));
+  for (const event of JSON.parse(process.env.FAKE_STEPS || '[]')) console.log(JSON.stringify(event));
   console.log(JSON.stringify({type:'text',part:{id:'answer',type:'text',text:'review complete'}}));
 }
 `, { mode: 0o755 });
@@ -96,6 +97,28 @@ test('only a confirmed OpenCode 1.x drops isolation; an unreadable version still
   }
   assert.deepEqual(isolationArgs('codex'), []);
   resetOpencodeMajor();
+});
+
+test('bundled OpenCode reports a summed cost only when every started step finished', () => {
+  const dir = fs.mkdtempSync(path.join(scratch, 'cost-'));
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo);
+  assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
+  const briefPath = path.join(dir, 'brief.md');
+  fs.writeFileSync(briefPath, 'Review only.');
+  const step = cost => [{ type: 'step_start', part: {} }, { type: 'step_finish', part: { cost } }];
+  Object.assign(process.env, { FAKE_VERSION: '2.2.5', FAKE_ARGV: path.join(dir, 'argv.json') });
+  resetOpencodeMajor();
+  try {
+    // 2.x emits no step_finish for a run's final step, so a partial sum would undercount: report it unknown.
+    for (const [events, cost] of [[[...step(0.25), ...step(0.5)], 0.75], [[...step(0.25), { type: 'step_start', part: {} }], null]]) {
+      process.env.FAKE_STEPS = JSON.stringify(events);
+      const outDir = fs.mkdtempSync(path.join(dir, 'out-'));
+      const response = runRelay({ implementer: 'opencode', dials: { model }, briefPath, cwd: repo, outDir, timeout: '10s' });
+      assert.equal(response.exitCode, 0, response.stderrTail);
+      assert.equal(response.result.cost, cost);
+    }
+  } finally { delete process.env.FAKE_STEPS; }
 });
 
 for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge', 'dispatch']) {
