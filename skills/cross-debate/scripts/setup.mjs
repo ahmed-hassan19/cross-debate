@@ -7,7 +7,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
-  CLI, PLAN_LANES, CODE_REVIEW_LANES, usage, parseArgs, debateHome, probeWritable, findScript, skillRoots, VENDOR_SKILLS_DIR,
+  CLI, PLAN_LANES, CODE_REVIEW_LANES, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes,
+  usage, parseArgs, debateHome, probeWritable, findScript, skillRoots, VENDOR_SKILLS_DIR,
   loadLaneConfig, sleepMs, skillVersion, repositoryScope, opencodeMajor, readSettings, settingsPath,
 } from './lib/common.mjs';
 import { resolveReviewOverride } from './lib/recovery.mjs';
@@ -19,7 +20,7 @@ const HELP = `debate.mjs setup — configure reviewer lanes and host hooks, then
 
 Usage:
   setup init
-  setup lanes [--opencode-model <provider/model>] [--opencode-keep-plugin <path>]... [--write]
+  setup lanes [--opencode-model <provider/model>] [--opencode-keep-plugin <path>]... [--fallback-lane <lane>=<alt1,alt2>]... [--write]
   setup hooks --agent claude|codex|cursor|opencode [--write]
   setup doctor [--agent claude|codex|cursor|opencode] [--cwd <dir>]
 
@@ -32,6 +33,8 @@ lanes proposes only lanes missing from the global delegate-skills config (plan-m
 review-main, review-debate) for the reviewer CLIs on PATH. hooks prints the exact entries for one agent.
 --opencode-keep-plugin sets the plugins OpenCode 2.x reviewers keep when they run isolated, such as the plugin that
 defines a lane's provider; repeat it for more. It replaces the saved list in <DEBATE_HOME>/settings.json.
+--fallback-lane <lane>=<alt1,alt2> sets ordered global fallback lanes used only on verified terminal rate limits;
+repeat it for more, or pass <lane>= to clear. Saved in <DEBATE_HOME>/settings.json.
 --write shows the change and asks y/N; it needs an interactive terminal and keeps a *.debate-bak backup.
 Run setup through the same path your agent uses (the skill catalog path): permission allowlists match literally.
 doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in/native hook trust.
@@ -164,6 +167,7 @@ async function delegateConfig() {
 export async function lanesCommand(flags, ask = null) {
   if (flags.opencodeModel && !/^[^/\s]+\/\S+$/.test(flags.opencodeModel)) throw usage('--opencode-model must be provider/model');
   if (flags.opencodeKeepPlugin) keepPluginsStep(flags.opencodeKeepPlugin, flags.write, ask);
+  if (flags.fallbackLane) fallbackLanesStep(flags.fallbackLane, flags.write, ask, path.resolve(flags.cwd || process.cwd()));
   const config = await delegateConfig();
   const file = config.globalConfigPath();
   const current = config.readConfigFile(file)?.document ?? { version: 'delegate-fleet.v1', lanes: {} };
@@ -212,6 +216,44 @@ function keepPluginsStep(paths, write, ask) {
   const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const after = `${JSON.stringify({ ...readSettings(), opencodeKeepPlugins: files }, null, 2)}\n`;
   process.stdout.write(`plugins isolated OpenCode reviewers keep: ${files.join(', ')}\n`);
+  if (write) confirmAndWrite(file, before, after, undefined, ask);
+  else if (before !== after) process.stdout.write(`dry run: add --write in your own terminal to save them in ${file}\n`);
+}
+
+/** Save opt-in fallback lane chains in <DEBATE_HOME>/settings.json. Targets must be global read-only lanes. */
+function fallbackLanesStep(specs, write, ask, cwd) {
+  const config = loadLaneConfig(cwd);
+  const current = readSettings();
+  const nextMap = { ...(current.fallbackLanes || {}) };
+  for (const spec of specs) {
+    const eq = String(spec).indexOf('=');
+    if (eq <= 0) throw usage('--fallback-lane must be <lane>=<alt1,alt2> (or <lane>= to clear)');
+    const lane = spec.slice(0, eq).trim();
+    const rhs = spec.slice(eq + 1).trim();
+    if (!LANE_NAME_RE.test(lane)) throw usage(`--fallback-lane: invalid lane name "${lane}"`);
+    if (!rhs) { delete nextMap[lane]; continue; }
+    const rawAlts = rhs.split(',').map(s => s.trim());
+    if (rawAlts.some(a => !a)) throw usage(`--fallback-lane ${lane}: empty fallback lane name in "${rhs}"`);
+    if (rawAlts.length > MAX_FALLBACK_LANES) throw usage(`--fallback-lane ${lane}: at most ${MAX_FALLBACK_LANES} fallback lanes allowed`);
+    for (const alt of rawAlts) {
+      if (!LANE_NAME_RE.test(alt)) throw usage(`--fallback-lane ${lane}: invalid fallback lane name "${alt}"`);
+      if (alt === lane) throw usage(`--fallback-lane ${lane}: cannot reference itself`);
+      try { resolveReviewOverride(cwd, alt, { globalOnly: true, config }); }
+      catch (e) { throw usage(`--fallback-lane ${lane}: ${e.message}`); }
+    }
+    nextMap[lane] = [...new Set(rawAlts)];
+  }
+  const nextSettings = { ...current };
+  if (Object.keys(nextMap).length) {
+    validateFallbackLanes(nextMap, 'settings');
+    nextSettings.fallbackLanes = nextMap;
+  } else {
+    delete nextSettings.fallbackLanes;
+  }
+  const file = settingsPath();
+  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const after = `${JSON.stringify(nextSettings, null, 2)}\n`;
+  process.stdout.write(`fallback lanes: ${Object.keys(nextMap).length ? Object.entries(nextMap).map(([k, v]) => `${k} -> ${v.join(', ')}`).join('; ') : 'none'}\n`);
   if (write) confirmAndWrite(file, before, after, undefined, ask);
   else if (before !== after) process.stdout.write(`dry run: add --write in your own terminal to save them in ${file}\n`);
 }
@@ -424,7 +466,7 @@ function hooksCommand(flags, ask = null) {
 // ---------- doctor ----------
 
 /** Check the effective reviewers without writing settings or launching a reviewer. */
-export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = {}) {
+export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, home = debateHome() } = {}) {
   let config;
   try {
     config = loadLaneConfig(cwd);
@@ -438,7 +480,7 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
       };
     }
   } catch (error) {
-    return { ok: false, lanes: {}, checks: [{ lane: 'configuration', ok: false, error: error.message }] };
+    return { ok: false, lanes: {}, checks: [{ lane: 'configuration', ok: false, error: error.message }], fallbackChecks: [] };
   }
   const names = new Set([
     ...seats.flatMap(seat => Object.values(PLAN_LANES).map(lane => Object.hasOwn(config.lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane)),
@@ -452,7 +494,35 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
       return { lane, entry, ok: true };
     } catch (error) { return { lane, entry, ok: false, error: error.message }; }
   });
-  return { ok: checks.every(check => check.ok), lanes: config.lanes, checks, optionalChecks: [judgeReadiness(cwd, config)] };
+  const fallbackChecks = [];
+  let settings = null;
+  try {
+    settings = readSettings(home);
+  } catch (error) {
+    fallbackChecks.push({ primary: null, lane: 'settings.json', entry: null, ok: false, error: error.message });
+  }
+  if (settings?.fallbackLanes) {
+    for (const [primary, targets] of Object.entries(settings.fallbackLanes)) {
+      for (const altLane of targets) {
+        const entry = config.lanes[altLane];
+        try {
+          resolveReviewOverride(cwd, altLane, { globalOnly: true, config });
+          if (!onPath(entry.implementer)) throw new Error(`fallback lane ${altLane}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
+          fallbackChecks.push({ primary, lane: altLane, entry, ok: true });
+        } catch (error) {
+          fallbackChecks.push({ primary, lane: altLane, entry, ok: false, error: error.message });
+        }
+      }
+    }
+  }
+  return {
+    ok: checks.every(check => check.ok),
+    fallbackOk: fallbackChecks.every(check => check.ok),
+    lanes: config.lanes,
+    checks,
+    fallbackChecks,
+    optionalChecks: [judgeReadiness(cwd, config)],
+  };
 }
 
 /** Doctor runs from the shared install, but hooks name the host catalog path, so match the path-independent marker. */
@@ -493,14 +563,20 @@ async function doctorCommand(flags) {
   add(available.length ? 'ok' : 'fail', 'reviewer CLIs', available.join(', ') || 'none on PATH');
   const scope = repositoryScope(cwd);
   add(scope.warnings.length ? 'warn' : 'ok', 'automatic reviews', !scope.identity ? 'off: not a Git repository' : scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? `on: ${scope.configured === null ? 'Git default' : 'explicitly enabled'}${scope.effective ? '' : ' (session off)'}${scope.effective && !scope.gitGate ? ' (git gate off)' : ''}` : 'off: explicit project opt-out');
-  const { lanes, checks, optionalChecks = [] } = await reviewerReadiness(cwd, { seats });
+  const { lanes, checks, fallbackChecks = [], optionalChecks = [] } = await reviewerReadiness(cwd, { seats });
   for (const check of optionalChecks) add(check.ok ? 'ok' : 'warn', `optional lane ${check.lane}`, check.ok ? `${check.entry.implementer} ${check.entry.model || '(CLI default model)'} (sign-in/provider unverified)` : check.error);
   for (const { lane, entry, ok, error } of checks) {
     const binding = entry ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''} (${entry.source})` : '';
     add(ok ? 'ok' : 'fail', `lane ${lane}`, ok ? binding : [binding, error].filter(Boolean).join(': '));
   }
-  for (const row of opencodeIsolationRows(checks, optionalChecks)) add(...row);
+  for (const { primary, lane, entry, ok, error } of fallbackChecks) {
+    const label = primary ? `fallback ${primary} -> ${lane}` : `fallback ${lane}`;
+    const binding = entry ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''} (${entry.source})` : '';
+    add(ok ? 'ok' : 'fail', label, ok ? binding : [binding, error].filter(Boolean).join(': '));
+  }
+  for (const row of opencodeIsolationRows(checks, [...optionalChecks, ...fallbackChecks])) add(...row);
   if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', 'run npx --yes cross-debate in your own terminal; inspect project overrides and their trust if reported above');
+  if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', 'fix or clear fallbackLanes with setup lanes --fallback-lane <lane>= --write in your own terminal');
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
   if (lanes['review-main'] && lanes['review-debate'] && lanes['review-main'].implementer === lanes['review-debate'].implementer
     && lanes['review-main'].model === lanes['review-debate'].model) add('warn', 'code pairing', 'supported; identical CLI/model choices limit reviewer diversity');
@@ -688,7 +764,7 @@ export async function runInit({ ask = terminalAsk, runner = defaultRunner } = {}
 
 export async function main(argv) {
   const [cmd, ...rest] = argv;
-  const { flags } = parseArgs(rest, { booleans: ['write'], values: ['agent', 'opencodeModel', 'cwd'], lists: ['opencodeKeepPlugin'] });
+  const { flags } = parseArgs(rest, { booleans: ['write'], values: ['agent', 'opencodeModel', 'cwd'], lists: ['opencodeKeepPlugin', 'fallbackLane'] });
   if (!cmd || cmd === '--help' || cmd === '-h' || flags.help) { process.stdout.write(HELP); return cmd ? 0 : 2; }
   if (cmd === 'init') { requireTty('setup init'); return runInit(); }
   if (cmd === 'lanes') return lanesCommand(flags);

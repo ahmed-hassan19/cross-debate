@@ -106,6 +106,9 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s`. Every 
    Removed and context lines are scanned too: removing a secret already in the base still trips the scan and needs an explicitly approved waiver.
    An unresolvable scan hit or unsupported state must be reported; do not bypass the scanner to send the diff.
    A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
+   If `fallbackLanes` is configured in `<DEBATE_HOME>/settings.json`, stages fail over through those global lanes only
+   on verified terminal `rate_limited` failures; every round starts at the primary lane, and exhausting the chain
+   spends the retry immediately with all reported reset hints.
    For other reviewer failures, use code review --run "<run>" --retry once per run, with the same execution rule.
    After that retry fails, STOP and ask the user. This includes unavailable agents, timeouts,
    service/internal errors, invalid output, and read-only violations (investigate those before any retry).

@@ -19,7 +19,7 @@ import { scanDiffForSecrets } from './lib/common.mjs';
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
-import { resolveRole, dispatch, extractJson } from './lib/dispatch.mjs';
+import { resolveRole, dispatchWithFallback, extractJson } from './lib/dispatch.mjs';
 import { validateFindings, validateDebate, validateFinal } from './lib/validate.mjs';
 import { renderInline, renderBody } from './lib/render.mjs';
 
@@ -44,6 +44,7 @@ Options:
   --debate <implementer>    Debate reviewer. Default: the lane.
   --main-lane <name>        Fleet lane for main (default: review-main).
   --debate-lane <name>      Fleet lane for debate (default: review-debate).
+  --global-lanes-only       Require global bindings for reviewer lanes.
   --contested post|drop     Findings debate refuted but main kept (default: post, tagged).
   --min-confidence <0-1>    Drop findings (main F* and debate D*) below this confidence (default: 0.5).
   --base <ref>              Base override (PR: forge base sha; --local: origin/HEAD, else main, else master).
@@ -82,6 +83,7 @@ function parseArgs(argv) {
     else if (arg === '--debate') opts.debate = value();
     else if (arg === '--main-lane') opts.mainLane = value();
     else if (arg === '--debate-lane') opts.debateLane = value();
+    else if (arg === '--global-lanes-only') opts.globalLanesOnly = true;
     else if (arg === '--contested') opts.contested = value();
     else if (arg === '--min-confidence') opts.minConfidence = Number(value());
     else if (arg === '--base') opts.base = value();
@@ -441,10 +443,16 @@ export async function main(argv) {
     const warn = (list) => { for (const w of list) { log(w); runLog.warnings.push(w); } };
 
     const who = {
-      main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles }),
-      debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: repoDirForRoles }),
+      main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }),
+      debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }),
     };
-    runLog.who = who;
+    const stripChain = (entry) => ({ implementer: entry.implementer, lane: entry.lane ?? null, dials: entry.dials ? { ...entry.dials } : {} });
+    const chains = {
+      main: [stripChain(who.main), ...(who.main.fallbacks || []).map(stripChain)],
+      debate: [stripChain(who.debate), ...(who.debate.fallbacks || []).map(stripChain)],
+    };
+    runLog.who = { main: stripChain(who.main), debate: stripChain(who.debate) };
+    runLog.failovers = [];
     save();
 
     const common = {
@@ -452,9 +460,37 @@ export async function main(argv) {
       HEAD: pr.head,
       STANDARDS: standards,
     };
-    const send = (role, implementer, brief) => dispatch({
-      role, who: implementer, brief, cwd: worktree, outDir, timeout: opts.timeout,
-    });
+    const warnFailovers = (list) => {
+      if (!list?.length) return;
+      warn(list.map(f => `${f.stage}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`));
+    };
+    const runStage = (stage, roleKey, brief, parseAndValidate) => {
+      let stageRun;
+      try {
+        stageRun = dispatchWithFallback({ role: stage, chain: chains[roleKey], brief, cwd: worktree, outDir, timeout: opts.timeout });
+      } catch (err) {
+        if (err && (err.who || err.failovers?.length)) {
+          runLog.stages[stage] = { who: err.who ?? chains[roleKey][0], seconds: err.seconds ?? null, failovers: err.failovers ?? [], doc: null, failed: true };
+          if (err.failovers?.length) { runLog.failovers.push(...err.failovers); warnFailovers(err.failovers); }
+          save();
+        }
+        throw err;
+      }
+      chains[roleKey] = chains[roleKey].slice(stageRun.candidateIndex);
+      runLog.stages[stage] = { who: stageRun.who, seconds: stageRun.seconds, failovers: stageRun.failovers, doc: null };
+      if (stageRun.failovers.length) { runLog.failovers.push(...stageRun.failovers); warnFailovers(stageRun.failovers); }
+      save();
+      try {
+        const doc = parseAndValidate(stageRun.text);
+        runLog.stages[stage].doc = doc;
+        save();
+        return doc;
+      } catch (err) {
+        runLog.stages[stage].failed = true;
+        save();
+        throw err;
+      }
+    };
 
     const spec = opts.local ? 'none found, skip the Spec axis' : fetchSpec(target, pr, commits);
 
@@ -464,25 +500,32 @@ export async function main(argv) {
       PR_BODY: pr.body.slice(0, 6000) || '(empty)',
       SPEC: spec,
     });
-    const mainRun = send('main', who.main, mainBrief);
-    const findings = validateFindings(extractJson(mainRun.text));
-    findings.findings = findings.findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
-    warn(coerceEfficiency(findings, 'main'));
-    runLog.stages.main = { seconds: mainRun.seconds, doc: findings };
-    save();
+    const findings = runStage('main', 'main', mainBrief, (text) => {
+      const doc = validateFindings(extractJson(text));
+      doc.findings = doc.findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
+      warn(coerceEfficiency(doc, 'main'));
+      return doc;
+    });
     log(`main: ${findings.findings.length} finding(s) after the confidence filter`);
 
     const debateBrief = buildBrief('debate', {
       ...common,
       FINDINGS_JSON: JSON.stringify(findings, null, 2),
     });
-    const debateRun = send('debate', who.debate, debateBrief);
-    const debate = validateDebate(extractJson(debateRun.text), findings);
-    debate.new_findings = debate.new_findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
-    warn(coerceEfficiency(debate, 'debate'));
-    runLog.stages.debate = { seconds: debateRun.seconds, doc: debate };
-    save();
+    const debate = runStage('debate', 'debate', debateBrief, (text) => {
+      const doc = validateDebate(extractJson(text), findings);
+      doc.new_findings = doc.new_findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
+      warn(coerceEfficiency(doc, 'debate'));
+      return doc;
+    });
     log(`debate: ${debate.verdicts.length} verdict(s), ${debate.new_findings.length} new finding(s) after the confidence filter`);
+    if (runLog.failovers.length) {
+      const m = runLog.stages.main.who;
+      const d = runLog.stages.debate.who;
+      if (m.implementer === d.implementer && (m.dials?.model ?? null) === (d.dials?.model ?? null)) {
+        warn(['failover resulted in main and debate using the same implementer and model; reviewer diversity is reduced']);
+      }
+    }
 
     let finalDoc;
     const nothingToDebate = findings.findings.length === 0 && debate.new_findings.length === 0;
@@ -499,10 +542,11 @@ export async function main(argv) {
         FINDINGS_JSON: JSON.stringify(findings, null, 2),
         DEBATE_JSON: JSON.stringify(debate, null, 2),
       });
-      const finalRun = send('final', who.main, finalBrief);
-      finalDoc = validateFinal(extractJson(finalRun.text), findings, debate);
-      warn(finalizeFindings(finalDoc, findings, debate));
-      runLog.stages.final = { seconds: finalRun.seconds, doc: finalDoc };
+      finalDoc = runStage('final', 'main', finalBrief, (text) => {
+        const doc = validateFinal(extractJson(text), findings, debate);
+        warn(finalizeFindings(doc, findings, debate));
+        return doc;
+      });
     }
     finalDoc.head = pr.head;
     save();
@@ -519,7 +563,7 @@ export async function main(argv) {
       if (a.snapped) body += `\n_(anchored to the nearest diff line; the finding named ${f.line_start}-${f.line_end})_\n`;
       comments.push({ ...a, body, claim: f.claim });
     }
-    const body = renderBody({ who, finalDoc, posted: toPost, unanchored });
+    const body = renderBody({ who: { main: runLog.stages.main.who, debate: runLog.stages.debate.who }, finalDoc, posted: toPost, unanchored });
 
     runLog.posted = {
       body,

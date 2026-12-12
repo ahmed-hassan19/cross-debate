@@ -167,7 +167,7 @@ function hook(seat, event, payload, opts = {}) { return hooks.handleHook(seat, e
 // ---------- entry points ----------
 
 test('failure diagnostics classify and redact results, while served-model identity requires runtime evidence', () => {
-  const details = recovery.failureDetails({ status: 'failed', finalMessage: 'Rate limit reached. Resets at 03:00 UTC\napi_key=private-value', stderrTail: 'https://user:password@example.test' });
+  const details = recovery.failureDetails({ status: 'failed', error: 'claude returned an error result (success)', finalMessage: 'Rate limit reached. Resets at 03:00 UTC\napi_key=private-value', stderrTail: 'https://user:password@example.test' });
   assert.equal(details.failureClass, 'rate_limited');
   assert.match(details.resetHint, /03:00 UTC/);
   assert.doesNotMatch(JSON.stringify(details), /private-value|user:password/);
@@ -1156,7 +1156,7 @@ test('rate-limited reviewer spends the automatic retry immediately: stopped, ret
   plan.startRound(HOME, runId, PLAN_BODY);
   plan.startAttempt(HOME, runId, REVIEWER);
   const loc = attemptRelayDir(runId);
-  writeRelayResult(loc.relayDir, { status: 'failed', extra: { finalMessage: "You've hit your usage limit. Resets at 3pm (UTC)" } });
+  writeRelayResult(loc.relayDir, { status: 'failed', extra: { error: 'claude returned an error result (success)', finalMessage: "You've hit your usage limit. Resets at 3pm (UTC)" } });
   const run = plan.ingestPlanReview(HOME, runId, 1, 1, loc.relayDir);
   assert.equal(run.status, 'stopped');
   assert.equal(run.stopReason, 'reviewer_failed');
@@ -1177,7 +1177,7 @@ test('rate-limited reviewer spends the automatic retry immediately: stopped, ret
   startCodeRoundAndAttempt(b.runId);
   const at = common.loadRun(HOME, b.runId).rounds[0].attempts[0];
   const dir = path.join(common.runDir(HOME, b.runId), at.dir, 'backend');
-  writeRelayResult(path.join(dir, 'debate'), { status: 'failed', extra: { finalMessage: 'Rate limit exceeded; resets tomorrow' } });
+  writeRelayResult(path.join(dir, 'debate'), { status: 'failed', extra: { error: 'claude returned an error result (success)', finalMessage: 'Rate limit exceeded; resets tomorrow' } });
   const failed = code.ingestCodeReview(HOME, b.runId, 1, 1, dir, { exitCode: 0 });
   assert.equal(failed.status, 'stopped');
   assert.equal(failed.retryUsed, true);
