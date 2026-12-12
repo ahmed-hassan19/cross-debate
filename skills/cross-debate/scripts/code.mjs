@@ -285,8 +285,8 @@ export function codePreflight(home, run, { skipLanes = false } = {}) {
       const stage = lane === 'review-main' ? 'main' : 'debate';
       const chosen = run.laneOverrides?.[stage] || lane;
       try {
-        resolveReviewOverride(root, chosen, { globalOnly: true, config });
-        resolveFallbackChain(root, chosen, { config, settings });
+        const selected = resolveReviewOverride(root, chosen, { globalOnly: true, config });
+        resolveFallbackChain(root, chosen, { config, settings, primaryImplementer: selected.reviewer.implementer });
       } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     }
   }

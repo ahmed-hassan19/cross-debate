@@ -274,15 +274,34 @@ export function resolveReviewOverride(cwd, laneName, { globalOnly = false, confi
   return { reviewer: { implementer: entry.implementer, lane: laneName, model: dials.model ?? null,
     effort: dials.effort ?? dials.variant ?? null, source: entry.source }, relay, dials: laneDials(dials) };
 }
-/** Resolve configured global fallback lanes for a primary lane. Seat-base inheritance applies only when allowInheritance is true. */
-export function resolveFallbackChain(cwd, primaryLane, { config = loadLaneConfig(cwd), settings = readSettings(), seatBaseLane = null, allowInheritance = false } = {}) {
-  const map = settings?.fallbackLanes;
-  if (!map || typeof map !== 'object') return [];
-  const raw = Object.hasOwn(map, primaryLane)
-    ? map[primaryLane]
-    : (allowInheritance && seatBaseLane && Object.hasOwn(map, seatBaseLane) ? map[seatBaseLane] : []);
+/**
+ * Resolve configured global fallback lanes for a primary reviewer.
+ * Precedence: fallbackLanes[primaryLane] > fallbackLanes[seatBaseLane] (when allowInheritance) > fallbackByImplementer[impl].
+ * Explicit [] at a higher tier suppresses lower tiers.
+ */
+export function resolveFallbackChain(
+  cwd,
+  primaryLane,
+  { config = null, settings = readSettings(), seatBaseLane = null, allowInheritance = false, primaryImplementer = null } = {},
+) {
+  const laneMap = settings?.fallbackLanes && typeof settings.fallbackLanes === 'object' ? settings.fallbackLanes : null;
+  const implMap = settings?.fallbackByImplementer && typeof settings.fallbackByImplementer === 'object' ? settings.fallbackByImplementer : null;
+  let raw = [];
+  if (primaryLane && laneMap && Object.hasOwn(laneMap, primaryLane)) {
+    raw = laneMap[primaryLane];
+  } else if (allowInheritance && seatBaseLane && laneMap && Object.hasOwn(laneMap, seatBaseLane)) {
+    raw = laneMap[seatBaseLane];
+  } else if (implMap) {
+    let impl = primaryImplementer;
+    if (!impl && primaryLane) {
+      config ??= loadLaneConfig(cwd);
+      impl = config.lanes?.[primaryLane]?.implementer ?? null;
+    }
+    if (impl && Object.hasOwn(implMap, impl)) raw = implMap[impl];
+  }
   if (!Array.isArray(raw) || !raw.length) return [];
-  const seen = new Set([primaryLane]);
+  config ??= loadLaneConfig(cwd);
+  const seen = new Set(primaryLane ? [primaryLane] : []);
   const resolved = [];
   for (const altLane of raw) {
     if (seen.has(altLane)) continue;

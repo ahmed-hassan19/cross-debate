@@ -10,6 +10,9 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { diffEntries } from './diff.mjs';
+import { IMPLEMENTER_BY_KEY } from '../../vendor/delegate-skills/delegate-setup/scripts/implementers.mjs';
+
+export { IMPLEMENTER_BY_KEY };
 
 export const RUN_SCHEMA = 'debate.run.v1';
 export const STATS_SCHEMA = 'debate.stats.v1';
@@ -1024,6 +1027,24 @@ export function validateFallbackLanes(fallbackLanes, label = 'settings') {
     }
   }
 }
+export function validateFallbackByImplementer(fallbackByImplementer, label = 'settings') {
+  if (fallbackByImplementer === undefined) return;
+  if (!fallbackByImplementer || typeof fallbackByImplementer !== 'object' || Array.isArray(fallbackByImplementer)) {
+    throw new Error(`${label}: fallbackByImplementer must be an object mapping implementer keys to lane-name arrays`);
+  }
+  for (const [impl, list] of Object.entries(fallbackByImplementer)) {
+    if (typeof impl !== 'string' || IMPLEMENTER_BY_KEY[impl] == null) {
+      throw new Error(`${label}: fallbackByImplementer has invalid implementer ${JSON.stringify(impl)} (expected one of: ${Object.keys(IMPLEMENTER_BY_KEY).join(', ')})`);
+    }
+    if (!Array.isArray(list)) throw new Error(`${label}: fallbackByImplementer.${impl} must be an array of lane names`);
+    if (list.length > MAX_FALLBACK_LANES) throw new Error(`${label}: fallbackByImplementer.${impl} may list at most ${MAX_FALLBACK_LANES} lanes`);
+    for (const alt of list) {
+      if (typeof alt !== 'string' || !LANE_NAME_RE.test(alt)) {
+        throw new Error(`${label}: fallbackByImplementer.${impl} has invalid fallback lane ${JSON.stringify(alt)}`);
+      }
+    }
+  }
+}
 export function readSettings(home = debateHome()) {
   const file = settingsPath(home);
   if (!fs.existsSync(file)) return {};
@@ -1033,6 +1054,7 @@ export function readSettings(home = debateHome()) {
   const keep = doc.opencodeKeepPlugins;
   if (keep !== undefined && (!Array.isArray(keep) || !keep.every(p => typeof p === 'string'))) throw new Error(`${file}: opencodeKeepPlugins must be an array of paths`);
   validateFallbackLanes(doc.fallbackLanes, file);
+  validateFallbackByImplementer(doc.fallbackByImplementer, file);
   return doc;
 }
 /**

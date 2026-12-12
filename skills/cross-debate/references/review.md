@@ -51,10 +51,11 @@ node "<cross-debate-dir>/scripts/debate.mjs" review <pr-url | number> [--dry-run
   `--main <implementer>` or `--debate <implementer>` (OpenCode needs a model, so use `--main-lane`/`--debate-lane`
   with a lane that binds one). Only implementers whose relay has `--read-only` are
   accepted. These two lanes belong to the reviewer; don't point them at a lane you use for other work.
-  Optional global fallback chains in `<DEBATE_HOME>/settings.json` (`fallbackLanes`, see
+  Optional global fallback chains in `<DEBATE_HOME>/settings.json` (`fallbackLanes` or `fallbackByImplementer`, see
   [operations](operations.md#opt-in-rate-limit-fallback-lanes)) fail over only on verified terminal `rate_limited`
-  failures; if `main` fails over in stage 1, stage 3 (`final`) starts on that winner. Failed attempts are archived
-  under `<outDir>/<role>.failovers/`, and failover notes stay in local `run.json`, never in the posted PR comment.
+  failures (including direct `--main <implementer>` / `--debate <implementer>` runs); if `main` fails over in stage 1,
+  stage 3 (`final`) starts on that winner. Failed attempts are archived under `<outDir>/<role>.failovers/`, and
+  failover notes stay in local `run.json`, never in the posted PR comment.
 - Exit code `3` means this head sha already has a debate review. Re-run with `--force` to post again.
 - A run takes minutes, since it is two or three implementer sessions back to back. Claude runs it with
   `run_in_background: true`; other hosts run it in the foreground with a long timeout (there is no `--detach` or
