@@ -118,7 +118,11 @@ export function planPreflight(seat, cwd, override = null, home = debateHome()) {
       const lane = isOverride ? override : lanes[i];
       const selected = resolveReviewOverride(cwd, lane, { config });
       const fallbacks = resolveFallbackChain(cwd, lane, {
-        config, settings, seatBaseLane: baseLanes[i], allowInheritance: !isOverride && lane !== baseLanes[i],
+        config,
+        settings,
+        seatBaseLane: baseLanes[i],
+        allowInheritance: !isOverride && lane !== baseLanes[i],
+        primaryImplementer: selected.reviewer.implementer,
       }).map(fb => ({ ...fb, role }));
       reviewers.push({ ...selected.reviewer, role, dials: selected.dials, ...(fallbacks.length ? { fallbacks } : {}) });
     } catch (e) {

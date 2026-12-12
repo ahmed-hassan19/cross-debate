@@ -52,7 +52,15 @@ function archiveRoleDir(srcDir, destDir) {
  */
 export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, home = debateHome() }) {
   if (explicit === 'opencode') throw new Error(`opencode needs a model, which only a lane supplies; bind it in a lane and pass --${role}-lane <lane> instead of --${role} opencode`);
-  if (explicit) return { implementer: explicit, lane: null, dials: {} };
+  if (explicit) {
+    const settings = readSettings(home);
+    const fallbacks = resolveFallbackChain(cwd, null, { settings, primaryImplementer: explicit }).map(fb => ({
+      implementer: fb.implementer,
+      lane: fb.lane,
+      dials: fb.dials,
+    }));
+    return { implementer: explicit, lane: null, dials: {}, ...(fallbacks.length ? { fallbacks } : {}) };
+  }
 
   const config = loadLaneConfig(cwd);
   const entry = config.lanes && config.lanes[lane];
@@ -67,7 +75,7 @@ export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, hom
     throw new Error(`lane "${lane}" comes from an untrusted project config; trust it with delegate-setup or use a global lane`);
   }
   const settings = readSettings(home);
-  const fallbacks = resolveFallbackChain(cwd, lane, { config, settings }).map(fb => ({
+  const fallbacks = resolveFallbackChain(cwd, lane, { config, settings, primaryImplementer: entry.implementer }).map(fb => ({
     implementer: fb.implementer,
     lane: fb.lane,
     dials: fb.dials,

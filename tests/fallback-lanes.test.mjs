@@ -1183,3 +1183,422 @@ test('setup doctor reports healthy fallbacks, fails broken/non-global fallbacks,
   assert.match(ocWarn.stdout, /✓ fallback review-main -> opencode-unreachable:/);
   assert.match(ocWarn.stdout, /! isolated provider\/missing-model: not available to an isolated reviewer/);
 });
+
+// ---------- 6. Implementer-level fallbacks (fallbackByImplementer) ----------
+
+test('settings validation: fallbackByImplementer validates implementer keys, max-5 cap, lane names, and rejects prototype keys', () => {
+  writeSettings({ fallbackByImplementer: { codex: ['review-lite', 'plan-alt-claude'], claude: [] } });
+  const loaded = common.readSettings(HOME);
+  assert.deepEqual(loaded.fallbackByImplementer, { codex: ['review-lite', 'plan-alt-claude'], claude: [] });
+
+  writeSettings({ fallbackByImplementer: { codex: ['a', 'b', 'c', 'd', 'e', 'f'] } });
+  assert.throws(() => common.readSettings(HOME), /at most 5/);
+
+  for (const badKey of ['claud', 'Claude', 'claude-code', 'openai', 'constructor', 'toString', 'valueOf']) {
+    writeSettings({ fallbackByImplementer: { [badKey]: ['review-lite'] } });
+    assert.throws(() => common.readSettings(HOME), /invalid implementer/, badKey);
+  }
+  // Raw JSON with "__proto__" key must also fail closed rather than silently matching.
+  writeSettings('{"fallbackByImplementer":{"__proto__":["review-lite"]}}');
+  assert.throws(() => common.readSettings(HOME), /invalid implementer/);
+
+  writeSettings({ fallbackByImplementer: { codex: ['bad lane'] } });
+  assert.throws(() => common.readSettings(HOME), /invalid fallback lane/);
+
+  writeSettings({ fallbackByImplementer: ['not-an-object'] });
+  assert.throws(() => common.readSettings(HOME), /must be an object/);
+
+  writeSettings({ fallbackByImplementer: { codex: 'review-lite' } });
+  assert.throws(() => common.readSettings(HOME), /must be an array/);
+});
+
+test('fallbackByImplementer precedence, explicit [] opt-out, manual overrides, self-loop stripping, and globalOnly enforcement', () => {
+  const repo = makeRepo('repo-impl-precedence');
+  writeProjectLanes(repo, { 'proj-only-alt': { implementer: 'claude', model: 'proj-m' } }, { trust: true });
+
+  // 1. Explicit fallbackLanes[primaryLane] beats fallbackByImplementer[impl].
+  writeSettings({
+    fallbackLanes: { 'plan-main-opencode': ['plan-alt-claude'] },
+    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
+  });
+  let pre = plan.planPreflight('opencode', repo, null, HOME);
+  assert.equal(pre.ok, true, pre.reason);
+  assert.deepEqual(pre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-claude']);
+
+  // 2. Explicit fallbackLanes[primaryLane]=[] suppresses BOTH seat-base inheritance AND fallbackByImplementer.
+  writeSettings({
+    fallbackLanes: { 'plan-main': ['plan-alt-claude'], 'plan-main-opencode': [] },
+    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
+  });
+  pre = plan.planPreflight('opencode', repo, null, HOME);
+  assert.equal(pre.ok, true, pre.reason);
+  assert.equal(pre.reviewers[0].fallbacks, undefined);
+
+  // 3. Seat-base fallbackLanes[seatBaseLane] beats fallbackByImplementer when allowInheritance is true.
+  writeSettings({
+    fallbackLanes: { 'plan-main': ['plan-alt-claude'] },
+    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
+  });
+  pre = plan.planPreflight('opencode', repo, null, HOME);
+  assert.equal(pre.ok, true, pre.reason);
+  assert.deepEqual(pre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-claude']);
+
+  // 4. Seat-base fallbackLanes[seatBaseLane]=[] suppresses fallbackByImplementer when allowInheritance is true.
+  writeSettings({
+    fallbackLanes: { 'plan-main': [] },
+    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
+  });
+  pre = plan.planPreflight('opencode', repo, null, HOME);
+  assert.equal(pre.ok, true, pre.reason);
+  assert.equal(pre.reviewers[0].fallbacks, undefined);
+
+  // 5. Manual --reviewer-lane override skips seat-base inheritance (even []) and resolves fallbackByImplementer[impl].
+  const overridePre = plan.planPreflight('opencode', repo, 'plan-main-opencode', HOME);
+  assert.equal(overridePre.ok, true, overridePre.reason);
+  assert.deepEqual(overridePre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-codex']);
+
+  // 6. Self-lane loop and duplicates stripped when resolving via fallbackByImplementer.
+  writeSettings({
+    fallbackByImplementer: { codex: ['plan-main', 'plan-alt-claude', 'plan-alt-claude', 'review-lite'] },
+  });
+  const deduped = recovery.resolveFallbackChain(repo, 'plan-main', { settings: common.readSettings(HOME) });
+  assert.deepEqual(deduped.map(c => c.lane), ['plan-alt-claude', 'review-lite']);
+
+  // 7. resolveRole with manual --main-lane and direct --main <impl> both consult fallbackByImplementer.
+  writeSettings({ fallbackByImplementer: { codex: ['review-lite'] } });
+  const manualRole = dispatchMod.resolveRole('main', { explicit: null, lane: 'plan-alt-codex', cwd: repo, home: HOME });
+  assert.deepEqual(manualRole.fallbacks.map(f => f.lane), ['review-lite']);
+  const explicitRole = dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME });
+  assert.equal(explicitRole.lane, null);
+  assert.deepEqual(explicitRole.fallbacks.map(f => f.lane), ['review-lite']);
+
+  // 8. Direct --main <impl> with no fallback configured succeeds even when global delegate-skills config is absent.
+  writeSettings({});
+  const globalFile = path.join(XDG, 'delegate-skills', 'config.json');
+  const savedGlobal = fs.readFileSync(globalFile, 'utf8');
+  fs.rmSync(globalFile, { force: true });
+  try {
+    const noConfigExplicit = dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME });
+    assert.equal(noConfigExplicit.implementer, 'codex');
+    assert.equal(noConfigExplicit.fallbacks, undefined);
+  } finally {
+    fs.writeFileSync(globalFile, savedGlobal);
+  }
+
+  // 9. Trusted project-only lane in fallbackByImplementer is rejected (globalOnly: true) across plan, code, and review.
+  writeSettings({ fallbackByImplementer: { codex: ['proj-only-alt'] } });
+  const badPlan = plan.planPreflight('claude', repo, null, HOME);
+  assert.equal(badPlan.ok, false);
+  assert.match(badPlan.reason, /must use a global binding/);
+  assert.throws(
+    () => dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME }),
+    /must use a global binding/,
+  );
+  assert.throws(
+    () => dispatchMod.resolveRole('main', { explicit: null, lane: 'review-main', cwd: repo, home: HOME }),
+    /must use a global binding/,
+  );
+  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
+  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: bump'], { cwd: repo }).status, 0);
+  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'bad-impl-fb', '--cwd', repo, '--adopt', '--base', baseSha, '--reason', 'local']);
+  const badCode = code.codePreflight(HOME, common.loadRun(HOME, JSON.parse(begin.stdout).runId));
+  assert.equal(badCode.ok, false);
+  assert.equal(badCode.status, 'lane_config');
+  assert.match(badCode.reason, /must use a global binding/);
+});
+
+test('fallbackByImplementer end-to-end offline failover in review (direct --main), code (with round-2 reset), and plan', () => {
+  // (a) review --local --main codex --debate claude using fallbackByImplementer only.
+  const reviewRepo = makeRepo('repo-impl-e2e-review');
+  fs.writeFileSync(path.join(reviewRepo, 'app.js'), 'export const value = 10;\n');
+  assert.equal(spawnSync('git', ['add', '-A'], { cwd: reviewRepo }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v10'], { cwd: reviewRepo }).status, 0);
+  const revHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: reviewRepo, encoding: 'utf8' }).stdout.trim();
+  const revBase = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: reviewRepo, encoding: 'utf8' }).stdout.trim();
+
+  writeSettings({ fallbackByImplementer: { codex: ['review-lite'] } });
+  const revOut = path.join(SCRATCH, 'impl-e2e-review-out');
+  const revLog = path.join(SCRATCH, 'impl-e2e-review-calls.jsonl');
+  const revCounter = path.join(SCRATCH, 'impl-e2e-review-counts.json');
+  const revScenario = path.join(SCRATCH, 'impl-e2e-review-scenario.json');
+  fs.writeFileSync(revScenario, JSON.stringify({
+    logFile: revLog,
+    counterFile: revCounter,
+    rules: {
+      'codex:default': {
+        status: 'failed',
+        events: [{ type: 'turn.failed', error: { message: 'You have hit your usage limit; try again at 3:15 PM.' } }],
+        finalMessage: '',
+      },
+      'claude:fallback-claude': [
+        { status: 'completed', finalMessage: oneMainFinding(revHead) },
+        { status: 'completed', finalMessage: finalAgreed(revHead) },
+      ],
+      'claude:default': { status: 'completed', finalMessage: debateAgree(revHead) },
+    },
+  }));
+  const revRes = runCli(['review', '--local', '--repo-dir', reviewRepo, '--base', revBase, '--main', 'codex', '--debate', 'claude', '--out-dir', revOut], { FAKE_RELAY_SCENARIO: revScenario });
+  assert.equal(revRes.status, 0, revRes.stderr + revRes.stdout);
+  assert.doesNotMatch(revRes.stdout, /failover|review-lite|3:15 PM|rate limit/i);
+  const revCalls = fs.readFileSync(revLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(revCalls.map(c => `${c.impl}:${c.model}`), ['codex:default', 'claude:fallback-claude', 'claude:default', 'claude:fallback-claude']);
+  assert.ok(fs.existsSync(path.join(revOut, 'main.failovers', 'attempt-1-codex', 'result.json')));
+  const revRunLog = JSON.parse(fs.readFileSync(path.join(revOut, 'run.json'), 'utf8'));
+  assert.equal(revRunLog.failovers.length, 1);
+  assert.equal(revRunLog.failovers[0].fromLane, null);
+  assert.equal(revRunLog.failovers[0].fromImplementer, 'codex');
+  assert.equal(revRunLog.failovers[0].toLane, 'review-lite');
+
+  // (b) code review with fallbackByImplementer only + round-2 reset to primary.
+  const codeRepo = makeRepo('repo-impl-e2e-code');
+  fs.writeFileSync(path.join(codeRepo, 'app.js'), 'export const value = 20;\n');
+  assert.equal(spawnSync('git', ['add', '-A'], { cwd: codeRepo }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v20'], { cwd: codeRepo }).status, 0);
+  const codeHead1 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: codeRepo, encoding: 'utf8' }).stdout.trim();
+  const codeBase = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: codeRepo, encoding: 'utf8' }).stdout.trim();
+
+  const codeLog1 = path.join(SCRATCH, 'impl-e2e-code-r1.jsonl');
+  const codeCounter1 = path.join(SCRATCH, 'impl-e2e-code-r1-counts.json');
+  const codeScenario1 = path.join(SCRATCH, 'impl-e2e-code-r1-scenario.json');
+  fs.writeFileSync(codeScenario1, JSON.stringify({
+    logFile: codeLog1,
+    counterFile: codeCounter1,
+    rules: {
+      'codex:primary-codex': {
+        status: 'failed',
+        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 4:45 PM' } }],
+        finalMessage: '',
+      },
+      'claude:fallback-claude': [
+        { status: 'completed', finalMessage: oneMainFinding(codeHead1) },
+        { status: 'completed', finalMessage: finalAgreed(codeHead1) },
+      ],
+      'claude:primary-claude': { status: 'completed', finalMessage: debateAgree(codeHead1) },
+    },
+  }));
+  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'impl-code-sess', '--cwd', codeRepo, '--adopt', '--base', codeBase, '--reason', 'local']);
+  const runId = JSON.parse(begin.stdout).runId;
+  const codeRev1 = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: codeScenario1 });
+  assert.equal(codeRev1.status, 0, codeRev1.stderr + codeRev1.stdout);
+  const codeDoc1 = JSON.parse(codeRev1.stdout);
+  assert.equal(codeDoc1.runStatus, 'awaiting_verdict', JSON.stringify(codeDoc1));
+  assert.equal(codeDoc1.failovers.length, 1);
+  assert.equal(codeDoc1.failovers[0].fromLane, 'review-main');
+  assert.equal(codeDoc1.failovers[0].toLane, 'review-lite');
+
+  // Round 2 resets to primary review-main.
+  fs.writeFileSync(path.join(codeRepo, 'app.js'), '// r2\nexport const value = 20;\n');
+  assert.equal(spawnSync('git', ['add', '-A'], { cwd: codeRepo }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '--amend', '--no-edit', '-q'], { cwd: codeRepo }).status, 0);
+  const codeHead2 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: codeRepo, encoding: 'utf8' }).stdout.trim();
+  const codeVerdict = path.join(SCRATCH, 'impl-code-verdict-r1.json');
+  fs.writeFileSync(codeVerdict, JSON.stringify({
+    review_rating: 8, no_further_review: false,
+    verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'fixed', evidence: 'app.js:1', change: 'added note', fixed: true }],
+    contest_rulings: [], assumptions: [], missed: [], checks: [{ command: 'npm test', result: 'passed' }],
+  }));
+  assert.equal(runCli(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', codeVerdict]).status, 0);
+  const codeLog2 = path.join(SCRATCH, 'impl-e2e-code-r2.jsonl');
+  const codeScenario2 = path.join(SCRATCH, 'impl-e2e-code-r2-scenario.json');
+  fs.writeFileSync(codeScenario2, JSON.stringify({
+    logFile: codeLog2,
+    rules: {
+      'codex:primary-codex': { status: 'completed', finalMessage: cleanMainFindings(codeHead2) },
+      'claude:primary-claude': { status: 'completed', finalMessage: debateClean(codeHead2) },
+    },
+  }));
+  const codeRev2 = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: codeScenario2 });
+  assert.equal(codeRev2.status, 0, codeRev2.stderr + codeRev2.stdout);
+  assert.deepEqual(
+    fs.readFileSync(codeLog2, 'utf8').trim().split('\n').map(l => { const c = JSON.parse(l); return `${c.impl}:${c.model}`; }),
+    ['codex:primary-codex', 'claude:primary-claude'],
+  );
+
+  // (c) plan review with fallbackByImplementer only + privacy check on finish.
+  const planRepo = makeRepo('repo-impl-e2e-plan');
+  writeSettings({ fallbackByImplementer: { codex: ['plan-alt-claude'] } });
+  const planLog = path.join(SCRATCH, 'impl-e2e-plan-calls.jsonl');
+  const planScenario = path.join(SCRATCH, 'impl-e2e-plan-scenario.json');
+  fs.writeFileSync(planScenario, JSON.stringify({
+    logFile: planLog,
+    rules: {
+      'codex:plan-codex': {
+        status: 'failed',
+        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 8:30 PM' } }],
+        finalMessage: '',
+      },
+      'claude:plan-claude': { status: 'completed', finalMessage: validPlanReview('Secondary ok.', 9) },
+      'claude:alt-claude': { status: 'completed', finalMessage: validPlanReview('Fallback primary ok.', 8) },
+    },
+  }));
+  const planFile = path.join(SCRATCH, 'impl-e2e-plan.md');
+  fs.writeFileSync(planFile, '# Implementer Fallback Plan\n\nBody.\n');
+  const planRes = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'impl-plan-sess', '--cwd', planRepo, '--plan', planFile], { FAKE_RELAY_SCENARIO: planScenario });
+  assert.equal(planRes.status, 0, planRes.stderr + planRes.stdout);
+  const planDoc = JSON.parse(planRes.stdout);
+  assert.equal(planDoc.runStatus, 'awaiting_verdict', JSON.stringify(planDoc));
+  assert.deepEqual(planDoc.reviewers.map(r => r.lane), ['plan-alt-claude', 'plan-debate']);
+  assert.equal(planDoc.failovers.length, 1);
+  assert.equal(planDoc.failovers[0].fromLane, 'plan-main');
+  assert.equal(planDoc.failovers[0].toLane, 'plan-alt-claude');
+
+  const planVerdict = path.join(SCRATCH, 'impl-plan-verdict.json');
+  fs.writeFileSync(planVerdict, JSON.stringify({ review_rating: 9, no_further_review: false, verdicts: [], contest_rulings: [], assumptions: [], missed: [] }));
+  assert.equal(runCli(['plan', 'verdict', '--run', planDoc.runId, '--round', '1', '--plan', planFile, '--verdicts', planVerdict]).status, 0);
+  const planFin = runCli(['plan', 'finish', '--run', planDoc.runId, '--plan', planFile]);
+  assert.equal(planFin.status, 0, planFin.stderr + planFin.stdout);
+  assert.doesNotMatch(JSON.parse(planFin.stdout).reviewSection, /plan-alt-claude|plan-main|8:30 PM|failover|fell back/i);
+});
+
+test('setup lanes --fallback-implementer validates inputs, combines with --fallback-lane in one write, clears, and deduplicates same-implementer warnings', async () => {
+  const repo = makeRepo('repo-setup-impl');
+  writeProjectLanes(repo, { 'proj-only-alt': { implementer: 'claude', model: 'm' } }, { trust: true });
+
+  // Reject unknown implementer, project-only target, and missing target.
+  const badImpl = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'claude-code=review-lite']);
+  assert.equal(badImpl.status, 2);
+  assert.match(badImpl.stdout + badImpl.stderr, /invalid implementer/);
+
+  const badProj = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'codex=proj-only-alt']);
+  assert.equal(badProj.status, 2);
+  assert.match(badProj.stdout + badProj.stderr, /must use a global binding/);
+
+  const badMissing = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'codex=missing-lane']);
+  assert.equal(badMissing.status, 2);
+  assert.match(badMissing.stdout + badMissing.stderr, /not configured/);
+
+  // Dry-run prints implementer fallbacks without writing.
+  const dry = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'codex=review-lite,plan-alt-claude']);
+  assert.equal(dry.status, 0, dry.stderr + dry.stdout);
+  assert.match(dry.stdout, /fallback implementers: codex -> review-lite, plan-alt-claude/);
+  assert.match(dry.stdout, /dry run: add --write/);
+  assert.equal(fs.existsSync(path.join(HOME, 'settings.json')), false);
+
+  // Same-implementer warning is emitted once for duplicate targets in one spec.
+  const dupWarn = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'codex=plan-alt-codex,plan-alt-codex']);
+  assert.equal(dupWarn.status, 0, dupWarn.stderr + dupWarn.stdout);
+  assert.equal((dupWarn.stdout.match(/uses the same implementer/g) || []).length, 1);
+
+  // Overwriting or clearing an earlier same-implementer spec emits zero stale warnings.
+  const overwritten = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'codex=plan-alt-codex', '--fallback-implementer', 'codex=review-lite']);
+  assert.equal(overwritten.status, 0, overwritten.stderr + overwritten.stdout);
+  assert.doesNotMatch(overwritten.stdout, /uses the same implementer/);
+  const clearedInSameRun = runCli(['setup', 'lanes', '--cwd', repo, '--fallback-implementer', 'codex=plan-alt-codex', '--fallback-implementer', 'codex=']);
+  assert.equal(clearedInSameRun.status, 0, clearedInSameRun.stderr + clearedInSameRun.stdout);
+  assert.doesNotMatch(clearedInSameRun.stdout, /uses the same implementer/);
+
+  // Combined --fallback-lane and --fallback-implementer with --write prompts once for settings.json and saves both.
+  writeGlobalLanes({
+    'review-main': { implementer: 'codex', model: 'primary-codex' },
+    'review-debate': { implementer: 'claude', model: 'primary-claude' },
+    'review-lite': { implementer: 'claude', model: 'fallback-claude' },
+    'plan-main': { implementer: 'codex', model: 'plan-codex' },
+    'plan-main-claude': { implementer: 'codex', model: 'plan-codex' },
+    'plan-main-codex': { implementer: 'codex', model: 'plan-codex' },
+    'plan-main-opencode': { implementer: 'opencode', model: 'provider/reachable-model' },
+    'plan-debate': { implementer: 'claude', model: 'plan-claude' },
+    'plan-alt-claude': { implementer: 'claude', model: 'alt-claude' },
+    'plan-alt-codex': { implementer: 'codex', model: 'alt-codex' },
+  });
+  let prompts = 0;
+  await setup.lanesCommand({
+    cwd: repo,
+    fallbackLane: ['review-main=review-lite'],
+    fallbackImplementer: ['codex=plan-alt-claude'],
+    write: true,
+  }, () => { prompts += 1; return 'y'; });
+  assert.equal(prompts, 1, 'combined fallback flags should confirm settings.json once');
+  assert.deepEqual(common.readSettings(HOME), {
+    fallbackLanes: { 'review-main': ['review-lite'] },
+    fallbackByImplementer: { codex: ['plan-alt-claude'] },
+  });
+
+  // Clearing <impl>= removes fallbackByImplementer while keeping fallbackLanes intact.
+  await setup.lanesCommand({ cwd: repo, fallbackImplementer: ['codex='], write: true }, () => 'y');
+  assert.deepEqual(common.readSettings(HOME), { fallbackLanes: { 'review-main': ['review-lite'] } });
+});
+
+test('setup doctor validates fallbackByImplementer: healthy, same-implementer warn, broken/non-global fail, schema-invalid hand-edit hint, binary lookup, and OpenCode warn', async () => {
+  const repo = makeRepo('repo-doctor-impl');
+  writeProjectLanes(repo, { 'proj-only-alt': { implementer: 'claude', model: 'm' } }, { trust: true });
+
+  // Healthy implementer fallback -> exit 0.
+  writeSettings({ fallbackByImplementer: { codex: ['review-lite'], claude: ['plan-main-opencode'] } });
+  const ok = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+  assert.match(ok.stdout, /✓ fallback implementer codex -> review-lite:/);
+  assert.match(ok.stdout, /✓ fallback implementer claude -> plan-main-opencode:/);
+
+  // Same-implementer fallback -> warning (exit 0), fallbackOk remains true.
+  writeSettings({ fallbackByImplementer: { codex: ['plan-alt-codex'] } });
+  const sameReady = await setup.reviewerReadiness(repo, { seats: ['claude'], home: HOME });
+  assert.equal(sameReady.ok, true);
+  assert.equal(sameReady.fallbackOk, true);
+  const sameDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+  assert.equal(sameDoc.status, 0, sameDoc.stderr + sameDoc.stdout);
+  assert.match(sameDoc.stdout, /! fallback implementer codex -> plan-alt-codex:.*uses the same implementer \(codex\)/);
+
+  // Missing target -> fail (exit 1), reviewerReadiness().ok stays true, fallbackOk is false, repair hint names --fallback-implementer.
+  writeSettings({ fallbackByImplementer: { codex: ['does-not-exist'] } });
+  const missingReady = await setup.reviewerReadiness(repo, { seats: ['claude'], home: HOME });
+  assert.equal(missingReady.ok, true);
+  assert.equal(missingReady.fallbackOk, false);
+  const missingDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+  assert.equal(missingDoc.status, 1, missingDoc.stdout);
+  assert.match(missingDoc.stdout, /✗ fallback implementer codex -> does-not-exist:.*not configured/);
+  assert.match(missingDoc.stdout, /repair fallbacks:.*--fallback-implementer/);
+
+  // Project-only target -> fail (exit 1).
+  writeSettings({ fallbackByImplementer: { codex: ['proj-only-alt'] } });
+  const projDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+  assert.equal(projDoc.status, 1, projDoc.stdout);
+  assert.match(projDoc.stdout, /✗ fallback implementer codex -> proj-only-alt:.*must use a global binding/);
+
+  // Schema-invalid unknown implementer key -> fail (exit 1), reviewerReadiness().ok stays true, fallbackOk is false, hand-edit settings.json hint (not setup lanes).
+  writeSettings({ fallbackByImplementer: { 'claude-code': ['review-lite'] } });
+  const schemaReady = await setup.reviewerReadiness(repo, { seats: ['claude'], home: HOME });
+  assert.equal(schemaReady.ok, true);
+  assert.equal(schemaReady.fallbackOk, false);
+  const schemaDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+  assert.equal(schemaDoc.status, 1, schemaDoc.stdout);
+  assert.match(schemaDoc.stdout, /✗ fallback settings\.json:.*invalid implementer/);
+  assert.match(schemaDoc.stdout, /repair settings:.*edit .*settings\.json by hand/);
+  assert.doesNotMatch(schemaDoc.stdout, /repair fallbacks:/);
+
+  // Unreachable isolated OpenCode model via fallbackByImplementer -> warn (exit 0).
+  writeSettings({ fallbackByImplementer: { codex: ['opencode-unreachable'] } });
+  const ocWarn = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+  assert.equal(ocWarn.status, 0, ocWarn.stderr + ocWarn.stdout);
+  assert.match(ocWarn.stdout, /✓ fallback implementer codex -> opencode-unreachable:/);
+  assert.match(ocWarn.stdout, /! isolated provider\/missing-model: not available to an isolated reviewer/);
+
+  // Binary name lookup (cursor -> cursor-agent): passes when cursor-agent is on PATH and fails naming cursor-agent when absent.
+  const cursorRelayDir = path.join(FAKE_SKILLS, 'cursor-delegate', 'scripts');
+  fs.mkdirSync(cursorRelayDir, { recursive: true });
+  fs.writeFileSync(path.join(cursorRelayDir, 'relay.mjs'), FAKE_RELAY_SRC.replace("process.env.FAKE_IMPL || 'unknown'", JSON.stringify('cursor')), { mode: 0o755 });
+  const cursorBin = path.join(BIN, 'cursor-agent');
+  writeGlobalLanes({
+    'review-main': { implementer: 'codex', model: 'primary-codex' },
+    'review-debate': { implementer: 'claude', model: 'primary-claude' },
+    'plan-main': { implementer: 'codex', model: 'plan-codex' },
+    'plan-debate': { implementer: 'claude', model: 'plan-claude' },
+    'cursor-alt': { implementer: 'cursor', model: 'cursor-m' },
+  });
+  writeSettings({ fallbackByImplementer: { codex: ['cursor-alt'] } });
+  try {
+    fs.rmSync(cursorBin, { force: true });
+    const missingCursor = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+    assert.equal(missingCursor.status, 1, missingCursor.stdout);
+    assert.match(missingCursor.stdout, /cursor \(cursor-agent\) is not on PATH/);
+
+    fs.writeFileSync(cursorBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const okCursor = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+    assert.equal(okCursor.status, 0, okCursor.stderr + okCursor.stdout);
+    assert.match(okCursor.stdout, /✓ fallback implementer codex -> cursor-alt: cursor cursor-m \(global\)/);
+  } finally {
+    fs.rmSync(cursorBin, { force: true });
+    fs.rmSync(path.join(FAKE_SKILLS, 'cursor-delegate'), { recursive: true, force: true });
+  }
+});
