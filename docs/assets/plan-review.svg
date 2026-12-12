@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 332" role="img" aria-labelledby="title desc">
+  <title id="title">One checkout plan, two independent reviews</title>
+  <desc id="desc">Two reviewers check the same retry plan. Your agent verifies their concerns against the code and revises the plan to reuse the order key and test a lost response. Revisions can go back for review, up to three rounds.</desc>
+  <style>
+    text { font: 600 20px system-ui, sans-serif; fill: #f7f7f2 }
+    .label { font: 700 14px system-ui, sans-serif; letter-spacing: 1.5px; fill: #8ddaca }
+    .note { font: 500 17px system-ui, sans-serif; fill: #d2e2dd }
+    .route { stroke: #82ccbb; stroke-width: 2; fill: none }
+    .pulse { display: none }
+    @media (prefers-reduced-motion: no-preference) {
+      .pulse { display: inline; stroke: #faffcc; stroke-width: 5; stroke-dasharray: 16 150; stroke-dashoffset: 16; animation: flow 4.8s ease-out 1 both }
+      .join { animation-delay: 1.25s; animation-duration: 3.55s }
+      @keyframes flow { 0% { stroke-dashoffset: 16 } 42%,100% { stroke-dashoffset: -110 } }
+    }
+  </style>
+  <defs>
+    <path id="split" pathLength="100" d="M213 142 H239 Q255 142 255 126 V91 Q255 75 271 75 H293"/>
+    <path id="merge" pathLength="100" d="M601 75 H622 Q638 75 638 91 V126 Q638 142 654 142 H682"/>
+    <path id="arrow" d="M-8 -5 L0 0 -8 5" fill="none" stroke="#82ccbb" stroke-width="2.5"/>
+  </defs>
+  <rect width="960" height="332" rx="18" fill="#202b29"/>
+  <g class="route">
+    <use href="#split"/><use href="#split" transform="translate(0 284) scale(1 -1)"/>
+    <use href="#merge"/><use href="#merge" transform="translate(0 284) scale(1 -1)"/>
+    <use href="#split" class="pulse"/><use href="#split" class="pulse" transform="translate(0 284) scale(1 -1)"/>
+    <use href="#merge" class="pulse join"/><use href="#merge" class="pulse join" transform="translate(0 284) scale(1 -1)"/>
+    <path stroke-dasharray="5 6" d="M807 233 V282 Q807 300 789 300 H132 Q114 300 114 282 V219"/>
+  </g>
+  <use href="#arrow" x="293" y="75"/><use href="#arrow" x="293" y="209"/>
+  <use href="#arrow" x="682" y="142"/><use href="#arrow" transform="translate(114 219) rotate(-90)"/>
+  <g fill="#2c3b38" stroke="#53746b">
+    <rect x="22" y="72" width="191" height="140" rx="14"/>
+    <rect x="300" y="18" width="301" height="114" rx="14"/>
+    <rect x="300" y="152" width="301" height="114" rx="14"/>
+    <rect x="689" y="51" width="247" height="182" rx="14" fill="#164e44" stroke="#82ccbb"/>
+  </g>
+  <text x="42" y="110" class="label">YOUR PLAN</text>
+  <text x="42" y="146">Retry checkout<tspan x="42" dy="27">on timeout</tspan></text>
+  <g transform="translate(318 23) scale(1.45833)"><path clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z" fill="#D97757" fill-rule="evenodd"></path></g>
+  <text x="362" y="46" class="label">CLAUDE CODE · LEAD</text>
+  <text x="320" y="82">What if the first order<tspan x="320" dy="25">already went through?</tspan></text>
+  <g transform="translate(321 161) scale(1.16667)"><path d="M19.503 0H4.496A4.496 4.496 0 000 4.496v15.007A4.496 4.496 0 004.496 24h15.007A4.496 4.496 0 0024 19.503V4.496A4.496 4.496 0 0019.503 0z" fill="#fff"></path><path d="M9.064 3.344a4.578 4.578 0 012.285-.312c1 .115 1.891.54 2.673 1.275.01.01.024.017.037.021a.09.09 0 00.043 0 4.55 4.55 0 013.046.275l.047.022.116.057a4.581 4.581 0 012.188 2.399c.209.51.313 1.041.315 1.595a4.24 4.24 0 01-.134 1.223.123.123 0 00.03.115c.594.607.988 1.33 1.183 2.17.289 1.425-.007 2.71-.887 3.854l-.136.166a4.548 4.548 0 01-2.201 1.388.123.123 0 00-.081.076c-.191.551-.383 1.023-.74 1.494-.9 1.187-2.222 1.846-3.711 1.838-1.187-.006-2.239-.44-3.157-1.302a.107.107 0 00-.105-.024c-.388.125-.78.143-1.204.138a4.441 4.441 0 01-1.945-.466 4.544 4.544 0 01-1.61-1.335c-.152-.202-.303-.392-.414-.617a5.81 5.81 0 01-.37-.961 4.582 4.582 0 01-.014-2.298.124.124 0 00.006-.056.085.085 0 00-.027-.048 4.467 4.467 0 01-1.034-1.651 3.896 3.896 0 01-.251-1.192 5.189 5.189 0 01.141-1.6c.337-1.112.982-1.985 1.933-2.618.212-.141.413-.251.601-.33.215-.089.43-.164.646-.227a.098.098 0 00.065-.066 4.51 4.51 0 01.829-1.615 4.535 4.535 0 011.837-1.388zm3.482 10.565a.637.637 0 000 1.272h3.636a.637.637 0 100-1.272h-3.636zM8.462 9.23a.637.637 0 00-1.106.631l1.272 2.224-1.266 2.136a.636.636 0 101.095.649l1.454-2.455a.636.636 0 00.005-.64L8.462 9.23z" fill="url(#lobe-icons-codex-_R_0_)"></path><defs><linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-codex-_R_0_" x1="12" x2="12" y1="3" y2="21"><stop stop-color="#B1A7FF"></stop><stop offset=".5" stop-color="#7A9DFF"></stop><stop offset="1" stop-color="#3941FF"></stop></linearGradient></defs></g>
+  <text x="362" y="181" class="label">CODEX · CHALLENGER</text>
+  <text x="320" y="216">Does the retry use<tspan x="320" dy="25">the same order key?</tspan></text>
+  <text x="709" y="85" class="label">YOUR AGENT</text>
+  <text x="709" y="121">Checks the code<tspan x="709" dy="26">and revises the plan</tspan></text>
+  <text x="709" y="182" class="note">Reuse the key. Test<tspan x="709" dy="23">a lost response.</tspan></text>
+  <rect x="279" y="280" width="343" height="40" fill="#202b29"/>
+  <text x="450" y="306" text-anchor="middle" class="note">Review again if needed · 3 rounds max</text>
+</svg>
