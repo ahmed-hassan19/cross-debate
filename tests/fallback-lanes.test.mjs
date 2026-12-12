@@ -1149,7 +1149,7 @@ test('setup lanes --fallback-lane validates global-only read-only targets, suppo
   assert.equal(common.readSettings(HOME).fallbackLanes, undefined);
 });
 
-test('setup doctor reports healthy fallbacks, fails broken/non-global fallbacks, and warns on unreachable isolated OpenCode fallback models', () => {
+test('setup doctor reports healthy fallbacks, fails broken/non-global fallbacks, and warns on unreachable isolated OpenCode fallback models', async () => {
   const repo = makeRepo('repo-setup-doctor');
   writeProjectLanes(repo, { 'proj-only-alt': { implementer: 'claude', model: 'm' } }, { trust: true });
 
@@ -1160,11 +1160,15 @@ test('setup doctor reports healthy fallbacks, fails broken/non-global fallbacks,
   assert.match(ok.stdout, /✓ fallback review-main -> review-lite:/);
   assert.match(ok.stdout, /✓ fallback plan-main -> plan-alt-claude:/);
 
-  // Missing fallback lane -> fail (exit 1).
+  // Missing fallback lane -> doctor fails (exit 1), while reviewerReadiness().ok stays true for required checks so the installer never throws an empty error.
   writeSettings({ fallbackLanes: { 'review-main': ['missing-lane'] } });
+  const ready = await setup.reviewerReadiness(repo, { seats: ['claude'], home: HOME });
+  assert.equal(ready.ok, true);
+  assert.equal(ready.fallbackOk, false);
   const missing = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
   assert.equal(missing.status, 1, missing.stdout);
   assert.match(missing.stdout, /✗ fallback review-main -> missing-lane:.*not configured/);
+  assert.match(missing.stdout, /repair fallbacks:/);
 
   // Project-only fallback lane -> fail (exit 1).
   writeSettings({ fallbackLanes: { 'review-main': ['proj-only-alt'] } });

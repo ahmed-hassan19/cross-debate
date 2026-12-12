@@ -516,7 +516,8 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, hom
     }
   }
   return {
-    ok: checks.every(check => check.ok) && fallbackChecks.every(check => check.ok),
+    ok: checks.every(check => check.ok),
+    fallbackOk: fallbackChecks.every(check => check.ok),
     lanes: config.lanes,
     checks,
     fallbackChecks,
@@ -574,7 +575,8 @@ async function doctorCommand(flags) {
     add(ok ? 'ok' : 'fail', label, ok ? binding : [binding, error].filter(Boolean).join(': '));
   }
   for (const row of opencodeIsolationRows(checks, [...optionalChecks, ...fallbackChecks])) add(...row);
-  if (checks.some(check => !check.ok) || fallbackChecks.some(check => !check.ok)) add('warn', 'repair reviewers', 'run npx --yes cross-debate in your own terminal; inspect project overrides and their trust if reported above');
+  if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', 'run npx --yes cross-debate in your own terminal; inspect project overrides and their trust if reported above');
+  if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', 'fix or clear fallbackLanes with setup lanes --fallback-lane <lane>= --write in your own terminal');
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
   if (lanes['review-main'] && lanes['review-debate'] && lanes['review-main'].implementer === lanes['review-debate'].implementer
     && lanes['review-main'].model === lanes['review-debate'].model) add('warn', 'code pairing', 'supported; identical CLI/model choices limit reviewer diversity');
