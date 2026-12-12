@@ -25,6 +25,8 @@ export const PLAN_LANES = { main: 'plan-main', debate: 'plan-debate' };
 export const CODE_REVIEW_LANES = ['review-main', 'review-debate'];
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const LANE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const MAX_FALLBACK_LANES = 5;
 export const SHA_RE = /^[0-9a-f]{40}$/;
 
 export const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1006,6 +1008,22 @@ export function dialArgs(dials = {}) {
 }
 /** User-level cross-debate settings, <DEBATE_HOME>/settings.json; {} when the file is absent. */
 export const settingsPath = (home = debateHome()) => path.join(home, 'settings.json');
+export function validateFallbackLanes(fallbackLanes, label = 'settings') {
+  if (fallbackLanes === undefined) return;
+  if (!fallbackLanes || typeof fallbackLanes !== 'object' || Array.isArray(fallbackLanes)) {
+    throw new Error(`${label}: fallbackLanes must be an object mapping lane names to lane-name arrays`);
+  }
+  for (const [lane, list] of Object.entries(fallbackLanes)) {
+    if (!LANE_NAME_RE.test(lane)) throw new Error(`${label}: fallbackLanes has invalid lane name ${JSON.stringify(lane)}`);
+    if (!Array.isArray(list)) throw new Error(`${label}: fallbackLanes.${lane} must be an array of lane names`);
+    if (list.length > MAX_FALLBACK_LANES) throw new Error(`${label}: fallbackLanes.${lane} may list at most ${MAX_FALLBACK_LANES} lanes`);
+    for (const alt of list) {
+      if (typeof alt !== 'string' || !LANE_NAME_RE.test(alt)) {
+        throw new Error(`${label}: fallbackLanes.${lane} has invalid fallback lane ${JSON.stringify(alt)}`);
+      }
+    }
+  }
+}
 export function readSettings(home = debateHome()) {
   const file = settingsPath(home);
   if (!fs.existsSync(file)) return {};
@@ -1014,6 +1032,7 @@ export function readSettings(home = debateHome()) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error(`${file} must hold a JSON object`);
   const keep = doc.opencodeKeepPlugins;
   if (keep !== undefined && (!Array.isArray(keep) || !keep.every(p => typeof p === 'string'))) throw new Error(`${file}: opencodeKeepPlugins must be an array of paths`);
+  validateFallbackLanes(doc.fallbackLanes, file);
   return doc;
 }
 /**

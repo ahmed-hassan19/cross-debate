@@ -14,9 +14,9 @@ import {
   parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached,
   addUsage, emptyUsage,
   repoIdentity, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
-  orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig,
+  orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings,
 } from './lib/common.mjs';
-import { failureDetails, failReviewAttempt, needsUserDecision, validateResume, authorizeResume, recordSelfReview, requireFinishDecision, resolveReviewOverride, reviewTooling, modelIdentity, orchestratorModel, reviewerLabel } from './lib/recovery.mjs';
+import { failureDetails, isRateLimitedFailoverEligible, failReviewAttempt, needsUserDecision, validateResume, authorizeResume, recordSelfReview, requireFinishDecision, resolveReviewOverride, resolveFallbackChain, reviewTooling, modelIdentity, orchestratorModel, reviewerLabel } from './lib/recovery.mjs';
 import { prepareJudge, judgeAttempt, judgeDoc, failJudge, setJudgePid, runJudgeAttempt, validateJudgeRulings } from './lib/plan-judge.mjs';
 export const TEMPLATE_PATH = path.join(SKILL_DIR, 'assets', 'review-brief.md');
 const DEFAULT_TIMEOUT = '20m';
@@ -69,7 +69,8 @@ export function reviewDoc(run, extra = {}) {
     runStatus: run.status, stopReason: run.stopReason, retryUsed: run.retryUsed,
     retryAvailable: run.status === 'review_failed' && !run.retryUsed,
     needsUserDecision: needsUserDecision(run), failureDetails: attempt?.failureDetails ?? null,
-    ...(attempt?.agents?.some(a => a.failureDetails) ? { reviewerFailures: attempt.agents.map(a => a.failureDetails).filter(Boolean) } : {}),
+    ...(attempt?.agents?.some(a => a.failureDetails) ? { reviewerFailures: attempt.agents.filter(a => a.failureDetails).map(a => ({ ...a.failureDetails, ...(a.supersededByFailover ? { supersededByFailover: true } : {}) })) } : {}),
+    ...(attempt?.failovers?.length ? { failovers: attempt.failovers } : {}),
     reviewer: attempt ? attempt.reviewer : null,
     reviewers,
     reviewerCount: reviewers.length,
@@ -97,18 +98,29 @@ export function planLanes(seat, cwd) {
   const { lanes } = loadLaneConfig(cwd);
   return Object.values(PLAN_LANES).map(lane => Object.hasOwn(lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane);
 }
-export function planPreflight(seat, cwd, override = null) {
+export function planPreflight(seat, cwd, override = null, home = debateHome()) {
   if (!SEATS.includes(seat)) return { ok: false, reason: `unsupported seat ${seat}` };
   if (!fs.existsSync(TEMPLATE_PATH)) return { ok: false, reason: `missing brief template ${TEMPLATE_PATH}` };
+  let config;
+  let settings;
   let lanes;
-  try { lanes = planLanes(seat, cwd); } catch (e) { return { ok: false, reason: `lane configuration: ${e.message}` }; }
+  try {
+    config = loadLaneConfig(cwd);
+    settings = readSettings(home);
+    lanes = Object.values(PLAN_LANES).map(lane => Object.hasOwn(config.lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane);
+  } catch (e) { return { ok: false, reason: `lane configuration: ${e.message}` }; }
+  const baseLanes = Object.values(PLAN_LANES);
   const reviewers = [];
   for (let i = 0; i < lanes.length; i++) {
     const role = i === 0 ? 'primary' : `secondary-${i}`;
     try {
-      const lane = i === 0 && override ? override : lanes[i];
-      const selected = resolveReviewOverride(cwd, lane);
-      reviewers.push({ ...selected.reviewer, role, dials: selected.dials });
+      const isOverride = Boolean(i === 0 && override);
+      const lane = isOverride ? override : lanes[i];
+      const selected = resolveReviewOverride(cwd, lane, { config });
+      const fallbacks = resolveFallbackChain(cwd, lane, {
+        config, settings, seatBaseLane: baseLanes[i], allowInheritance: !isOverride && lane !== baseLanes[i],
+      }).map(fb => ({ ...fb, role }));
+      reviewers.push({ ...selected.reviewer, role, dials: selected.dials, ...(fallbacks.length ? { fallbacks } : {}) });
     } catch (e) {
       return { ok: false, reason: `${role} reviewer preflight: ${e.message}` };
     }
@@ -298,6 +310,11 @@ function reportText(dir) {
   try { return fs.readFileSync(path.join(dir, 'result.json'), 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+function stripReviewerFallbacks(reviewer) {
+  if (!reviewer) return reviewer;
+  const { fallbacks: _fallbacks, ...rest } = reviewer;
+  return rest;
+}
 /** Read one or more relay artifact directories into the run. Rejects stale round/attempt references. */
 export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, options = {}) {
   return updateRun(home, runId, (run) => {
@@ -312,7 +329,7 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
       : [{ relayDir: relayInput, exitCode: options.exitCode ?? null, seconds: options.seconds ?? null, stderrTail: options.stderrTail ?? '' }];
     const entries = inputs.map((input, i) => ({
       ...input,
-      reviewer: input.reviewer || reviewers[i],
+      reviewer: stripReviewerFallbacks(input.reviewer || reviewers[i]),
       role: input.role || input.reviewer?.role || reviewers[i]?.role || (i === 0 ? 'primary' : `secondary-${i}`),
     }));
     if (!entries.length || entries.some(entry => !entry.reviewer)) {
@@ -322,29 +339,32 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
     const reports = [];
     const agents = [];
     const failures = [];
+    const finalByRole = new Map();
     let combinedUsage = null;
     let combinedCost = 0;
     let costKnown = false;
     entries.forEach(entry => {
-      const reviewer = entry.reviewer;
+      const reviewer = { ...entry.reviewer };
       const relayDir = entry.relayDir;
-      const agent = { ...reviewer, stage: entry.role, status: 'missing', coverage: 'unreported', seconds: entry.seconds ?? null };
+      const superseded = entry.supersededByFailover === true;
+      const agent = { ...reviewer, stage: entry.role, status: 'missing', coverage: 'unreported', seconds: entry.seconds ?? null, ...(superseded ? { supersededByFailover: true } : {}) };
       agents.push(agent);
+      if (!superseded) finalByRole.set(entry.role, reviewer);
       let result;
-      const fail = (kind, message) => {
+      const fail = (kind, message, { forceTerminal = false } = {}) => {
         const error = `${entry.role} reviewer: ${message}`;
         agent.failureDetails = failureDetails({ ...result, stderrTail: entry.stderrTail || result?.stderrTail }, kind, error, entry.role, { invalidReport: result?.status === 'completed' });
-        failures.push({ kind, error, details: agent.failureDetails });
+        if (!superseded || forceTerminal) failures.push({ kind, error, details: agent.failureDetails });
       };
       if (entry.archiveError) attempt.warnings.push(entry.archiveError);
       try {
-        if (entry.launchError) return fail('internal', entry.launchError);
+        if (entry.launchError) return fail('internal', entry.launchError, { forceTerminal: true });
         const text = reportText(relayDir);
         if ('resultAtExit' in entry && text !== entry.resultAtExit) {
           agent.status = 'changed';
           agent.coverage = 'violation';
           if (entry.resultAtExit !== null) writeAtomic(path.join(relayDir, 'result-at-exit.json'), entry.resultAtExit);
-          return fail('read_only_violation', 'relay report changed after its reviewer exited');
+          return fail('read_only_violation', 'relay report changed after its reviewer exited', { forceTerminal: true });
         }
         result = text === null ? null : JSON.parse(text);
         if (result && entry.staging && !entry.archiveError) {
@@ -360,20 +380,21 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
         Object.assign(reviewer, modelIdentity(relayDir, reviewer.model));
         Object.assign(agent, reviewer, usageFromRelayDir(reviewer.implementer, relayDir));
       } catch (error) {
-        if (agent.coverage === 'violation') return fail('read_only_violation', `changed relay report; could not save the original: ${error.message}`);
-        if (result?.readOnlyViolation !== true && result?.status !== 'timeout') return fail('internal', error.message);
+        if (agent.coverage === 'violation') return fail('read_only_violation', `changed relay report; could not save the original: ${error.message}`, { forceTerminal: true });
+        if (result?.readOnlyViolation !== true && result?.status !== 'timeout') return fail('internal', error.message, { forceTerminal: true });
       }
       if (agent.usage) combinedUsage = addUsage(combinedUsage || emptyUsage(), agent.usage);
       if (typeof agent.cost === 'number') { combinedCost += agent.cost; costKnown = true; }
       if (result?.readOnlyViolation === true) {
         agent.coverage = 'violation';
-        return fail('read_only_violation', 'relay reported a read-only violation; output rejected');
+        return fail('read_only_violation', 'relay reported a read-only violation; output rejected', { forceTerminal: true });
       }
-      if (entry.archiveError) return fail('internal', entry.archiveError);
+      if (entry.archiveError) return fail('internal', entry.archiveError, { forceTerminal: true });
       if (!result) return fail('relay', `relay exited ${entry.exitCode} without result.json`);
       if (result.status === 'timeout') return fail('timeout', 'relay watchdog timed out');
       if (Number.isInteger(entry.exitCode) && entry.exitCode !== 0) return fail('relay', `relay exited ${entry.exitCode}`);
       if (result.status !== 'completed') return fail('relay', `relay status ${result.status}${result.error ? `: ${result.error}` : ''}`);
+      if (superseded) return;
       if (agent.coverage === 'incomplete') attempt.warnings.push(`${entry.role}: read-only tripwire coverage incomplete (readOnlyViolation null)`);
       if (agent.coverage === 'unreported') attempt.warnings.push(`${entry.role}: read-only tripwire coverage unreported by this relay`);
       const doc = extractJson(result.finalMessage);
@@ -383,20 +404,36 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
       attempt.warnings.push(...validation.warnings.map(w => `${entry.role}: ${w}`));
       reports.push({ role: entry.role, reviewer, review: validation.doc });
     });
+    const finalAgents = agents.filter(a => !a.supersededByFailover);
+    const finalReviewers = reviewers.map((orig, i) => {
+      const role = orig.role || (i === 0 ? 'primary' : `secondary-${i}`);
+      return finalByRole.get(role) || stripReviewerFallbacks(orig);
+    });
     attempt.agents = agents;
     attempt.usage = combinedUsage;
     attempt.cost = costKnown ? combinedCost : null;
     const durations = agents.map(a => a.seconds).filter(Number.isFinite);
     attempt.seconds = durations.length ? durations.reduce((a, b) => a + b, 0) : null;
-    attempt.reviewerSessionId = agents[0]?.sessionId ?? null;
+    attempt.reviewerSessionId = finalAgents[0]?.sessionId ?? agents[0]?.sessionId ?? null;
     attempt.coverage = coverageForAgents(agents);
-    attempt.reviewers = reviewers;
-    attempt.reviewer = reviewers[0] || attempt.reviewer;
+    attempt.reviewers = finalReviewers;
+    attempt.reviewer = finalReviewers[0] || attempt.reviewer;
+    if (options.failovers?.length) {
+      attempt.failovers = options.failovers;
+      for (const f of options.failovers) {
+        run.warnings.push(`round ${roundNo}: ${f.role}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`);
+      }
+      if (finalReviewers.length > 1 && finalReviewers[0].implementer === finalReviewers[1].implementer && (finalReviewers[0].model ?? null) === (finalReviewers[1].model ?? null)) {
+        run.warnings.push(`round ${roundNo}: failover resulted in paired plan reviewers using the same implementer and model; reviewer diversity is reduced`);
+      }
+    }
     if (attempt.coverage === 'violation') attempt.warnings.push('Investigate and remediate the read-only violation before retrying.');
-    const failure = failures.find(f => f.details.failureClass === 'rate_limited') || failures.find(f => f.kind === 'read_only_violation') || failures[0];
+    // Prioritize read-only violations across all candidates before rate-limit failures.
+    const failure = failures.find(f => f.kind === 'read_only_violation') || failures.find(f => f.details.failureClass === 'rate_limited') || failures[0];
+    const terminalRateLimited = failures.some(f => f.details.failureClass === 'rate_limited');
     if (failure) {
       attempt.failureDetails = failure.details;
-      failAttempt(run, round, attempt, failure.kind, failure.error);
+      failAttempt(run, round, attempt, failure.kind, failure.error, null, { terminalRateLimited });
       return run;
     }
     if (reports.length !== reviewers.length) {
@@ -411,7 +448,17 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
     return run;
   });
 }
-/** Build the brief, run the relay, ingest. Marks the attempt failed on any internal error. */
+function planCandidateFailoverDecision(entry, role) {
+  if (entry.launchError || typeof entry.resultAtExit !== 'string') return { eligible: false, details: null };
+  let parsed;
+  try { parsed = JSON.parse(entry.resultAtExit); } catch { return { eligible: false, details: null }; }
+  if (!parsed || typeof parsed !== 'object') return { eligible: false, details: null };
+  const kind = parsed.readOnlyViolation === true ? 'read_only_violation' : (parsed.status === 'timeout' ? 'timeout' : 'relay');
+  const details = failureDetails({ ...parsed, stderrTail: entry.stderrTail || parsed.stderrTail }, kind, '', role, { invalidReport: parsed.status === 'completed' });
+  const eligible = isRateLimitedFailoverEligible({ result: parsed, failure: kind, failureDetails: details });
+  return { eligible, details };
+}
+/** Build the brief, run the relay (with per-slot rate-limit failover), ingest. Marks the attempt failed on any internal error. */
 export async function runAttempt(home, runId, roundNo, attemptNo) {
   const run = loadRun(home, runId);
   const round = run.rounds[roundNo - 1];
@@ -420,48 +467,122 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
   const dir = runDir(home, runId);
   const attemptDir = path.join(dir, attempt.dir);
   try {
-    const snapshot = splitPlan(fs.readFileSync(path.join(dir, round.planPath), 'utf8'));
+    const planSnapshotPath = path.join(dir, round.planPath);
+    const snapshot = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
     if (snapshot.error || snapshot.digest !== round.planDigest) throw new Error('stored plan snapshot changed before review');
     const planBody = snapshot.body;
+    const planBytes = Buffer.byteLength(planBody);
+    const historyBytes = Buffer.byteLength(renderHistory(run, roundNo));
     const reviewers = reviewersForAttempt(attempt);
     const repo = repoIdentity(run.cwd);
-    const inWorktree = dir => {
-      const relative = path.relative(repo.worktreeRoot, fs.realpathSync(dir));
+    const inWorktree = targetDir => {
+      const relative = path.relative(repo.worktreeRoot, fs.realpathSync(targetDir));
       return relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative);
     };
     const stage = repo && reviewers.length > 1 && inWorktree(attemptDir);
-    const stageParent = stage && [os.tmpdir(), os.homedir()].find(dir => !inWorktree(dir));
+    const stageParent = stage && [os.tmpdir(), os.homedir()].find(d => !inWorktree(d));
     if (stage && !stageParent) throw new Error('set the OS temporary directory outside the checkout for paired plan review');
-    const entries = reviewers.map((reviewer, i) => {
+
+    const slots = reviewers.map((reviewer, i) => {
       const role = reviewer.role || (i === 0 ? 'primary' : `secondary-${i}`);
       const suffix = i === 0 ? '' : `-${role}`;
+      const primary = stripReviewerFallbacks(reviewer);
+      const candidates = [primary, ...(reviewer.fallbacks || []).map(fb => ({ ...stripReviewerFallbacks(fb), role }))];
+      const stagingRoot = stage ? fs.mkdtempSync(path.join(stageParent, 'debate-plan-slot-')) : null;
       const briefPath = path.join(attemptDir, `brief${suffix}.md`);
       const relayDir = path.join(attemptDir, `relay${suffix}`);
-      const entry = { role, reviewer, relayDir };
+      const initialEntry = { role, reviewer: primary, relayDir };
+      const promptSizes = [];
       try {
-        const brief = buildBrief(run, roundNo, planBody, reviewer, role);
+        const brief = buildBrief(run, roundNo, planBody, primary, role);
         fs.writeFileSync(briefPath, brief, { mode: 0o600 });
-        updateRun(home, runId, cur => {
-          const at = cur.rounds[roundNo - 1].attempts[attemptNo - 1];
-          (at.promptSizes ||= []).push({ role, planBytes: Buffer.byteLength(planBody), historyBytes: Buffer.byteLength(renderHistory(run, roundNo)), briefBytes: Buffer.byteLength(brief) });
-          return cur;
-        });
+        promptSizes.push({ role, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief) });
         fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
-        if (stage) entry.staging = fs.mkdtempSync(path.join(stageParent, 'debate-plan-relay-'));
-        const extraArgs = reviewer.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
-        entry.options = { implementer: reviewer.implementer, dials: reviewer.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs };
-      } catch (error) { entry.launchError = error.message; }
-      return entry;
+        if (stage) {
+          initialEntry.staging = path.join(stagingRoot, 'relay-0');
+          fs.mkdirSync(initialEntry.staging, { recursive: true, mode: 0o700 });
+        }
+        const extraArgs = primary.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
+        initialEntry.options = { implementer: primary.implementer, dials: primary.dials, briefPath, cwd: run.cwd, outDir: initialEntry.staging || relayDir, timeout: run.timeout, extraArgs };
+      } catch (error) { initialEntry.launchError = error.message; }
+      return { role, suffix, candidates, stagingRoot, initialEntry, promptSizes, entries: [], failovers: [] };
     });
-    await Promise.all(entries.map(async entry => {
-      if (entry.launchError) return;
-      try {
-        Object.assign(entry, await runRelayAsync(entry.options));
-        entry.resultAtExit = reportText(entry.options.outDir);
-      } catch (error) { entry.launchError = error.message; }
+
+    // Zero writes inside attemptDir / run.json and zero worker stdout/stderr while Promise.all is in flight.
+    await Promise.all(slots.map(async slot => {
+      for (let k = 0; k < slot.candidates.length; k++) {
+        const candidate = slot.candidates[k];
+        let entry;
+        if (k === 0) {
+          entry = slot.initialEntry;
+        } else {
+          const briefName = `brief${slot.suffix}-fallback-${k}.md`;
+          const relayName = `relay${slot.suffix}-fallback-${k}`;
+          const relayDir = path.join(attemptDir, relayName);
+          entry = { role: slot.role, reviewer: candidate, relayDir };
+          try {
+            const recheck = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
+            if (recheck.error || recheck.digest !== round.planDigest) throw new Error('stored plan snapshot changed before fallback review');
+            const brief = buildBrief(run, roundNo, planBody, candidate, slot.role);
+            const briefPath = stage ? path.join(slot.stagingRoot, briefName) : path.join(attemptDir, briefName);
+            fs.writeFileSync(briefPath, brief, { mode: 0o600 });
+            if (stage) {
+              entry.stagedBrief = briefPath;
+              entry.destBrief = path.join(attemptDir, briefName);
+              entry.staging = path.join(slot.stagingRoot, `relay-${k}`);
+              fs.mkdirSync(entry.staging, { recursive: true, mode: 0o700 });
+            } else {
+              fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
+            }
+            slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief) });
+            const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
+            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs };
+          } catch (error) { entry.launchError = error.message; }
+        }
+        if (!entry.launchError) {
+          try {
+            Object.assign(entry, await runRelayAsync(entry.options));
+            entry.resultAtExit = reportText(entry.options.outDir);
+          } catch (error) { entry.launchError = error.message; }
+        }
+        slot.entries.push(entry);
+        if (k + 1 >= slot.candidates.length) break;
+        const { eligible, details } = planCandidateFailoverDecision(entry, slot.role);
+        if (!eligible) break;
+        entry.supersededByFailover = true;
+        const next = slot.candidates[k + 1];
+        slot.failovers.push({
+          role: slot.role,
+          fromLane: candidate.lane ?? null,
+          fromImplementer: candidate.implementer,
+          fromModel: candidate.model ?? candidate.dials?.model ?? null,
+          toLane: next.lane ?? null,
+          toImplementer: next.implementer,
+          toModel: next.model ?? next.dials?.model ?? null,
+          failureClass: 'rate_limited',
+          resetHint: details?.resetHint ?? null,
+          seconds: entry.seconds ?? null,
+          at: nowIso(),
+        });
+      }
     }));
-    for (const entry of entries.filter(e => e.staging)) {
+
+    const allPromptSizes = slots.flatMap(s => s.promptSizes);
+    if (allPromptSizes.length) {
+      updateRun(home, runId, cur => {
+        const at = cur.rounds[roundNo - 1].attempts[attemptNo - 1];
+        (at.promptSizes ||= []).push(...allPromptSizes);
+        return cur;
+      });
+    }
+    const allEntries = slots.flatMap(s => s.entries);
+    const allFailovers = slots.flatMap(s => s.failovers);
+    for (const entry of allEntries.filter(e => e.staging)) {
       try {
+        if (entry.stagedBrief && entry.destBrief) {
+          fs.cpSync(entry.stagedBrief, entry.destBrief, { force: false, errorOnExist: true, verbatimSymlinks: true });
+        }
+        if (!fs.existsSync(entry.relayDir)) fs.mkdirSync(entry.relayDir, { recursive: true, mode: 0o700 });
         if (!fs.lstatSync(entry.relayDir).isDirectory()) throw new Error('relay archive directory was replaced');
         for (const file of fs.readdirSync(entry.staging)) {
           fs.cpSync(path.join(entry.staging, file), path.join(entry.relayDir, file), { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
@@ -472,7 +593,11 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
         entry.archiveError = `artifacts retained at ${entry.staging}: ${error.message}`;
       }
     }
-    return ingestPlanReview(home, runId, roundNo, attemptNo, entries);
+    for (const slot of slots.filter(s => s.stagingRoot)) {
+      if (slot.entries.some(e => e.archiveError)) continue;
+      try { fs.rmSync(slot.stagingRoot, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+    return ingestPlanReview(home, runId, roundNo, attemptNo, allEntries, { failovers: allFailovers });
   } catch (e) {
     return updateRun(home, runId, (cur) => {
       const rd = cur.rounds[roundNo - 1];
@@ -710,7 +835,7 @@ async function reviewCommand(flags) {
       inputSource = { sourcePath: plan.sourcePath, origin: plan.origin };
     }
   }
-  const preflight = planPreflight(run.seat, run.cwd, flags.reviewerLane || run.reviewerLane);
+  const preflight = planPreflight(run.seat, run.cwd, flags.reviewerLane || run.reviewerLane, home);
   if (!preflight.ok) {
     const cur = updateRun(home, run.runId, (r) => { r.preflight = { status: 'failed', reason: preflight.reason, at: nowIso() }; if (r.status === 'new') r.status = 'preflight_failed'; return r; });
     printJson(reviewDoc(cur, { status: 'preflight_failed', error: preflight.reason }));

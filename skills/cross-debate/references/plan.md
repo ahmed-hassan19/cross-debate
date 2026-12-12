@@ -83,6 +83,10 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s`. Every other
    Never start a fourth round.
 
 6. A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
+   If `fallbackLanes` is configured in `<DEBATE_HOME>/settings.json`, each reviewer slot fails over independently
+   only on verified terminal `rate_limited` failures (seat lanes `plan-main-<seat>` inherit `plan-main` unless
+   overridden or set to `[]`; manual `--reviewer-lane` overrides do not inherit). Every round starts at the primary
+   lane, and failover metadata stays in local run artifacts rather than the finished plan file.
    For other reviewer failures, retry the paired review once per run with plan review --run "<run>" --retry.
    For a read-only violation, reject the output and investigate/remediate before any retry.
    Use the same execution rule. After that retry fails, STOP and ask the user.

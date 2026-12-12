@@ -15,11 +15,11 @@ import {
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
   commitsInRange as listCommits, startFingerprint, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
-  loadLaneConfig, childEnv, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
+  loadLaneConfig, readSettings, childEnv, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
   scopeWarning, withRepositoryScopeLock,
 } from './lib/common.mjs';
-import { failReviewAttempt, failureDetails, needsUserDecision, validateResume, authorizeResume, recordSelfReview, requireFinishDecision, resolveReviewOverride, modelIdentity, orchestratorModel } from './lib/recovery.mjs';
+import { failReviewAttempt, failureDetails, needsUserDecision, validateResume, authorizeResume, recordSelfReview, requireFinishDecision, resolveReviewOverride, resolveFallbackChain, modelIdentity, orchestratorModel } from './lib/recovery.mjs';
 
 const DEFAULT_TIMEOUT = '30m';
 export const TERMINAL_OUTCOMES = new Set(['passed', 'waived']);
@@ -89,6 +89,7 @@ export function codeDoc(run, extra = {}) {
     assumptions: [], contests: [],
     usage: sums.usage, cost: sums.cost, tokensComplete: sums.complete, seconds: attempt ? attempt.seconds : null,
     agents: attempt ? attempt.agents : [],
+    ...(attempt?.failovers?.length ? { failovers: attempt.failovers } : {}),
     orchestratorModel: run.orchestratorModel ?? null,
     secretScan: run.code.secretScan, nothingToReview: run.code.nothingToReview,
     error: attempt && attempt.error ? attempt.error : run.preflight ? run.preflight.reason : null,
@@ -274,10 +275,19 @@ export function codePreflight(home, run, { skipLanes = false } = {}) {
   const hits = scanDiffForSecrets(diff);
   if (hits.length) return { ok: false, status: 'secrets_detected', reason: `${hits.length} potential secret(s) in the outgoing diff; inspect the locations, correct the candidate, amend, and review again`, hits, candidateCommit, candidateTree, warnings };
   if (!skipLanes) {
+    let config;
+    let settings;
+    try {
+      config = loadLaneConfig(root);
+      settings = readSettings(home);
+    } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     for (const lane of CODE_REVIEW_LANES) {
       const stage = lane === 'review-main' ? 'main' : 'debate';
-      try { resolveReviewOverride(root, run.laneOverrides?.[stage] || lane, { globalOnly: true }); }
-      catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
+      const chosen = run.laneOverrides?.[stage] || lane;
+      try {
+        resolveReviewOverride(root, chosen, { globalOnly: true, config });
+        resolveFallbackChain(root, chosen, { config, settings });
+      } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     }
   }
   return { ok: true, candidateCommit, candidateTree, root, warnings, hits: [] };
@@ -358,7 +368,9 @@ export function joinBackendFindings(backendRun, roundNo) {
   if (!Array.isArray(finalDoc.findings)) return { error: 'final stage findings are not an array' };
   const dispositions = new Map(finalDoc.findings.map(f => [f.id, f]));
   const verdicts = new Map((debate.verdicts || []).map(v => [v.id, v]));
-  const all = [...main.findings.map(f => ({ ...f, lane: 'review-main' })), ...debate.new_findings.map(f => ({ ...f, lane: 'review-debate' }))];
+  const mainLane = backendRun.stages?.main?.who?.lane || 'review-main';
+  const debateLane = backendRun.stages?.debate?.who?.lane || 'review-debate';
+  const all = [...main.findings.map(f => ({ ...f, lane: mainLane })), ...debate.new_findings.map(f => ({ ...f, lane: debateLane }))];
   const findings = [];
   for (const f of all) {
     const d = dispositions.get(f.id);
@@ -373,18 +385,36 @@ export function joinBackendFindings(backendRun, roundNo) {
   for (const id of dispositions.keys()) if (!all.some(f => f.id === id)) return { error: `final disposition ${id} has no source finding` };
   return { findings, summary: finalDoc.summary || main.summary || '' };
 }
+function agentRecordFromDir(stage, dir, role, secondsFallback, { supersededByFailover = false } = {}) {
+  const implementer = role ? role.implementer : null;
+  const info = usageFromRelayDir(implementer, dir);
+  const result = readJsonIfExists(path.join(dir, 'result.json')) || {};
+  const seconds = secondsFallback ?? (result.startedAt && result.finishedAt ? Math.round((Date.parse(result.finishedAt) - Date.parse(result.startedAt)) / 1000) : null);
+  const failureKind = result.status === 'timeout' ? 'timeout' : 'backend';
+  const requested = role?.dials?.model ?? role?.model ?? null;
+  return {
+    stage, lane: role ? role.lane : null, implementer,
+    model: result.model ?? requested, ...modelIdentity(dir, requested),
+    failureDetails: result.status !== 'completed' ? failureDetails(result, failureKind, '', stage) : null,
+    dials: { effort: result.effort ?? null, variant: result.variant ?? null },
+    sessionId: info.sessionId, seconds, usage: info.usage, cost: info.cost, coverage: info.coverage, status: info.status,
+    ...(supersededByFailover ? { supersededByFailover: true } : {}),
+  };
+}
 function agentsFromBackend(backendDir, backendRun, attempt) {
   const who = (backendRun && backendRun.who) || attempt.reviewers || {};
-  const stages = [['main', who.main], ['debate', who.debate], ['final', who.main]];
+  const stages = [['main', 'main'], ['debate', 'debate'], ['final', 'main']];
   const agents = [];
-  for (const [stage, role] of stages) {
+  for (const [stage, roleKey] of stages) {
+    const stageLog = backendRun?.stages?.[stage];
+    for (const f of stageLog?.failovers || []) {
+      if (!f?.artifactDir || !fs.existsSync(path.join(f.artifactDir, 'result.json'))) continue;
+      agents.push(agentRecordFromDir(stage, f.artifactDir, { implementer: f.fromImplementer, lane: f.fromLane, model: f.fromModel }, f.seconds ?? null, { supersededByFailover: true }));
+    }
     const dir = path.join(backendDir, stage);
     if (!fs.existsSync(path.join(dir, 'result.json'))) continue;
-    const implementer = role ? role.implementer : null;
-    const info = usageFromRelayDir(implementer, dir);
-    const result = readJsonIfExists(path.join(dir, 'result.json')) || {};
-    const seconds = backendRun && backendRun.stages && backendRun.stages[stage] ? backendRun.stages[stage].seconds ?? null : (result.startedAt && result.finishedAt ? Math.round((Date.parse(result.finishedAt) - Date.parse(result.startedAt)) / 1000) : null);
-    agents.push({ stage, lane: role ? role.lane : null, implementer, model: result.model ?? role?.model ?? null, ...modelIdentity(dir, role?.model ?? null), failureDetails: result.status !== 'completed' ? failureDetails(result, 'backend', '', stage) : null, dials: { effort: result.effort ?? null, variant: result.variant ?? null }, sessionId: info.sessionId, seconds, usage: info.usage, cost: info.cost, coverage: info.coverage, status: info.status });
+    const role = stageLog?.who || who[roleKey];
+    agents.push(agentRecordFromDir(stage, dir, role, stageLog?.seconds ?? null));
   }
   return agents;
 }
@@ -397,6 +427,15 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     if (attempt.status !== 'running') throw usage(`attempt ${attemptNo} of round ${roundNo} is already ${attempt.status}`);
     const backendRun = readJsonIfExists(path.join(backendDir, 'run.json'));
     attempt.agents = agentsFromBackend(backendDir, backendRun, attempt).map(a => ({ ...a, sameModelAsOrchestrator: run.orchestratorModel && a.servedModel ? run.orchestratorModel === a.servedModel : null }));
+    if (backendRun?.failovers?.length) {
+      attempt.failovers = backendRun.failovers;
+      for (const f of backendRun.failovers) {
+        run.warnings.push(`round ${roundNo}: ${f.stage}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`);
+      }
+    }
+    for (const w of backendRun?.warnings || []) {
+      if (/reviewer diversity is reduced/i.test(w)) run.warnings.push(`round ${roundNo}: ${w}`);
+    }
     attempt.seconds = seconds;
     attempt.backend = { dir: backendDir, exitCode, baseSha: backendRun && backendRun.base ? backendRun.base.sha : null, snapshotCommit: backendRun ? backendRun.snapshotCommit ?? null : null, finishedAt: backendRun ? backendRun.finishedAt ?? null : null };
     if (attempt.agents.some(a => a.coverage === 'violation')) { failAttempt(run, round, attempt, 'read_only_violation', 'a reviewer relay reported a read-only violation; output rejected'); return run; }
@@ -404,10 +443,10 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
       if (a.coverage === 'incomplete') attempt.warnings.push(`${a.stage}: read-only tripwire coverage incomplete (readOnlyViolation null)`);
       if (a.coverage === 'unreported') attempt.warnings.push(`${a.stage}: read-only tripwire coverage unreported`);
     }
-    const failedAgent = attempt.agents.find(a => a.failureDetails);
+    const failedAgent = attempt.agents.find(a => !a.supersededByFailover && a.failureDetails);
     if (failedAgent) attempt.failureDetails = failedAgent.failureDetails;
     // A completed relay can still fail the backend's JSON/output contract.
-    const unparsed = !failedAgent && exitCode !== 0 && attempt.agents.find(a => !backendRun?.stages?.[a.stage]?.doc);
+    const unparsed = !failedAgent && exitCode !== 0 && attempt.agents.find(a => !a.supersededByFailover && !backendRun?.stages?.[a.stage]?.doc);
     if (unparsed) {
       const result = readJsonIfExists(path.join(backendDir, unparsed.stage, 'result.json')) || {};
       attempt.failureDetails = failureDetails({ ...result, stderrTail }, 'bad_output', 'reviewer output did not produce a parsed stage', unparsed.stage);
@@ -437,7 +476,7 @@ export function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const attemptDir = path.join(runDir(home, runId), attempt.dir);
   const backendDir = path.join(attemptDir, 'backend');
   try {
-    const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', '--out-dir', backendDir, '--timeout', run.timeout];
+    const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', '--global-lanes-only', '--out-dir', backendDir, '--timeout', run.timeout];
     const started = Date.now();
     const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
     const seconds = Math.round((Date.now() - started) / 1000);
