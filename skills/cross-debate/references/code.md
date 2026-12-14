@@ -90,9 +90,11 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s`. Every 
    review document as clean JSON (the task output file ends with a host exit-status line, so it is not valid JSON),
    and it also reaps a worker that died without recording a result.
    If Stop fires while that command is running, do not start another candidate, launch a duplicate review, or
-   register a deferral as a substitute for waiting. The Stop gate will identify the active review; wait for its
-   completion, then record the verdict and finish. If the worker is dead, use the one-second wait command and
-   follow the recorded recovery state.
+   register a deferral as a substitute for waiting. When Claude Code reports that running review shell task in
+   `background_tasks` and the worker is alive (or still starting), Stop lets the turn pause for the completion
+   notification while keeping the candidate open through verdict and finish. Otherwise Stop blocks and identifies
+   the active review; wait for completion, or reap a dead worker with the one-second wait command and follow the
+   recorded recovery state.
    Other hosts (Codex: request review-prefix escalation first) run:
    node "<cross-debate-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m --detach
    Then observe (inside workspace-write on Codex):
