@@ -64,6 +64,41 @@ export function sha256(...parts) {
 export function printJson(doc) { process.stdout.write(`${JSON.stringify(doc, null, 2)}\n`); }
 export function log(message) { process.stderr.write(`[debate] ${message}\n`); }
 export function readStdin() { return fs.readFileSync(0, 'utf8'); }
+export function onPath(name) {
+  return (process.env.PATH || '').split(path.delimiter).filter(Boolean).some(dir => {
+    try { fs.accessSync(path.join(dir, name), fs.constants.X_OK); return true; } catch { return false; }
+  });
+}
+/** True when a parent directory of `rel` under `root` is a symlink. */
+export function hasSymlinkParent(root, rel, { strict = false } = {}) {
+  const parts = rel.split('/').filter(Boolean);
+  let cur = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = path.join(cur, parts[i]);
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) return true;
+    } catch (e) {
+      if (!strict || e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+      throw e;
+    }
+  }
+  return false;
+}
+/** Seat-specific plan lanes win by presence; validate each chosen binding separately. */
+export function planLaneNames(seat, lanes) {
+  return Object.values(PLAN_LANES).map(lane => (Object.hasOwn(lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane));
+}
+/** Rewrite `*Path` fields in a relay result.json after moving its directory from `fromDir` to `toDir`. */
+export function relocateResultPaths(doc, fromDir, toDir) {
+  let changed = false;
+  for (const [key, value] of Object.entries(doc)) {
+    if (key.endsWith('Path') && typeof value === 'string' && value.startsWith(fromDir + path.sep)) {
+      doc[key] = path.join(toDir, path.relative(fromDir, value));
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 // ---------- home, files, locks ----------
 
@@ -1011,39 +1046,33 @@ export function dialArgs(dials = {}) {
 }
 /** User-level cross-debate settings, <DEBATE_HOME>/settings.json; {} when the file is absent. */
 export const settingsPath = (home = debateHome()) => path.join(home, 'settings.json');
-export function validateFallbackLanes(fallbackLanes, label = 'settings') {
-  if (fallbackLanes === undefined) return;
-  if (!fallbackLanes || typeof fallbackLanes !== 'object' || Array.isArray(fallbackLanes)) {
-    throw new Error(`${label}: fallbackLanes must be an object mapping lane names to lane-name arrays`);
+function validateFallbackMap(map, field, shapeMessage, validateKey, label = 'settings') {
+  if (map === undefined) return;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) {
+    throw new Error(`${label}: ${field} ${shapeMessage}`);
   }
-  for (const [lane, list] of Object.entries(fallbackLanes)) {
-    if (!LANE_NAME_RE.test(lane)) throw new Error(`${label}: fallbackLanes has invalid lane name ${JSON.stringify(lane)}`);
-    if (!Array.isArray(list)) throw new Error(`${label}: fallbackLanes.${lane} must be an array of lane names`);
-    if (list.length > MAX_FALLBACK_LANES) throw new Error(`${label}: fallbackLanes.${lane} may list at most ${MAX_FALLBACK_LANES} lanes`);
+  for (const [key, list] of Object.entries(map)) {
+    validateKey(key, label);
+    if (!Array.isArray(list)) throw new Error(`${label}: ${field}.${key} must be an array of lane names`);
+    if (list.length > MAX_FALLBACK_LANES) throw new Error(`${label}: ${field}.${key} may list at most ${MAX_FALLBACK_LANES} lanes`);
     for (const alt of list) {
       if (typeof alt !== 'string' || !LANE_NAME_RE.test(alt)) {
-        throw new Error(`${label}: fallbackLanes.${lane} has invalid fallback lane ${JSON.stringify(alt)}`);
+        throw new Error(`${label}: ${field}.${key} has invalid fallback lane ${JSON.stringify(alt)}`);
       }
     }
   }
 }
+export function validateFallbackLanes(fallbackLanes, label = 'settings') {
+  validateFallbackMap(fallbackLanes, 'fallbackLanes', 'must be an object mapping lane names to lane-name arrays', (lane, lbl) => {
+    if (!LANE_NAME_RE.test(lane)) throw new Error(`${lbl}: fallbackLanes has invalid lane name ${JSON.stringify(lane)}`);
+  }, label);
+}
 export function validateFallbackByImplementer(fallbackByImplementer, label = 'settings') {
-  if (fallbackByImplementer === undefined) return;
-  if (!fallbackByImplementer || typeof fallbackByImplementer !== 'object' || Array.isArray(fallbackByImplementer)) {
-    throw new Error(`${label}: fallbackByImplementer must be an object mapping implementer keys to lane-name arrays`);
-  }
-  for (const [impl, list] of Object.entries(fallbackByImplementer)) {
-    if (typeof impl !== 'string' || IMPLEMENTER_BY_KEY[impl] == null) {
-      throw new Error(`${label}: fallbackByImplementer has invalid implementer ${JSON.stringify(impl)} (expected one of: ${Object.keys(IMPLEMENTER_BY_KEY).join(', ')})`);
+  validateFallbackMap(fallbackByImplementer, 'fallbackByImplementer', 'must be an object mapping implementer keys to lane-name arrays', (impl, lbl) => {
+    if (typeof impl !== 'string' || !Object.hasOwn(IMPLEMENTER_BY_KEY, impl)) {
+      throw new Error(`${lbl}: fallbackByImplementer has invalid implementer ${JSON.stringify(impl)} (expected one of: ${Object.keys(IMPLEMENTER_BY_KEY).join(', ')})`);
     }
-    if (!Array.isArray(list)) throw new Error(`${label}: fallbackByImplementer.${impl} must be an array of lane names`);
-    if (list.length > MAX_FALLBACK_LANES) throw new Error(`${label}: fallbackByImplementer.${impl} may list at most ${MAX_FALLBACK_LANES} lanes`);
-    for (const alt of list) {
-      if (typeof alt !== 'string' || !LANE_NAME_RE.test(alt)) {
-        throw new Error(`${label}: fallbackByImplementer.${impl} has invalid fallback lane ${JSON.stringify(alt)}`);
-      }
-    }
-  }
+  }, label);
 }
 export function readSettings(home = debateHome()) {
   const file = settingsPath(home);
@@ -1082,8 +1111,7 @@ export function isolationHint(result) {
 }
 // Dials are passed resolved, never --lane: the relay would resolve the lane again with its own rules
 // (lane.mjs refuses a shared lane an agents fleet overrides) and could disagree with this preflight.
-function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [] }) {
-  const relay = findScript(`${implementer}-delegate`, 'relay.mjs');
+export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [], relay = findScript(`${implementer}-delegate`, 'relay.mjs') }) {
   return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...isolationArgs(implementer), ...extraArgs];
 }
 /** Run one relay read-only. Returns { result, seconds, exitCode } where result is result.json or null. */

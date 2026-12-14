@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import * as p from '@clack/prompts';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import { hookEntries, mergeHooks, opencodePlugin, buildLane, reviewerReadiness } from '../skills/cross-debate/scripts/setup.mjs';
-import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { globalConfigPath, parseConfigDocument } from '../skills/cross-debate/vendor/delegate-skills/delegate-setup/scripts/config.mjs';
 import { CLAUDE_EFFORT } from '../skills/cross-debate/vendor/delegate-skills/delegate-setup/scripts/implementers.mjs';
 import { discoverModelCatalog, modelMenu } from '../skills/cross-debate/scripts/lib/model-catalog.mjs';
@@ -73,9 +73,6 @@ const json = value => `${JSON.stringify(value, null, 2)}\n`;
 const stat = file => { try { return fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 const read = file => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return ''; throw e; } };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const onPath = name => (process.env.PATH || '').split(path.delimiter).some(dir => {
-  try { fs.accessSync(path.join(dir, name), fs.constants.X_OK); return true; } catch { return false; }
-});
 const installDir = () => path.join(os.homedir(), '.agents', 'skills', 'cross-debate');
 function physicalPath(file) {
   try { return fs.realpathSync(file); }

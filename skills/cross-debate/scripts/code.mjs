@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, CODE_REVIEW_LANES, SHA_RE, usage, nowIso, log, printJson, isPidAlive, sleepMs, newEventId,
+  RUN_SCHEMA, MAX_ROUNDS, CODE_REVIEW_LANES, SHA_RE, usage, nowIso, log, printJson, newEventId,
   debateHome, ensureHome, requireWritableHome, readJsonIfExists, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, loadLedger, updateLedger, auditEvent, validateSeat, sessionIdFor, sessionKey, ownsCandidate, validateSessionId, validateRunId,
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
@@ -19,7 +19,11 @@ import {
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
   scopeWarning, withRepositoryScopeLock,
 } from './lib/common.mjs';
-import { failReviewAttempt, failureDetails, needsUserDecision, validateResume, authorizeResume, recordSelfReview, requireFinishDecision, resolveReviewOverride, resolveFallbackChain, modelIdentity, orchestratorModel } from './lib/recovery.mjs';
+import {
+  failReviewAttempt as failAttempt, failureDetails, needsUserDecision, validateResume, authorizeResume, recordSelfReview,
+  requireFinishDecision, resolveReviewOverride, resolveFallbackChain, modelIdentity, orchestratorModel,
+  currentRound, currentAttempt, setAttemptPid, waitForReview,
+} from './lib/recovery.mjs';
 
 const DEFAULT_TIMEOUT = '30m';
 export const TERMINAL_OUTCOMES = new Set(['passed', 'waived']);
@@ -60,8 +64,6 @@ export function newCodeRun({ seat, sessionId, cwd, identity, baseSha, branch, ad
     approvals: [], waiver: null, operations: { baselineEvents: [], deferrals: [] },
   };
 }
-function currentRound(run) { return run.rounds[run.rounds.length - 1] || null; }
-function currentAttempt(round) { return round ? round.attempts[round.attempts.length - 1] || null : null; }
 function sumAgents(agents) {
   let usage = null;
   let cost = null;
@@ -350,10 +352,6 @@ export function startCodeAttempt(home, runId, { retry = false, resume = null } =
     return run;
   });
 }
-function setAttemptPid(home, runId, roundNo, attemptNo, pid) {
-  updateRun(home, runId, (run) => { const a = run.rounds[roundNo - 1] && run.rounds[roundNo - 1].attempts[attemptNo - 1]; if (a && a.status === 'running') a.pid = pid; return run; });
-}
-const failAttempt = failReviewAttempt;
 /** Join main findings and debate new_findings with final dispositions; withdrawn entries are retained. */
 export function joinBackendFindings(backendRun, roundNo) {
   const main = backendRun.stages && backendRun.stages.main && backendRun.stages.main.doc;
@@ -493,24 +491,7 @@ export function runCodeAttempt(home, runId, roundNo, attemptNo) {
   }
 }
 export function waitForCodeRun(home, runId, maxWaitMs) {
-  const end = Date.now() + maxWaitMs;
-  for (;;) {
-    let run = loadRun(home, runId);
-    const round = currentRound(run);
-    const attempt = currentAttempt(round);
-    if (!attempt || attempt.status !== 'running') return run;
-    if (Number.isInteger(attempt.pid) && !isPidAlive(attempt.pid)) {
-      run = updateRun(home, runId, (cur) => {
-        const rd = currentRound(cur);
-        const at = currentAttempt(rd);
-        if (at && at.status === 'running' && at.attempt === attempt.attempt && rd.round === round.round) failAttempt(cur, rd, at, 'worker_died', `worker pid ${attempt.pid} exited without recording a result`);
-        return cur;
-      });
-      return run;
-    }
-    if (Date.now() >= end) return run;
-    sleepMs(1000);
-  }
+  return waitForReview(home, runId, maxWaitMs);
 }
 
 function reviewCommand(flags) {
@@ -597,7 +578,11 @@ export function applyCodeVerdict(home, runId, roundNo, doc) {
     // Agreed: no live blocking finding, nothing unfixed, no correction the reviewer never saw, and the orchestrator says so.
     round.agreed = changed && !round.review.findings.some(f => f.severity === 'blocking' && f.status !== 'withdrawn') && round.unfixedBlockers.length === 0 && doc.no_further_review === true && !missedDeclaresChange(doc);
     cur.code.checks.push(...(doc.checks || []).map(c => ({ ...c, round: roundNo })));
-    const decision = roundNo >= MAX_ROUNDS ? { next: 'stop', stopReason: 'round_limit' } : !changed ? { next: 'stop', stopReason: 'no_changes' } : round.agreed ? { next: 'stop', stopReason: 'agreed' } : { next: 'continue', stopReason: null };
+    let decision;
+    if (roundNo >= MAX_ROUNDS) decision = { next: 'stop', stopReason: 'round_limit' };
+    else if (!changed) decision = { next: 'stop', stopReason: 'no_changes' };
+    else if (round.agreed) decision = { next: 'stop', stopReason: 'agreed' };
+    else decision = { next: 'continue', stopReason: null };
     round.next = decision.next;
     round.stopReason = decision.stopReason;
     cur.status = decision.next === 'continue' ? 'continue' : 'stopped';
@@ -853,17 +838,14 @@ function approvePushCommand(flags) {
   if (head !== run.code.candidateCommit) throw usage(`HEAD ${String(head).slice(0, 12)} is not the finished candidate ${run.code.candidateCommit.slice(0, 12)}; a different commit needs its own review and approval`);
   if (porcelainStatus(root).length) throw usage('worktree is not clean');
   if (treeOf(root, head) !== run.code.candidateTree) throw usage('HEAD tree differs from the finished candidate tree');
-  const urls = remotePushUrls(root, flags.remote);
-  if (!urls || urls.length === 0) throw usage(`remote ${flags.remote} has no push URL`);
-  if (urls.length !== 1) throw usage(`remote ${flags.remote} has ${urls.length} push URLs; approve-push requires exactly one destination`);
-  if (remoteIsMirror(root, flags.remote)) throw usage(`remote ${flags.remote} is configured as a mirror; refusing`);
+  const pushUrl = singlePushUrl(root, flags.remote, 'approve-push');
   const session = loadSession(home, run.seat, run.sessionId);
-  const approval = { approvalId: crypto.randomUUID(), runId: run.runId, sessionId: run.sessionId, seat: run.seat, generation: session ? session.generation : 0, commitSha: head, treeId: run.code.candidateTree, remote: flags.remote, pushUrl: urls[0], destinationRef: ref, reason: flags.reason, at: nowIso(), consumedAt: null, ...(scopeWarning(root, home).length ? { ungated: true } : {}) };
+  const approval = { approvalId: crypto.randomUUID(), runId: run.runId, sessionId: run.sessionId, seat: run.seat, generation: session ? session.generation : 0, commitSha: head, treeId: run.code.candidateTree, remote: flags.remote, pushUrl, destinationRef: ref, reason: flags.reason, at: nowIso(), consumedAt: null, ...(scopeWarning(root, home).length ? { ungated: true } : {}) };
   const pending = gitText(root, ['log', '--format=%H%x00%s', head, '--not', '--remotes']).split('\n').filter(Boolean).map(l => { const [sha, subject] = l.split('\0'); return { sha, subject }; });
   updateLedger(home, identity, (l) => {
     for (const a of l.approvals) if (a.consumedAt === null && a.runId === run.runId) a.consumedAt = `superseded:${approval.at}`;
     l.approvals.push(approval);
-    auditEvent(l, { type: 'push_approved', approvalId: approval.approvalId, runId: run.runId, seat: run.seat, sessionId: run.sessionId, commitSha: head, remote: flags.remote, pushUrl: urls[0], destinationRef: ref, reason: flags.reason });
+    auditEvent(l, { type: 'push_approved', approvalId: approval.approvalId, runId: run.runId, seat: run.seat, sessionId: run.sessionId, commitSha: head, remote: flags.remote, pushUrl, destinationRef: ref, reason: flags.reason });
     return l;
   });
   const updated = updateRun(home, run.runId, (cur) => { cur.approvals.push(approval); return cur; });
@@ -874,10 +856,10 @@ function approvePushCommand(flags) {
 }
 const NETWORK_TIMEOUT_MS = 30_000;
 const PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
-function singlePushUrl(root, remote) {
+function singlePushUrl(root, remote, command = 'approve-delete') {
   const urls = remotePushUrls(root, remote);
   if (!urls || urls.length === 0) throw usage(`remote ${remote} has no push URL`);
-  if (urls.length !== 1) throw usage(`remote ${remote} has ${urls.length} push URLs; approve-delete requires exactly one destination`);
+  if (urls.length !== 1) throw usage(`remote ${remote} has ${urls.length} push URLs; ${command} requires exactly one destination`);
   if (remoteIsMirror(root, remote)) throw usage(`remote ${remote} is configured as a mirror; refusing`);
   return urls[0];
 }

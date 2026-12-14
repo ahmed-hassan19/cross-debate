@@ -15,11 +15,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { run, text, log } from './lib/shell.mjs';
-import { scanDiffForSecrets } from './lib/common.mjs';
+import { scanDiffForSecrets, hasSymlinkParent } from './lib/common.mjs';
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
-import { resolveRole, dispatchWithFallback, extractJson } from './lib/dispatch.mjs';
+import { resolveRole, dispatchWithFallback, extractJson, stripRoleFallbacks } from './lib/dispatch.mjs';
 import { validateFindings, validateDebate, validateFinal } from './lib/validate.mjs';
 import { renderInline, renderBody } from './lib/render.mjs';
 
@@ -199,23 +199,9 @@ export const INSTRUCTION_FILES = new Set(['claude.md', 'claude.local.md', 'agent
 export function quarantineInstructions(worktree) {
   const tracked = run('git', ['-C', worktree, 'ls-files', '-z']).stdout.split('\0').filter(Boolean);
   const removed = tracked.filter(rel => INSTRUCTION_FILES.has(path.posix.basename(rel).normalize('NFKC').toLowerCase())
-    && !throughSymlink(worktree, rel));
+    && !hasSymlinkParent(worktree, rel, { strict: true }));
   for (const rel of removed) fs.rmSync(path.join(worktree, rel), { force: true });
   return removed;
-}
-
-/** True when a parent directory of `rel` is a symlink, so a delete there would land outside the checkout. */
-function throughSymlink(worktree, rel) {
-  const parts = rel.split('/').slice(0, -1);
-  for (let i = 1; i <= parts.length; i++) {
-    try {
-      if (fs.lstatSync(path.join(worktree, ...parts.slice(0, i))).isSymbolicLink()) return true;
-    } catch (e) {
-      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
-      throw e;
-    }
-  }
-  return false;
 }
 
 /** Files that document how code should be written in this repo (the Standards axis), in listing order. */
@@ -446,12 +432,11 @@ export async function main(argv) {
       main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }),
       debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }),
     };
-    const stripChain = (entry) => ({ implementer: entry.implementer, lane: entry.lane ?? null, dials: entry.dials ? { ...entry.dials } : {} });
     const chains = {
-      main: [stripChain(who.main), ...(who.main.fallbacks || []).map(stripChain)],
-      debate: [stripChain(who.debate), ...(who.debate.fallbacks || []).map(stripChain)],
+      main: [stripRoleFallbacks(who.main), ...(who.main.fallbacks || []).map(stripRoleFallbacks)],
+      debate: [stripRoleFallbacks(who.debate), ...(who.debate.fallbacks || []).map(stripRoleFallbacks)],
     };
-    runLog.who = { main: stripChain(who.main), debate: stripChain(who.debate) };
+    runLog.who = { main: stripRoleFallbacks(who.main), debate: stripRoleFallbacks(who.debate) };
     runLog.failovers = [];
     save();
 

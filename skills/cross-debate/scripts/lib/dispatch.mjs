@@ -5,8 +5,8 @@ import path from 'node:path';
 import { log } from './shell.mjs';
 import {
   findScript, loadLaneConfig, readSettings, debateHome, nowIso, relaySupportsReadOnly,
-  childEnv, cliCommand, laneDials, dialArgs, isolationArgs, isolationHint,
-  extractJson as extractJsonDocument, writeJson,
+  childEnv, cliCommand, laneDials, relayArgs, isolationHint,
+  extractJson as extractJsonDocument, writeJson, relocateResultPaths,
 } from './common.mjs';
 import { failureDetails, isRateLimitedFailoverEligible, resolveFallbackChain } from './recovery.mjs';
 
@@ -18,7 +18,7 @@ import { failureDetails, isRateLimitedFailoverEligible, resolveFallbackChain } f
  */
 const NO_PROJECT_INSTRUCTIONS = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', OPENCODE_DISABLE_PROJECT_CONFIG: '1' };
 
-function stripFallbacks(who) {
+export function stripRoleFallbacks(who) {
   return { implementer: who.implementer, lane: who.lane ?? null, dials: who.dials ? { ...who.dials } : {} };
 }
 
@@ -33,14 +33,7 @@ function archiveRoleDir(srcDir, destDir) {
   if (!fs.existsSync(resultPath)) return;
   try {
     const doc = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
-    let changed = false;
-    for (const [key, value] of Object.entries(doc)) {
-      if (key.endsWith('Path') && typeof value === 'string' && value.startsWith(srcDir + path.sep)) {
-        doc[key] = path.join(destDir, path.relative(srcDir, value));
-        changed = true;
-      }
-    }
-    if (changed) writeJson(resultPath, doc);
+    if (relocateResultPaths(doc, srcDir, destDir)) writeJson(resultPath, doc);
   } catch { /* retain archived result.json as-is */ }
 }
 
@@ -96,10 +89,7 @@ function runSingleCandidate({ role, who, brief, cwd, dir, timeout }) {
   const briefPath = path.join(dir, 'brief.md');
   fs.writeFileSync(briefPath, brief);
 
-  const args = [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', dir, '--timeout', timeout];
-  args.push(...dialArgs(who.dials));
-  if (who.implementer === 'codex') args.push('--ignore-user-config', '--no-project-doc');
-  args.push(...isolationArgs(who.implementer));
+  const args = relayArgs({ implementer: who.implementer, dials: who.dials, briefPath, cwd, outDir: dir, timeout, relay });
 
   log(`${role}: ${who.implementer}${who.lane ? ` (lane ${who.lane})` : ''} …`);
   const started = Date.now();
@@ -151,7 +141,7 @@ export function dispatchWithFallback({ role, chain, brief, cwd, outDir, timeout 
     const candidate = chain[i];
     const outcome = runSingleCandidate({ role, who: candidate, brief, cwd, dir, timeout });
     if (outcome.ok) {
-      return { text: outcome.text, seconds: outcome.seconds, who: stripFallbacks(candidate), candidateIndex: i, failovers };
+      return { text: outcome.text, seconds: outcome.seconds, who: stripRoleFallbacks(candidate), candidateIndex: i, failovers };
     }
     const details = failureDetails(outcome.result || {}, outcome.failure, outcome.error, role);
     const eligible = isRateLimitedFailoverEligible({ result: outcome.result, failure: outcome.failure, failureDetails: details });
@@ -177,7 +167,7 @@ export function dispatchWithFallback({ role, chain, brief, cwd, outDir, timeout 
       continue;
     }
     const err = new Error(outcome.error);
-    err.who = stripFallbacks(candidate);
+    err.who = stripRoleFallbacks(candidate);
     err.failovers = failovers;
     err.seconds = outcome.seconds;
     err.failureDetails = details;
@@ -192,13 +182,5 @@ export function dispatchWithFallback({ role, chain, brief, cwd, outDir, timeout 
 export function extractJson(message) {
   const doc = extractJsonDocument(message);
   if (doc === null) throw new Error('implementer returned no parseable JSON block');
-  return doc;
-}
-
-/** Throw unless the document carries the schema id we asked for. */
-export function expectSchema(doc, schema, role) {
-  if (!doc || doc.schema !== schema) {
-    throw new Error(`${role}: expected schema ${schema}, got ${doc && doc.schema}`);
-  }
   return doc;
 }
