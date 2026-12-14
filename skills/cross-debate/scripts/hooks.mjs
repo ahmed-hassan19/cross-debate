@@ -81,8 +81,9 @@ const context = (text) => ({ kind: 'context', text });
 
 function onSessionStart({ seat, sessionId, cwd, input, home, gitOpts }) {
   updateSession(home, seat, sessionId, (s) => { s.transcriptPath = input.transcriptPath || s.transcriptPath; s.cwd = cwd; return s; });
-  if (!repositoryScope(cwd, { home, ...gitOpts }).effective) return { output: null, note: 'outside automatic scope' };
-  const identity = repoIdentity(cwd, gitOpts);
+  const scope = repositoryScope(cwd, { home, ...gitOpts });
+  if (!scope.effective) return { output: null, note: 'outside automatic scope' };
+  const { identity } = scope;
   if (!identity) return { output: null, note: 'not a repository' };
   const key = sessionKey(seat, sessionId);
   let recorded = false;
@@ -103,9 +104,10 @@ function codeReminder(seat, sessionId, cwd, active) {
 }
 function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, gitOpts }) {
   const session = updateSession(home, seat, sessionId, (s) => { s.generation += 1; s.transcriptPath = input.transcriptPath || s.transcriptPath; s.cwd = cwd; return s; });
-  if (!repositoryScope(cwd, { home, ...gitOpts }).effective) return { output: null, note: 'outside automatic scope' };
+  const scope = repositoryScope(cwd, { home, ...gitOpts });
+  if (!scope.effective) return { output: null, note: 'outside automatic scope' };
   const key = sessionKey(seat, sessionId);
-  const identity = repoIdentity(cwd, gitOpts);
+  const { identity } = scope;
   let active = null;
   if (identity) {
     const ledger = updateLedger(home, identity, (l) => {
@@ -317,8 +319,8 @@ function unpublishedCommits(root, base, head, gitOpts) {
     return r.stdout.split('\n').filter(Boolean).map(line => { const parts = line.trim().split(/\s+/); return { sha: parts[0], tree: parts.at(-1), parents: parts.slice(1, -1) }; });
   } catch { return null; }
 }
-function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts }) {
-  const identity = repoIdentity(cwd, gitOpts);
+function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts, identity = null }) {
+  identity ??= repoIdentity(cwd, gitOpts);
   if (!identity) return { output: null, note: 'not a repository' };
   const root = identity.worktreeRoot;
   const key = sessionKey(seat, sessionId);
@@ -395,9 +397,10 @@ function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts }) {
   return { output: block(`debate-code: work changed since the session baseline ${baseline.headSha.slice(0, 12)} and HEAD ${head.slice(0, 12)} has no passed/waived review receipt${clean ? '' : ' (worktree is dirty)'}.${untrackedHint} ${active ? '' : `Follow ${CODE_GUIDE}: begin (or adopt) → git add -A → git commit → review → verdict → finish, with session ${sessionId} and cwd ${JSON.stringify(root)}.${promotionHint} `}${observerHint} ${deferHint}`), note: 'blocked: unreviewed changes' };
 }
 function onStop(ctx) {
-  if (!repositoryScope(ctx.cwd, { home: ctx.home, ...ctx.gitOpts }).effective) return { output: null, note: 'outside automatic scope' };
+  const scope = repositoryScope(ctx.cwd, { home: ctx.home, ...ctx.gitOpts });
+  if (!scope.effective) return { output: null, note: 'outside automatic scope' };
   if (ctx.input.permissionMode === 'plan') return ctx.host.planGate === 'stop' ? planStopGate(ctx) : { output: null, note: 'plan mode: ExitPlanMode is the gate' };
-  return codeStopGate(ctx);
+  return codeStopGate({ ...ctx, identity: scope.identity });
 }
 
 /** Dispatch one hook event for a host. Returns { output, note }; output null means pass-through with no stdout. */

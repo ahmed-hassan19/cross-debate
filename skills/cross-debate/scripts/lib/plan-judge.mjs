@@ -181,8 +181,8 @@ export function ingestJudge(home, runId, roundNo, attemptNo, relayDir, { exitCod
     const round = current(run), attempt = judgeAttempt(run);
     if (round?.round !== roundNo || attempt?.attempt !== attemptNo || attempt.status !== 'running' || run.status !== 'judging') throw usage('stale judge attempt');
     const result = readJsonIfExists(path.join(relayDir, 'result.json'));
-    const info = usageFromRelayDir(attempt.reviewer.implementer, relayDir);
-    attempt.agents = [{ ...attempt.reviewer, ...modelIdentity(relayDir, attempt.reviewer.model), ...info, stage: 'judge', seconds }];
+    const info = usageFromRelayDir(attempt.reviewer.implementer, relayDir, result);
+    attempt.agents = [{ ...attempt.reviewer, ...modelIdentity(relayDir, attempt.reviewer.model, result), ...info, stage: 'judge', seconds }];
     const fail = (kind, message) => { failJudge(run, attempt, kind, message, { ...result, stderrTail }); return run; };
     try { checkSnapshot(home, run); } catch (e) { return fail('stale_snapshot', e.message); }
     if (result?.readOnlyViolation === true) return fail('read_only_violation', 'judge read-only violation; output rejected');

@@ -43,19 +43,18 @@ function archiveRoleDir(srcDir, destDir) {
  * The lane resolves here, against the user's repository: the relay runs in the reviewed checkout, where a
  * project lane's trust record is absent and a reviewed change could carry its own lane config.
  */
-export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, home = debateHome() }) {
+export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, home = debateHome() }, shared = {}) {
   if (explicit === 'opencode') throw new Error(`opencode needs a model, which only a lane supplies; bind it in a lane and pass --${role}-lane <lane> instead of --${role} opencode`);
-  if (explicit) {
-    const settings = readSettings(home);
-    const fallbacks = resolveFallbackChain(cwd, null, { settings, primaryImplementer: explicit }).map(fb => ({
-      implementer: fb.implementer,
-      lane: fb.lane,
-      dials: fb.dials,
-    }));
-    return { implementer: explicit, lane: null, dials: {}, ...(fallbacks.length ? { fallbacks } : {}) };
-  }
+  const getConfig = () => (shared.config ??= loadLaneConfig(cwd));
+  const withFallbacks = (primary) => {
+    const fallbacks = resolveFallbackChain(cwd, primary.lane, {
+      getConfig, settings: (shared.settings ??= readSettings(home)), primaryImplementer: primary.implementer,
+    }).map(stripRoleFallbacks);
+    return fallbacks.length ? { ...primary, fallbacks } : primary;
+  };
+  if (explicit) return withFallbacks({ implementer: explicit, lane: null, dials: {} });
 
-  const config = loadLaneConfig(cwd);
+  const config = getConfig();
   const entry = config.lanes && config.lanes[lane];
   if (!entry) {
     throw new Error(`lane "${lane}" is not configured. Run ${cliCommand('setup init')} in your own terminal (or setup lanes), or pass --${role} <implementer>`);
@@ -67,13 +66,7 @@ export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, hom
   if (entry.source === 'project' && !config.projectTrusted) {
     throw new Error(`lane "${lane}" comes from an untrusted project config; trust it with delegate-setup or use a global lane`);
   }
-  const settings = readSettings(home);
-  const fallbacks = resolveFallbackChain(cwd, lane, { config, settings, primaryImplementer: entry.implementer }).map(fb => ({
-    implementer: fb.implementer,
-    lane: fb.lane,
-    dials: fb.dials,
-  }));
-  return { implementer: entry.implementer, lane, dials: laneDials(entry), ...(fallbacks.length ? { fallbacks } : {}) };
+  return withFallbacks({ implementer: entry.implementer, lane, dials: laneDials(entry) });
 }
 
 // ---------- dispatch ----------

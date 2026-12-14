@@ -11,6 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { diffEntries } from './diff.mjs';
 import { IMPLEMENTER_BY_KEY } from '../../vendor/delegate-skills/delegate-setup/scripts/implementers.mjs';
+import {
+  loadEffective as loadBundledLaneConfig,
+  selectAgentIdentity as selectBundledAgent,
+} from '../../vendor/delegate-skills/delegate-setup/scripts/config.mjs';
 
 export { IMPLEMENTER_BY_KEY };
 
@@ -491,7 +495,7 @@ export function fenceState(lines) {
 export function fenceMask(lines) { return fenceState(lines).mask; }
 export function findGeneratedBlocks(text) {
   const lines = text.split('\n');
-  const mask = fenceMask(lines);
+  const { mask, openAt } = fenceState(lines);
   const blocks = [];
   const malformed = [];
   let cur = null;
@@ -510,7 +514,7 @@ export function findGeneratedBlocks(text) {
     }
   }
   if (cur) malformed.push({ line: cur.start + 1, reason: 'begin marker without end' });
-  return { lines, blocks, malformed };
+  return { lines, blocks, malformed, openAt };
 }
 export function canonicalText(text) {
   const lines = text.replace(/\r\n/g, '\n').split('\n').map(l => l.replace(/[ \t]+$/, ''));
@@ -523,9 +527,8 @@ export function digestOf(text) { return sha256(text); }
  * error is set for malformed or duplicate outside-fence blocks; a missing block yields block null.
  */
 export function splitPlan(text) {
-  const { lines, blocks, malformed } = findGeneratedBlocks(text);
+  const { lines, blocks, malformed, openAt } = findGeneratedBlocks(text);
   // An appended review block would land inside an unclosed fence, where the plan gate cannot see it.
-  const { openAt } = fenceState(lines);
   if (openAt !== null) return { error: `unclosed code fence opened at line ${openAt + 1}; close it before reviewing or finishing the plan` };
   if (malformed.length) return { error: `malformed debate-plan marker at line ${malformed[0].line}: ${malformed[0].reason}` };
   if (blocks.length > 1) return { error: `duplicate debate-plan blocks (lines ${blocks.map(b => b.start + 1).join(', ')})` };
@@ -536,9 +539,11 @@ export function splitPlan(text) {
   return { body, block, canonical, digest: digestOf(canonical), error: null };
 }
 export function renderWithBlock(text, block, section) {
-  const { lines } = findGeneratedBlocks(text);
   const sectionLines = section.replace(/\n$/, '').split('\n');
-  if (block) return [...lines.slice(0, block.start), ...sectionLines, ...lines.slice(block.end + 1)].join('\n');
+  if (block) {
+    const lines = text.split('\n');
+    return [...lines.slice(0, block.start), ...sectionLines, ...lines.slice(block.end + 1)].join('\n');
+  }
   const base = text.replace(/\s+$/, '');
   return `${base}\n\n${sectionLines.join('\n')}\n`;
 }
@@ -1012,6 +1017,17 @@ export function extractJson(message) {
 }
 export function childEnv(extra = {}) { return { ...process.env, DEBATE_CHILD: '1', ...extra, CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' }; }
 export function loadLaneConfig(cwd) {
+  if (!process.env.DELEGATE_SKILLS_DIR) {
+    const selected = selectBundledAgent(null, process.env.DELEGATE_ORCHESTRATOR);
+    if (!selected.ok) throw new Error(selected.error);
+    const loaded = loadBundledLaneConfig(path.resolve(cwd ?? process.cwd()), selected.agent);
+    return {
+      ...loaded,
+      agentOnlyLanes: { ...loaded.agentOnlyLanes },
+      agentLaneOwners: { ...loaded.agentLaneOwners },
+      chosenBy: selected.chosenBy,
+    };
+  }
   const r = spawnSync(process.execPath, [findScript('delegate-setup', 'config.mjs'), 'load', '--cwd', cwd], { encoding: 'utf8', env: childEnv() });
   if (r.error || r.status !== 0) throw new Error((r.stderr || 'lane config load failed').trim());
   return JSON.parse(r.stdout);
@@ -1169,9 +1185,39 @@ function codexUsageFromEvents(eventsPath) {
   }
   return usage;
 }
+function relayEventsPath(dir, result) {
+  if (result.eventsPath && !path.isAbsolute(result.eventsPath)) return path.join(dir, result.eventsPath);
+  return result.eventsPath || path.join(dir, 'events.jsonl');
+}
+function opencodeUsageFromEvents(eventsPath) {
+  if (!eventsPath || !fs.existsSync(eventsPath)) return null;
+  let usage = null;
+  let stepsStarted = 0;
+  let stepsFinished = 0;
+  for (const line of fs.readFileSync(eventsPath, 'utf8').split('\n')) {
+    if (!line) continue;
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    if (ev?.type === 'step_start') stepsStarted += 1;
+    if (ev?.type !== 'step_finish') continue;
+    stepsFinished += 1;
+    const t = ev.part?.tokens;
+    if (!t || typeof t.input !== 'number') return null;
+    const cr = typeof t.cache?.read === 'number' ? t.cache.read : 0;
+    const cw = typeof t.cache?.write === 'number' ? t.cache.write : 0;
+    const reasoning = typeof t.reasoning === 'number' ? t.reasoning : 0;
+    usage = addUsage(usage || emptyUsage(), {
+      input: t.input + cr + cw,
+      cacheRead: typeof t.cache?.read === 'number' ? cr : undefined,
+      cacheWrite: typeof t.cache?.write === 'number' ? cw : undefined,
+      output: typeof t.output === 'number' ? t.output + reasoning : undefined,
+    });
+  }
+  return stepsFinished > 0 && stepsFinished >= stepsStarted ? usage : null;
+}
 /** Usage, cost, reviewer session id and tripwire coverage from a relay artifact directory. */
-export function usageFromRelayDir(implementer, dir) {
-  const result = readJsonIfExists(path.join(dir, 'result.json'));
+export function usageFromRelayDir(implementer, dir, parsedResult = undefined) {
+  const result = parsedResult !== undefined ? parsedResult : readJsonIfExists(path.join(dir, 'result.json'));
   const out = { usage: null, cost: null, sessionId: null, coverage: 'unreported', status: result ? result.status : 'missing' };
   if (!result) return out;
   if (implementer === 'claude') {
@@ -1184,12 +1230,10 @@ export function usageFromRelayDir(implementer, dir) {
     out.cost = typeof result.totalCostUsd === 'number' ? result.totalCostUsd : null;
     out.sessionId = result.sessionId || null;
   } else if (implementer === 'codex') {
-    const eventsPath = result.eventsPath && !path.isAbsolute(result.eventsPath)
-      ? path.join(dir, result.eventsPath)
-      : (result.eventsPath || path.join(dir, 'events.jsonl'));
-    out.usage = codexUsageFromEvents(eventsPath);
+    out.usage = codexUsageFromEvents(relayEventsPath(dir, result));
     out.sessionId = result.threadId || null;
   } else if (implementer === 'opencode') {
+    out.usage = opencodeUsageFromEvents(relayEventsPath(dir, result));
     out.cost = typeof result.cost === 'number' ? result.cost : null;
     out.sessionId = result.sessionId || null;
   }
@@ -1259,20 +1303,43 @@ export function statsPath(home) { return path.join(home, 'stats.jsonl'); }
 export function readStats(home) {
   const file = statsPath(home);
   if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const raw = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)
+    .map(l => { try { return JSON.parse(l); } catch { return null; } })
+    .filter(Boolean);
+  const lastRunIndex = new Map();
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i];
+    if (r.recordType === 'run' && r.runId) lastRunIndex.set(r.runId, i);
+  }
+  return raw.filter((r, i) => !(r.recordType === 'run' && r.runId && lastRunIndex.get(r.runId) !== i));
+}
+function appendJsonLine(file, record) {
+  let prefix = '';
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const { size } = fs.fstatSync(fd);
+      if (size > 0) {
+        const last = Buffer.alloc(1);
+        fs.readSync(fd, last, 0, 1, size - 1);
+        if (last[0] !== 0x0a) prefix = '\n';
+      }
+    } finally { fs.closeSync(fd); }
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  fs.appendFileSync(file, `${prefix}${JSON.stringify(record)}\n`, { mode: 0o600 });
 }
 export function upsertStatsRow(home, row) {
-  const file = statsPath(home);
   withLock(path.join(home, 'stats.lock'), () => {
-    const rows = readStats(home).filter(r => !(r.recordType === 'run' && r.runId === row.runId));
-    rows.push(row);
-    writeAtomic(file, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+    appendJsonLine(statsPath(home), row);
   });
 }
 export function appendAuditRow(home, row) {
   withLock(path.join(home, 'stats.lock'), () => {
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    fs.appendFileSync(statsPath(home), `${JSON.stringify({ schema: STATS_SCHEMA, recordType: 'audit', ...row })}\n`, { mode: 0o600 });
+    appendJsonLine(statsPath(home), { schema: STATS_SCHEMA, recordType: 'audit', ...row });
   });
 }
 function tally(run) {
