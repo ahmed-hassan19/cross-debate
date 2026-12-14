@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
 import { run, text, log } from './shell.mjs';
+import { hasUnmerged, hasHiddenIndexBits, hasSymlinkParent } from './common.mjs';
 
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 
@@ -98,20 +99,6 @@ function worktreeStatusPaths(repoDir) {
     }
   }
   return paths;
-}
-
-export function hasUnmerged(repoDir) {
-  return gitText(repoDir, ['ls-files', '-u']) !== '';
-}
-
-export function hasHiddenIndexBits(repoDir) {
-  const raw = run('git', ['-C', repoDir, 'ls-files', '-v', '-z']).stdout;
-  for (const entry of nulSplit(raw)) {
-    const tag = entry[0];
-    if (tag === 'S' || tag === 's') return true;
-    if (tag >= 'a' && tag <= 'z') return true;
-  }
-  return false;
 }
 
 function assertWorkTree(repoDir) {
@@ -267,7 +254,7 @@ function assertNoSpecialFiles(repoDir, links) {
 }
 
 function placePath(repoDir, tmp, rel) {
-  if (sourceHasSymlinkParent(repoDir, rel)) return;
+  if (hasSymlinkParent(repoDir, rel)) return;
 
   const src = path.join(repoDir, rel);
   const dst = path.join(tmp, rel);
@@ -315,23 +302,6 @@ function placePath(repoDir, tmp, rel) {
   throw new Error(`cannot snapshot special file: ${rel}`);
 }
 
-/** lstat follows intermediate symlinks; skip stale index descendants under a replacement symlink. */
-function sourceHasSymlinkParent(repoDir, rel) {
-  const parts = rel.split('/').filter(Boolean);
-  let cur = repoDir;
-  for (let i = 0; i < parts.length - 1; i++) {
-    cur = path.join(cur, parts[i]);
-    let st;
-    try {
-      st = fs.lstatSync(cur);
-    } catch {
-      return false;
-    }
-    if (st.isSymbolicLink()) return true;
-  }
-  return false;
-}
-
 function sourceIndexMode(repoDir, rel) {
   const raw = run('git', ['-C', repoDir, '--literal-pathspecs', 'ls-files', '-s', '-z', '--', rel]).stdout;
   for (const entry of nulSplit(raw)) {
@@ -370,7 +340,7 @@ function overlay(repoDir, tmp, snapshot) {
   if (links.size || gitlinkEntries(tmp).size) log('staged gitlink changes are in the snapshot; dirty submodule trees are not');
 
   const cloneIndex = indexPaths(tmp);
-  const prune = [...cloneIndex].filter((p) => !links.has(p) && (!snapshot.has(p) || sourceHasSymlinkParent(repoDir, p)));
+  const prune = [...cloneIndex].filter((p) => !links.has(p) && (!snapshot.has(p) || hasSymlinkParent(repoDir, p)));
   prune.sort((a, b) => b.split('/').length - a.split('/').length || b.length - a.length);
   for (const rel of prune) {
     removeLeafNoFollow(path.join(tmp, rel));
@@ -380,11 +350,11 @@ function overlay(repoDir, tmp, snapshot) {
   // Recopying unchanged files would restage smudged/filter/mode bytes as phantom diffs.
   // underGitlink also skips stale index descendants (dir→gitlink) so submodule contents never copy.
   for (const rel of dirty) {
-    if (underGitlink(rel, links) || sourceHasSymlinkParent(repoDir, rel)) continue;
+    if (underGitlink(rel, links) || hasSymlinkParent(repoDir, rel)) continue;
     placePath(repoDir, tmp, rel);
   }
   return [...dirty].filter((rel) => {
-    if (underGitlink(rel, links) || sourceHasSymlinkParent(repoDir, rel)) return false;
+    if (underGitlink(rel, links) || hasSymlinkParent(repoDir, rel)) return false;
     try {
       const st = fs.lstatSync(path.join(tmp, rel));
       return !(st.isDirectory() && !st.isSymbolicLink());

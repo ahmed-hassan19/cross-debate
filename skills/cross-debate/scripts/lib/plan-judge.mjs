@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   usage, nowIso, debateHome, loadLaneConfig, loadRun, updateRun, runDir, splitPlan, readJsonIfExists,
-  extractJson, usageFromRelayDir, runRelay, repoIdentity, laneDials,
+  extractJson, usageFromRelayDir, runRelay, repoIdentity, laneDials, onPath,
 } from './common.mjs';
 import { resolveReviewOverride, reviewTooling, modelIdentity, diagnostic, failureDetails, requireAuthorization } from './recovery.mjs';
 
@@ -19,10 +19,7 @@ export function judgeReadiness(cwd, config) {
     config ??= loadLaneConfig(cwd);
     const selected = resolveReviewOverride(cwd, 'plan-judge', { config });
     const entry = config.lanes['plan-judge'];
-    const available = (process.env.PATH || '').split(path.delimiter).filter(Boolean).some(dir => {
-      try { fs.accessSync(path.join(dir, entry.implementer), fs.constants.X_OK); return true; } catch { return false; }
-    });
-    if (!available) throw usage(`${entry.implementer} is not on PATH`);
+    if (!onPath(entry.implementer)) throw usage(`${entry.implementer} is not on PATH`);
     return { lane: 'plan-judge', ok: true, reviewer: { ...selected.reviewer, binding: entry }, entry };
   } catch (error) { return { lane: 'plan-judge', ok: false, error: diagnostic(error.message) }; }
 }

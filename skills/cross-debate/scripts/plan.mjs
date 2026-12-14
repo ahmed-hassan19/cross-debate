@@ -8,16 +8,21 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive, sleepMs,
+  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive,
   debateHome, ensureHome, requireWritableHome, writeAtomic, writeJson, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
   parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached,
-  addUsage, emptyUsage,
+  addUsage, emptyUsage, planLaneNames, relocateResultPaths,
   repoIdentity, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings,
 } from './lib/common.mjs';
-import { failureDetails, isRateLimitedFailoverEligible, failReviewAttempt, needsUserDecision, validateResume, authorizeResume, recordSelfReview, requireFinishDecision, resolveReviewOverride, resolveFallbackChain, reviewTooling, modelIdentity, orchestratorModel, reviewerLabel } from './lib/recovery.mjs';
+import {
+  failureDetails, isRateLimitedFailoverEligible, failReviewAttempt as failAttempt, needsUserDecision, validateResume, authorizeResume,
+  recordSelfReview, requireFinishDecision, resolveReviewOverride, resolveFallbackChain, reviewTooling, modelIdentity, orchestratorModel,
+  currentRound, currentAttempt, setAttemptPid, waitForReview,
+} from './lib/recovery.mjs';
 import { prepareJudge, judgeAttempt, judgeDoc, failJudge, setJudgePid, runJudgeAttempt, validateJudgeRulings } from './lib/plan-judge.mjs';
+export { setAttemptPid };
 export const TEMPLATE_PATH = path.join(SKILL_DIR, 'assets', 'review-brief.md');
 const DEFAULT_TIMEOUT = '20m';
 export const ACCEPT_RATING = 8; // acceptance threshold for a valid plan rating
@@ -53,8 +58,6 @@ export function newPlanRun({ seat, sessionId, cwd, sourcePath, origin, timeout }
     plan: { sourcePath, origin, firstFinishedAt: null, receipt: null, finalBody: null },
   };
 }
-function currentRound(run) { return run.rounds[run.rounds.length - 1] || null; }
-function currentAttempt(round) { return round ? round.attempts[round.attempts.length - 1] || null : null; }
 function relativeAttemptDir(roundNo, attemptNo) { return path.join(`round-${roundNo}`, `attempt-${attemptNo}`); }
 
 /** Public view of a run's current round/attempt. */
@@ -63,9 +66,10 @@ export function reviewDoc(run, extra = {}) {
   const attempt = currentAttempt(round);
   const reviewers = attempt ? (attempt.reviewers || (attempt.reviewer ? [attempt.reviewer] : [])) : [];
   const judge = judgeDoc(run);
+  const status = (run.status === 'judging' || run.status === 'judge_failed' || !attempt) ? run.status : attempt.status;
   const doc = {
     ok: true, runId: run.runId, kind: 'plan', seat: run.seat, round: round ? round.round : 0, attempt: attempt ? attempt.attempt : 0,
-    status: ['judging', 'judge_failed'].includes(run.status) ? run.status : attempt ? attempt.status : run.status === 'preflight_failed' ? 'preflight_failed' : run.status,
+    status,
     runStatus: run.status, stopReason: run.stopReason, retryUsed: run.retryUsed,
     retryAvailable: run.status === 'review_failed' && !run.retryUsed,
     needsUserDecision: needsUserDecision(run), failureDetails: attempt?.failureDetails ?? null,
@@ -95,8 +99,7 @@ export function reviewDoc(run, extra = {}) {
 
 /** Seat-specific lanes win by presence; each chosen lane then resolves strictly. */
 export function planLanes(seat, cwd) {
-  const { lanes } = loadLaneConfig(cwd);
-  return Object.values(PLAN_LANES).map(lane => Object.hasOwn(lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane);
+  return planLaneNames(seat, loadLaneConfig(cwd).lanes);
 }
 export function planPreflight(seat, cwd, override = null, home = debateHome()) {
   if (!SEATS.includes(seat)) return { ok: false, reason: `unsupported seat ${seat}` };
@@ -107,7 +110,7 @@ export function planPreflight(seat, cwd, override = null, home = debateHome()) {
   try {
     config = loadLaneConfig(cwd);
     settings = readSettings(home);
-    lanes = Object.values(PLAN_LANES).map(lane => Object.hasOwn(config.lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane);
+    lanes = planLaneNames(seat, config.lanes);
   } catch (e) { return { ok: false, reason: `lane configuration: ${e.message}` }; }
   const baseLanes = Object.values(PLAN_LANES);
   const reviewers = [];
@@ -228,14 +231,6 @@ export function startAttempt(home, runId, reviewerInput, { retry = false, resume
     return run;
   });
 }
-export function setAttemptPid(home, runId, roundNo, attemptNo, pid) {
-  updateRun(home, runId, (run) => {
-    const attempt = run.rounds[roundNo - 1] && run.rounds[roundNo - 1].attempts[attemptNo - 1];
-    if (attempt && attempt.status === 'running') attempt.pid = pid;
-    return run;
-  });
-}
-const failAttempt = failReviewAttempt;
 function reviewersForAttempt(attempt) {
   return attempt.reviewers && attempt.reviewers.length ? attempt.reviewers : attempt.reviewer ? [attempt.reviewer] : [];
 }
@@ -372,11 +367,7 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
         }
         result = text === null ? null : JSON.parse(text);
         if (result && entry.staging && !entry.archiveError) {
-          for (const [key, value] of Object.entries(result)) {
-            if (key.endsWith('Path') && typeof value === 'string' && value.startsWith(entry.staging + path.sep)) {
-              result[key] = path.join(relayDir, path.relative(entry.staging, value));
-            }
-          }
+          relocateResultPaths(result, entry.staging, relayDir);
           writeJson(path.join(relayDir, 'result.json'), result);
         }
         agent.status = result?.status ?? 'missing';
@@ -611,39 +602,21 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
     });
   }
 }
+function pollJudge(home, runId, run) {
+  const judge = judgeAttempt(run);
+  if (judge?.status !== 'running') return run;
+  if (!Number.isInteger(judge.pid) || isPidAlive(judge.pid)) return null;
+  return updateRun(home, runId, cur => {
+    const at = judgeAttempt(cur);
+    if (cur.status === 'judging' && currentRound(cur).round === currentRound(run).round && at?.attempt === judge.attempt && at.status === 'running' && at.pid === judge.pid) {
+      failJudge(cur, at, 'worker_died', `judge worker pid ${judge.pid} exited without recording a result`);
+    }
+    return cur;
+  });
+}
 /** Observe only: a running attempt whose worker is dead becomes failed. */
 export function waitForRun(home, runId, maxWaitMs) {
-  const end = Date.now() + maxWaitMs;
-  for (;;) {
-    let run = loadRun(home, runId);
-    const round = currentRound(run);
-    const judge = judgeAttempt(run);
-    if (run.status === 'judging') {
-      if (!judge || judge.status !== 'running') return run;
-      if (Number.isInteger(judge.pid) && !isPidAlive(judge.pid)) {
-        return updateRun(home, runId, cur => {
-          const at = judgeAttempt(cur);
-          if (cur.status === 'judging' && currentRound(cur).round === round.round && at?.attempt === judge.attempt && at.status === 'running') failJudge(cur, at, 'worker_died', `judge worker pid ${judge.pid} exited without recording a result`);
-          return cur;
-        });
-      }
-      if (Date.now() >= end) return run;
-      sleepMs(1000); continue;
-    }
-    const attempt = currentAttempt(round);
-    if (!attempt || attempt.status !== 'running') return run;
-    if (Number.isInteger(attempt.pid) && !isPidAlive(attempt.pid)) {
-      run = updateRun(home, runId, (cur) => {
-        const rd = currentRound(cur);
-        const at = currentAttempt(rd);
-        if (at && at.status === 'running' && at.attempt === attempt.attempt && rd.round === round.round) failAttempt(cur, rd, at, 'worker_died', `worker pid ${attempt.pid} exited without recording a result`);
-        return cur;
-      });
-      return run;
-    }
-    if (Date.now() >= end) return run;
-    sleepMs(1000);
-  }
+  return waitForReview(home, runId, maxWaitMs, pollJudge);
 }
 
 // ---------- verdicts and stop conditions ----------

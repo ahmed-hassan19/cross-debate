@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   SECRET_PATTERNS, usage, nowIso, newEventId, readJsonIfExists, loadLaneConfig, readSettings,
   findScript, relaySupportsReadOnly, loadSession, splitPlan, runDir, headSha, porcelainStatus, laneDials, isolationHint,
+  loadRun, updateRun, isPidAlive, sleepMs,
 } from './common.mjs';
 
 const EVENTS_TAIL_MAX_BYTES = 4 * 1024 * 1024;
@@ -183,13 +184,54 @@ export function failReviewAttempt(run, round, attempt, failure, error, result = 
       ? `${finalAgent.lane || finalAgent.implementer || attempt.failureDetails.stage || 'reviewer'}: ${attempt.failureDetails.resetHint || 'no reset hint reported'}`
       : (attempt.failureDetails.resetHint || 'no reset hint reported');
     const hintText = priorHints.length ? [...priorHints, finalHint].join('; ') : (attempt.failureDetails.resetHint || 'no reset hint reported');
-    const why = rateLimited
-      ? (attempt.failure === 'read_only_violation'
+    let why;
+    if (rateLimited) {
+      why = attempt.failure === 'read_only_violation'
         ? 'read-only violation detected and automatic retry skipped: peer reviewer is rate limited'
-        : `automatic retry skipped: reviewer is rate limited (${hintText})`)
-      : attempt.resumed ? 'resumed attempt failed' : 'reviewer failed twice';
+        : `automatic retry skipped: reviewer is rate limited (${hintText})`;
+    } else if (attempt.resumed) {
+      why = 'resumed attempt failed';
+    } else {
+      why = 'reviewer failed twice';
+    }
     run.warnings.push(`round ${round.round}: ${why} (${attempt.error}); user decision required`);
   } else run.status = 'review_failed';
+}
+export function currentRound(run) { return run.rounds.at(-1) ?? null; }
+export function currentAttempt(round) { return round?.attempts.at(-1) ?? null; }
+export function setAttemptPid(home, runId, roundNo, attemptNo, pid) {
+  updateRun(home, runId, run => {
+    const attempt = run.rounds[roundNo - 1]?.attempts[attemptNo - 1];
+    if (attempt?.status === 'running') attempt.pid = pid;
+    return run;
+  });
+}
+/** Poll a running review attempt until it finishes, times out, or its worker dies. */
+export function waitForReview(home, runId, maxWaitMs, pollJudge = null) {
+  const end = Date.now() + maxWaitMs;
+  for (;;) {
+    const run = loadRun(home, runId);
+    if (pollJudge && run.status === 'judging') {
+      const done = pollJudge(home, runId, run);
+      if (done) return done;
+    } else {
+      const round = currentRound(run);
+      const attempt = currentAttempt(round);
+      if (attempt?.status !== 'running') return run;
+      if (Number.isInteger(attempt.pid) && !isPidAlive(attempt.pid)) {
+        return updateRun(home, runId, cur => {
+          const rd = currentRound(cur);
+          const at = currentAttempt(rd);
+          if (at?.status === 'running' && rd.round === round.round && at.attempt === attempt.attempt && at.pid === attempt.pid) {
+            failReviewAttempt(cur, rd, at, 'worker_died', `worker pid ${attempt.pid} exited without recording a result`);
+          }
+          return cur;
+        });
+      }
+    }
+    if (Date.now() >= end) return run;
+    sleepMs(1000);
+  }
 }
 export function needsUserDecision(run) {
   const round = run.rounds.at(-1);
@@ -337,8 +379,4 @@ export function orchestratorModel(home, run) {
   const session = loadSession(home, run.seat, run.sessionId);
   const models = runtimeModels(session?.transcriptPath, { from: run.createdAt, to: nowIso(), transcript: true });
   return models.length === 1 ? models[0] : null;
-}
-export function reviewerLabel(reviewer) {
-  if (!reviewer) return 'unknown';
-  return `${reviewer.implementer ?? 'unknown'} (${reviewer.lane ?? 'unknown'}; requested ${reviewer.requestedModel ?? reviewer.model ?? 'default'}, served ${reviewer.servedModel ?? 'unknown'})`;
 }

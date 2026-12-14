@@ -3269,3 +3269,24 @@ test('lost-owner recovery cannot waive or finish a running review or skip its pe
     assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).active.runId, runId);
   }
 });
+
+test('concurrent waiters record a dead worker once and leave its retry alone', async () => {
+  const id = newPlanRun();
+  plan.startRound(HOME, id, PLAN_BODY);
+  plan.startAttempt(HOME, id, REVIEWER);
+  plan.setAttemptPid(HOME, id, 1, 1, 2147483000);
+  const wait = () => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, 'plan', 'wait', '--run', id]);
+    let stdout = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.on('error', reject);
+    child.on('close', status => status ? reject(new Error(stdout)) : resolve(stdout));
+  });
+  const docs = (await Promise.all([wait(), wait()])).map(text => JSON.parse(text));
+  assert.deepEqual(docs[0], docs[1]);
+  assert.equal(docs[0].retryAvailable, true);
+  assert.equal(common.loadRun(HOME, id).rounds[0].attempts[0].failure, 'worker_died');
+  plan.startAttempt(HOME, id, REVIEWER, { retry: true });
+  plan.setAttemptPid(HOME, id, 1, 1, process.pid);
+  assert.equal(common.loadRun(HOME, id).rounds[0].attempts[1].pid, null);
+});
