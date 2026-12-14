@@ -1,9 +1,11 @@
 # Two-reviewer PR and local review
 
 Two reviewer sessions examine the change before anything is posted. A main reviewer finds issues. A debate reviewer tries to
-knock them down and may add its own. The main reviewer then makes the final call, and one review with
-inline comments lands on the GitHub PR. It posts from the user's own `gh` account as a non-approval
-`COMMENT` review. It never approves and never requests changes.
+knock them down and may add its own. The main reviewer then makes the final call, except when neither reviewer finds anything or
+when a local review's stage 2 unanimously confirms only non-blocking findings with no suggested patches and no new findings (in
+those cases stage 3 is skipped and the agreed findings are finalized directly). One review with inline comments lands on the
+GitHub PR. It posts from the user's own `gh` account as a non-approval `COMMENT` review. It never approves and never requests
+changes.
 
 You are the orchestrator. You run one command and relay the result. You do not review the diff
 yourself, and you do not touch the PR. Standalone output has no orchestrator verdict; the plan and candidate

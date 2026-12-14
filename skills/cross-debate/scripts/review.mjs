@@ -315,6 +315,52 @@ export function finalizeFindings(finalDoc, findings, debate) {
   return coerceEfficiency(finalDoc, 'final');
 }
 
+/**
+ * True when stage 3 (`final`) can be skipped deterministically:
+ * - always when neither reviewer reported any findings, or
+ * - on a local review when stage 2 unanimously confirmed every finding, added no new findings,
+ *   every finding is non-blocking, and no finding carries a suggestion patch.
+ */
+export function canSkipFinal(findings, debate, { local = false } = {}) {
+  if (findings.findings.length === 0 && debate.new_findings.length === 0) return true;
+  if (!local) return false;
+  if (debate.new_findings.length !== 0) return false;
+  if (debate.verdicts.length !== findings.findings.length) return false;
+  if (!debate.verdicts.every(v => v.verdict === 'confirm')) return false;
+  return findings.findings.every(f => f.severity !== 'blocking' && f.suggestion === undefined);
+}
+
+/** Synthesize a valid debate-review.final.v1 document when stage 3 is skipped deterministically. */
+export function synthesizeUnanimousFinal(head, findings, debate) {
+  const verdictsById = new Map(debate.verdicts.map(v => [v.id, v]));
+  const doc = {
+    schema: 'debate-review.final.v1',
+    head,
+    summary: findings.findings.length
+      ? (findings.summary || `${findings.findings.length} finding(s) confirmed by both reviewers.`)
+      : (findings.summary || 'No material findings from either reviewer.'),
+    findings: findings.findings.map(f => {
+      const verdict = verdictsById.get(f.id);
+      return {
+        id: f.id,
+        status: 'agreed',
+        severity: f.severity,
+        ...(f.axis !== undefined ? { axis: f.axis } : {}),
+        file: f.file,
+        line_start: f.line_start,
+        line_end: f.line_end,
+        claim: f.claim,
+        ...(f.evidence !== undefined ? { evidence: f.evidence } : {}),
+        ...(f.recommendation !== undefined ? { recommendation: f.recommendation } : {}),
+        ...(verdict?.reason ? { debate_note: verdict.reason } : {}),
+      };
+    }),
+  };
+  validateFinal(doc, findings, debate);
+  const warnings = finalizeFindings(doc, findings, debate);
+  return { doc, warnings };
+}
+
 /** The suggestion to render, only when the posted anchor covers exactly the finding's lines. */
 export function gateSuggestion(a, f) {
   if (typeof f.suggestion !== 'string' || a.snapped) return undefined;
@@ -515,14 +561,12 @@ export async function main(argv) {
     }
 
     let finalDoc;
-    const nothingToDebate = findings.findings.length === 0 && debate.new_findings.length === 0;
-    if (nothingToDebate) {
-      finalDoc = {
-        schema: 'debate-review.final.v1',
-        head: pr.head,
-        summary: findings.summary || 'No material findings from either reviewer.',
-        findings: [],
-      };
+    if (canSkipFinal(findings, debate, { local: Boolean(opts.local) })) {
+      const synthesized = synthesizeUnanimousFinal(pr.head, findings, debate);
+      warn(synthesized.warnings);
+      finalDoc = synthesized.doc;
+      runLog.stages.final = { shortCircuited: true, seconds: 0, doc: finalDoc };
+      log(`final: skipped (${findings.findings.length ? 'unanimous local advisory findings' : 'no findings'})`);
     } else {
       const finalBrief = buildBrief('final', {
         ...common,
