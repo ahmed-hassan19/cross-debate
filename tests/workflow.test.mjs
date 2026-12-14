@@ -592,7 +592,7 @@ test('--help never launches a model and exits 0; helper imports have no CLI side
   const beginAt = codeSkill.indexOf('debate.mjs" code begin');
   assert.ok(resetAt >= 0 && beginAt >= 0);
   assert.ok(resetAt < beginAt);
-  assert.match(codeSkill, /take the result from wait --run "<run>" --max-wait 1s: it prints the recorded/);
+  assert.match(codeSkill, /take the result from wait --run "<run>" --max-wait 1s --compact: it prints the recorded/);
   assert.match(fs.readFileSync(path.join(SKILL, 'references', 'plan.md'), 'utf8'), /wait --run "<run>" --max-wait 1s --compact/);
   const brief = plan.buildBrief(plan.newPlanRun({ seat: SEAT, sessionId: SESSION, cwd: SCRATCH }), 1, PLAN_BODY, REVIEWER);
   assert.match(brief, /Do not write files anywhere, including temp directories; do not run tests or builds/);

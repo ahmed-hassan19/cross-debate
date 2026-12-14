@@ -12,7 +12,7 @@ The `review` subcommand ([review](review.md)) is the backend; explicit review re
 For scope, dirty artifacts, recovery, or hook verification, read [operations](operations.md).
 
 **Execution rule.** Claude runs `code review` as a Bash call with `run_in_background: true` and, when it
-completes, reads the result with `code wait --run "<run>" --max-wait 1s`. Every other host adds `--detach` and polls with `code wait --run "<run>" --max-wait 60s`.
+completes, reads the result with `code wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `code wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion).
 
 1. Complete implementation and run the project's relevant checks before reporting completion.
    If the ponytail-review skill is installed: before those checks, for substantial new code, abstractions,
@@ -86,7 +86,7 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s`. Every 
 4. Review the candidate.
    Claude: invoke this Bash command with run_in_background: true:
    node "<cross-debate-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m
-   When the background task completes, take the result from wait --run "<run>" --max-wait 1s: it prints the recorded
+   When the background task completes, take the result from wait --run "<run>" --max-wait 1s --compact: it prints the recorded
    review document as clean JSON (the task output file ends with a host exit-status line, so it is not valid JSON),
    and it also reaps a worker that died without recording a result.
    If Stop fires while that command is running, do not start another candidate, launch a duplicate review, or
@@ -98,7 +98,7 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s`. Every 
    Other hosts (Codex: request review-prefix escalation first) run:
    node "<cross-debate-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m --detach
    Then observe (inside workspace-write on Codex):
-   node "<cross-debate-dir>/scripts/debate.mjs" code wait --run "<run>" --max-wait 60s
+   node "<cross-debate-dir>/scripts/debate.mjs" code wait --run "<run>" --max-wait 180s --compact
    On Codex, recommend approve-for-prefix for git separately: .git writes are not covered by the review approval.
    Without reused approvals, budget 1 review + 2 initial Git approvals + up to 3 amend approvals.
    Re-staging fixes can add further Git approvals; a reusable git prefix covers those Git operations.

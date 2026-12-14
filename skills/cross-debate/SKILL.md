@@ -49,11 +49,11 @@ A hook reminder or denial names the workflow to follow; obey it rather than work
 ## Host execution rule
 
 Your seat is your host: `claude`, `codex`, `cursor` or `opencode`. Claude runs review commands as a Bash call
-with `run_in_background: true`; on completion it reads the result with `wait --run "<run>" --max-wait 1s` (the
+with `run_in_background: true`; on completion it reads the result with `wait --run "<run>" --max-wait 1s --compact` (the
 task output file is not pure JSON), or the printed output for `review`. For `plan` and `code` reviews every other host
-adds `--detach` and polls with `wait --run "<run>" --max-wait 60s`; `review` has no detach mode, so other hosts run it
-in the foreground with a long command timeout.
-Add `--compact` to each `plan wait` command on every host. Never start a duplicate review while one is running.
+adds `--detach` and polls with `wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion);
+`review` has no detach mode, so other hosts run it in the foreground with a long command timeout.
+Add `--compact` to `plan wait`, `code wait`, and file-backed `plan finish` commands on every host. Never start a duplicate review while one is running.
 
 ## Setup commands
 

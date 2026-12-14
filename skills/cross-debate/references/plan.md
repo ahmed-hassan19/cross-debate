@@ -8,7 +8,7 @@ Claude and Codex use the hook-provided ID; Cursor and OpenCode choose and reuse 
 For scope, dirty artifacts, recovery, or hook verification, read [operations](operations.md).
 
 **Execution rule.** Claude runs review commands as a Bash call with `run_in_background: true` and, when it
-completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `wait --run "<run>" --max-wait 60s --compact`.
+completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion).
 
 1. Draft the complete plan. Claude uses its assigned plan file; other hosts may pass the plan on stdin (`--plan -`).
    Both reviewers read the same plan snapshot in parallel. Each lane uses its seat-specific binding
@@ -26,7 +26,7 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. E
    Other hosts (Codex: request review-prefix escalation first) supply the plan on stdin and detach:
    node "<cross-debate-dir>/scripts/debate.mjs" plan review --new --seat <seat> --session "<session>" --cwd "<cwd>" --plan - --timeout 20m --detach
    Then observe (inside workspace-write on Codex):
-   node "<cross-debate-dir>/scripts/debate.mjs" plan wait --run "<run>" --max-wait 60s --compact
+   node "<cross-debate-dir>/scripts/debate.mjs" plan wait --run "<run>" --max-wait 180s --compact
    With `--compact`, each review lists `findingIds` and `assumptionIds`. Look up each ID in the top-level
    `findings` or `assumptions` array. Use its merged `id` for verdicts. The reviewer's original ID is
    `sourceId`. Omit the flag to include the full entries in each review too.
@@ -82,7 +82,7 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. E
    If next is continue:
    node "<cross-debate-dir>/scripts/debate.mjs" plan review --run "<run>" --plan "<revised-plan-file>"
    Follow the execution rule: Claude backgrounds it (with the dead-worker wait exception in step 1);
-   other hosts use --plan - with stdin, add --detach, then wait --max-wait 60s --compact.
+   other hosts use --plan - with stdin, add --detach, then wait --max-wait 180s --compact.
    Never start a fourth round.
 
 6. A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
@@ -104,7 +104,8 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. E
 7. Finish the current body only after next=stop and a verdict, or the authorized self-review in operations; new, preflight_failed, and continue cannot finish:
    A recorded judge request blocks verdict, next-round review and finish until judging succeeds, including
    configuration failures and exhausted attempts. See operations for judge-specific recovery.
-   node "<cross-debate-dir>/scripts/debate.mjs" plan finish --run "<run>" --plan "<plan-file>"
+   node "<cross-debate-dir>/scripts/debate.mjs" plan finish --run "<run>" --plan "<plan-file>" --compact
+   With `--compact` on a file-backed finish, `finishedBody` is omitted from stdout JSON because the full plan was written to disk.
    You may instead use --plan - with stdin; append the returned reviewSection verbatim to the finished body.
    Finishing to another file registers that path for the gate; a new run replaces an older review block.
    The plan gate keeps denying invalid receipts; use DEBATE=off only for an explicit user opt-out.
