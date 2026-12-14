@@ -6,9 +6,10 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { canSkipFinal, synthesizeUnanimousFinal } from '../skills/cross-debate/scripts/review.mjs';
 import { renderInline, renderBody } from '../skills/cross-debate/scripts/lib/render.mjs';
-import { joinBackendFindings } from '../skills/cross-debate/scripts/code.mjs';
-import { renderHistory } from '../skills/cross-debate/scripts/plan.mjs';
+import { joinBackendFindings, codeDoc } from '../skills/cross-debate/scripts/code.mjs';
+import { renderHistory, reviewDoc } from '../skills/cross-debate/scripts/plan.mjs';
 import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
+import { createRun } from '../skills/cross-debate/scripts/lib/common.mjs';
 
 const CLI = path.resolve('skills/cross-debate/scripts/debate.mjs');
 
@@ -279,4 +280,310 @@ test('renderHistory compacts confirmed and older-round findings while preserving
   assert.equal(h3[1].findings[1].evidence, 'long R2 evidence 4');
   assert.equal(h3[1].verdicts[1].reason, 'not applicable');
   assert.equal(h3[1].contest_rulings[0].reason, 'acceptable risk');
+});
+
+test('code wait --compact emits single-line JSON, compacts agents, and deduplicates identical finalClaim/finalAdvice while keeping distinct details', () => {
+  const dir = makeTmp('debate-code-compact-');
+  const home = path.join(dir, 'home');
+  const runId = '55555555-5555-4555-8555-555555555555';
+  try {
+    createRun(home, {
+      schema: 'debate.run.v1',
+      kind: 'code',
+      runId,
+      seat: 'opencode',
+      sessionId: 'sess-compact',
+      sessionKey: 'opencode:sess-compact',
+      cwd: dir,
+      createdAt: '2026-12-14T00:00:00Z',
+      updatedAt: '2026-12-14T00:01:00Z',
+      finishedAt: null,
+      status: 'awaiting_verdict',
+      stopReason: null,
+      outcome: null,
+      retryUsed: false,
+      timeout: '30m',
+      warnings: [],
+      preflight: null,
+      code: {
+        repoKey: 'repo-1', worktreeRoot: dir, gitDir: path.join(dir, '.git'),
+        baseSha: 'a'.repeat(40), branch: 'feat/test', phase: 'candidate',
+        candidateCommit: 'b'.repeat(40), candidateTree: 'c'.repeat(40),
+        adopted: false, adoptionEvidence: null, commitsInRange: 1,
+        reviewedTree: 'c'.repeat(40), reviewedCommit: 'b'.repeat(40),
+        checks: [], secretScan: null, nothingToReview: false,
+      },
+      rounds: [{
+        round: 1,
+        candidateCommit: 'b'.repeat(40),
+        candidateTree: 'c'.repeat(40),
+        attempts: [{
+          attempt: 1, status: 'completed', dir: 'round-1/attempt-1', seconds: 42,
+          agents: [
+            {
+              stage: 'main', lane: 'review-main', implementer: 'codex', model: 'gpt-6.2-astra',
+              requestedModel: 'gpt-6.2-astra', servedModel: 'gpt-6.2-astra', servedModelSource: 'events',
+              failureDetails: null, dials: { effort: 'xhigh', variant: null },
+              sessionId: 'thr_123', seconds: 25,
+              usage: { input: 50000, cacheRead: 30000, cacheWrite: 0, output: 400 },
+              cost: null, coverage: 'sandbox', status: 'completed', sameModelAsOrchestrator: false,
+            },
+            {
+              stage: 'debate', lane: 'review-debate', implementer: 'claude', model: 'claude-fable-5-2',
+              requestedModel: 'claude-fable-5-2', servedModel: 'claude-fable-5-2-20261101', servedModelSource: 'result',
+              failureDetails: null, dials: { effort: 'high', variant: null },
+              sessionId: 'ses_456', seconds: 17,
+              usage: { input: 20000, cacheRead: 15000, cacheWrite: 500, output: 300 },
+              cost: 0.18, coverage: 'complete', status: 'completed', sameModelAsOrchestrator: true,
+            },
+          ],
+          warnings: [],
+        }],
+        review: {
+          summary: 'Two non-blocking notes.',
+          findings: [
+            {
+              id: 'R1:F1', backendId: 'F1', lane: 'review-main', status: 'agreed', severity: 'non-blocking', axis: 'correctness',
+              file: 'app.js', line_start: 10, line_end: 12,
+              claim: 'Identical claim text', evidence: 'app.js:10', recommendation: 'Identical rec text',
+              confidence: 0.9, debateVerdict: 'confirm', debateReason: 'Confirmed on app.js:10', debateNote: 'Both agree.',
+              finalClaim: 'Identical claim text',
+              finalAdvice: { file: 'app.js', line_start: 10, line_end: 12, recommendation: 'Identical rec text' },
+            },
+            {
+              id: 'R1:F2', backendId: 'F2', lane: 'review-main', status: 'agreed', severity: 'non-blocking', axis: 'docs',
+              file: 'README.md', line_start: 5, line_end: 5,
+              claim: 'Original claim', evidence: 'README.md:5', recommendation: 'Original rec',
+              confidence: 0.8, debateVerdict: 'downgrade', debateReason: 'Narrow scope', debateNote: 'Narrowed to line 6.',
+              finalClaim: 'Updated final claim',
+              finalAdvice: { file: 'README.md', line_start: 6, line_end: 7, recommendation: 'Updated final rec' },
+            },
+          ],
+        },
+        verdict: null,
+        warnings: [],
+      }],
+    });
+
+    const fullRes = spawnSync(process.execPath, [CLI, 'code', 'wait', '--run', runId, '--max-wait', '180s'], {
+      encoding: 'utf8', env: { ...process.env, DEBATE_HOME: home },
+    });
+    assert.equal(fullRes.status, 0, fullRes.stderr);
+    const fullDoc = JSON.parse(fullRes.stdout);
+    assert.ok(fullRes.stdout.includes('\n  '), 'full wait output stays pretty-printed');
+    assert.equal(fullDoc.findings[0].finalClaim, 'Identical claim text');
+    assert.deepEqual(fullDoc.findings[0].finalAdvice, { file: 'app.js', line_start: 10, line_end: 12, recommendation: 'Identical rec text' });
+    assert.equal(fullDoc.agents[0].sessionId, 'thr_123');
+
+    const compactRes = spawnSync(process.execPath, [CLI, 'code', 'wait', '--run', runId, '--max-wait', '180s', '--compact'], {
+      encoding: 'utf8', env: { ...process.env, DEBATE_HOME: home },
+    });
+    assert.equal(compactRes.status, 0, compactRes.stderr);
+    const compactDoc = JSON.parse(compactRes.stdout);
+    assert.equal(compactRes.stdout.trim(), JSON.stringify(compactDoc), 'compact output is single-line JSON');
+    assert.ok(compactRes.stdout.length < fullRes.stdout.length);
+
+    // Identical finalClaim & finalAdvice omitted; distinct ones kept
+    assert.equal('finalClaim' in compactDoc.findings[0], false);
+    assert.equal('finalAdvice' in compactDoc.findings[0], false);
+    assert.equal(compactDoc.findings[0].claim, 'Identical claim text');
+    assert.equal(compactDoc.findings[0].debateVerdict, 'confirm');
+    assert.equal(compactDoc.findings[0].debateReason, 'Confirmed on app.js:10');
+    assert.equal(compactDoc.findings[0].debateNote, 'Both agree.');
+
+    assert.equal(compactDoc.findings[1].finalClaim, 'Updated final claim');
+    assert.deepEqual(compactDoc.findings[1].finalAdvice, { file: 'README.md', line_start: 6, line_end: 7, recommendation: 'Updated final rec' });
+
+    // Compact agents omit verbose session/dials/usage/null failureDetails, keep identity & diagnostics
+    assert.deepEqual(compactDoc.agents[0], {
+      stage: 'main', lane: 'review-main', implementer: 'codex', model: 'gpt-6.2-astra',
+      status: 'completed', seconds: 25, coverage: 'sandbox',
+    });
+    assert.deepEqual(compactDoc.agents[1], {
+      stage: 'debate', lane: 'review-debate', implementer: 'claude', model: 'claude-fable-5-2',
+      servedModel: 'claude-fable-5-2-20261101', status: 'completed', seconds: 17, coverage: 'complete',
+      sameModelAsOrchestrator: true,
+    });
+    // Top-level totals remain intact
+    assert.deepEqual(compactDoc.usage, fullDoc.usage);
+    assert.equal(compactDoc.cost, fullDoc.cost);
+
+    // --compact rejected on non-wait code subcommands
+    const bad = spawnSync(process.execPath, [CLI, 'code', 'finish', '--run', runId, '--compact'], {
+      encoding: 'utf8', env: { ...process.env, DEBATE_HOME: home },
+    });
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr + bad.stdout, /--compact requires code wait/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan finish --compact omits finishedBody when writtenTo wrote to disk, but keeps it for stdin-only finish', () => {
+  const dir = makeTmp('debate-plan-finish-compact-');
+  const home = path.join(dir, 'home');
+  const planFile = path.join(dir, 'plan.md');
+  const longPlan = `# Implementation Plan\n\n${'Detailed section body.\n'.repeat(300)}`;
+  const runFileId = '66666666-6666-4666-8666-666666666666';
+  const runStdinId = '77777777-7777-4777-8777-777777777777';
+  const makeRun = (runId, origin, sourcePath) => ({
+    schema: 'debate.run.v1', kind: 'plan', runId, seat: 'claude', sessionId: 'sess-p', sessionKey: 'claude:sess-p',
+    cwd: dir, createdAt: '2026-12-14T00:00:00Z', updatedAt: '2026-12-14T00:01:00Z', finishedAt: null,
+    status: 'stopped', stopReason: 'rating', outcome: null, retryUsed: false, timeout: '20m',
+    warnings: [], preflight: null, judgeRetryUsed: false,
+    plan: { sourcePath, origin, firstFinishedAt: null, receipt: null, finalBody: null },
+    rounds: [{
+      round: 1, planDigest: 'deadbeef', planPath: 'round-1/plan.md',
+      attempts: [{ attempt: 1, status: 'completed', dir: 'round-1/attempt-1', agents: [] }],
+      review: { rating: 9, summary: 'Good', findings: [], assumptions: [], contests: [], reviews: [] },
+      verdict: { review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], no_further_review: false },
+    }],
+  });
+  try {
+    fs.writeFileSync(planFile, longPlan);
+    createRun(home, makeRun(runFileId, 'file', planFile));
+    createRun(home, makeRun(runStdinId, 'stdin', null));
+
+    // File-backed finish with --compact omits finishedBody from stdout while writing full body to disk
+    const fileRes = spawnSync(process.execPath, [CLI, 'plan', 'finish', '--run', runFileId, '--plan', planFile, '--compact'], {
+      encoding: 'utf8', env: { ...process.env, DEBATE_HOME: home },
+    });
+    assert.equal(fileRes.status, 0, fileRes.stderr);
+    const fileDoc = JSON.parse(fileRes.stdout);
+    assert.equal(fileRes.stdout.trim(), JSON.stringify(fileDoc));
+    assert.equal(fileDoc.writtenTo, planFile);
+    assert.equal('finishedBody' in fileDoc, false);
+    assert.ok(typeof fileDoc.reviewSection === 'string' && fileDoc.reviewSection.includes('debate-plan:begin'));
+    assert.ok(fs.readFileSync(planFile, 'utf8').includes('Detailed section body.'));
+    assert.ok(fs.readFileSync(planFile, 'utf8').includes('debate-plan:begin'));
+
+    // Stdin-only finish with --compact keeps finishedBody because writtenTo is null
+    const stdinRes = spawnSync(process.execPath, [CLI, 'plan', 'finish', '--run', runStdinId, '--plan', '-', '--compact'], {
+      encoding: 'utf8', input: longPlan, env: { ...process.env, DEBATE_HOME: home },
+    });
+    assert.equal(stdinRes.status, 0, stdinRes.stderr);
+    const stdinDoc = JSON.parse(stdinRes.stdout);
+    assert.equal(stdinDoc.writtenTo, null);
+    assert.ok(typeof stdinDoc.finishedBody === 'string' && stdinDoc.finishedBody.includes('Detailed section body.'));
+
+    // --compact still rejected on plan verdict
+    const bad = spawnSync(process.execPath, [CLI, 'plan', 'verdict', '--run', runFileId, '--compact'], {
+      encoding: 'utf8', env: { ...process.env, DEBATE_HOME: home },
+    });
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr + bad.stdout, /--compact requires plan wait or plan finish/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codeDoc and reviewDoc attach earlyStopHint only when awaiting_verdict, under round limit, with zero blockers (and rating >= 8 for plans)', () => {
+  const baseCodeRun = (overrides = {}) => ({
+    runId: '88888888-8888-4888-8888-888888888888', kind: 'code', seat: 'claude',
+    status: 'awaiting_verdict', stopReason: null, outcome: null, retryUsed: false, warnings: [], preflight: null,
+    code: { baseSha: 'a'.repeat(40), branch: 'main', candidateCommit: 'b'.repeat(40), candidateTree: 'c'.repeat(40), adopted: false, commitsInRange: 1, phase: 'candidate', secretScan: null, nothingToReview: false },
+    rounds: [{
+      round: 1, warnings: [], verdict: null,
+      attempts: [{ attempt: 1, status: 'completed', dir: 'round-1/attempt-1', agents: [], seconds: 10, warnings: [] }],
+      review: { summary: 'Notes', findings: [{ id: 'R1:F1', severity: 'non-blocking', status: 'agreed', claim: 'minor' }] },
+    }],
+    ...overrides,
+  });
+
+  // Qualifying code doc (R1, awaiting_verdict, zero blockers) -> earlyStopHint present with exact agreement conditions
+  const cOk = codeDoc(baseCodeRun());
+  assert.ok(typeof cOk.earlyStopHint === 'string');
+  assert.match(cOk.earlyStopHint, /no_further_review/);
+  assert.match(cOk.earlyStopHint, /agent instruction/i);
+  assert.match(cOk.earlyStopHint, /no mixed code and Markdown/i);
+  assert.match(cOk.earlyStopHint, /missed findings declaring a change/i);
+
+  // Code doc with a blocking finding -> no hint
+  const cBlocked = codeDoc(baseCodeRun({
+    rounds: [{
+      round: 1, warnings: [], verdict: null,
+      attempts: [{ attempt: 1, status: 'completed', dir: 'round-1/attempt-1', agents: [], seconds: 10, warnings: [] }],
+      review: { summary: 'Bug', findings: [{ id: 'R1:F1', severity: 'blocking', status: 'agreed', claim: 'crash' }] },
+    }],
+  }));
+  assert.equal('earlyStopHint' in cBlocked, false);
+
+  // Code doc at round 3 (MAX_ROUNDS) -> no hint
+  const cR3 = codeDoc(baseCodeRun({
+    rounds: [
+      { round: 1, warnings: [], attempts: [], review: null, verdict: {} },
+      { round: 2, warnings: [], attempts: [], review: null, verdict: {} },
+      { round: 3, warnings: [], verdict: null, attempts: [{ attempt: 1, status: 'completed', dir: 'round-3/attempt-1', agents: [], seconds: 10, warnings: [] }], review: { summary: 'Clean', findings: [] } },
+    ],
+  }));
+  assert.equal('earlyStopHint' in cR3, false);
+
+  // Code doc when not awaiting_verdict (e.g. running or stopped) -> no hint
+  assert.equal('earlyStopHint' in codeDoc(baseCodeRun({ status: 'stopped' })), false);
+  assert.equal('earlyStopHint' in codeDoc(baseCodeRun({ status: 'running' })), false);
+
+  const basePlanRun = (overrides = {}) => ({
+    runId: '99999999-9999-4999-8999-999999999999', kind: 'plan', seat: 'claude',
+    status: 'awaiting_verdict', stopReason: null, retryUsed: false, warnings: [], preflight: null,
+    rounds: [{
+      round: 1, verdict: null,
+      attempts: [{ attempt: 1, status: 'completed', dir: 'round-1/attempt-1', reviewer: { implementer: 'codex' }, reviewers: [{ implementer: 'codex' }], agents: [], seconds: 20, warnings: [] }],
+      review: { rating: 8, summary: 'Solid', findings: [{ id: 'F1', severity: 'non-blocking', claim: 'clarify' }], assumptions: [], contests: [], reviews: [] },
+    }],
+    ...overrides,
+  });
+
+  // Qualifying plan doc (R1, awaiting_verdict, rating >= 8, zero blockers) -> earlyStopHint present
+  const pOk = reviewDoc(basePlanRun());
+  assert.ok(typeof pOk.earlyStopHint === 'string');
+  assert.match(pOk.earlyStopHint, /no_further_review/);
+  assert.match(pOk.earlyStopHint, /non-blocking findings or resolved assumptions/i);
+
+  // Rating < 8 -> no hint
+  const pLow = reviewDoc(basePlanRun({
+    rounds: [{ ...basePlanRun().rounds[0], review: { ...basePlanRun().rounds[0].review, rating: 7 } }],
+  }));
+  assert.equal('earlyStopHint' in pLow, false);
+
+  // Blocking finding -> no hint
+  const pBlocked = reviewDoc(basePlanRun({
+    rounds: [{ ...basePlanRun().rounds[0], review: { ...basePlanRun().rounds[0].review, findings: [{ id: 'F1', severity: 'blocking', claim: 'gap' }] } }],
+  }));
+  assert.equal('earlyStopHint' in pBlocked, false);
+
+  // Pending judge without report -> no hint; completed judge with report -> hint present
+  const pJudgePending = reviewDoc(basePlanRun({
+    rounds: [{ ...basePlanRun().rounds[0], judge: { payload: { disputes: [] }, report: null, attempts: [{ attempt: 1, status: 'running', dir: 'round-1/judge-1' }] } }],
+  }));
+  assert.equal('earlyStopHint' in pJudgePending, false);
+  const pJudgeDone = reviewDoc(basePlanRun({
+    rounds: [{ ...basePlanRun().rounds[0], judge: { payload: { disputes: [] }, report: { recommendations: [] }, attempts: [{ attempt: 1, status: 'completed', dir: 'round-1/judge-1' }] } }],
+  }));
+  assert.ok(typeof pJudgeDone.earlyStopHint === 'string');
+
+  // Round 3 -> no hint
+  const pR3 = reviewDoc(basePlanRun({
+    rounds: [
+      { round: 1, attempts: [], review: null, verdict: {} },
+      { round: 2, attempts: [], review: null, verdict: {} },
+      { ...basePlanRun().rounds[0], round: 3 },
+    ],
+  }));
+  assert.equal('earlyStopHint' in pR3, false);
+
+  // Not awaiting_verdict -> no hint
+  assert.equal('earlyStopHint' in reviewDoc(basePlanRun({ status: 'stopped' })), false);
+});
+
+test('polling wait docs and hints use 180s with --compact while keeping Claude 1s background flow unchanged', () => {
+  const skillMd = fs.readFileSync(path.resolve('skills/cross-debate/SKILL.md'), 'utf8');
+  const codeMd = fs.readFileSync(path.resolve('skills/cross-debate/references/code.md'), 'utf8');
+  const planMd = fs.readFileSync(path.resolve('skills/cross-debate/references/plan.md'), 'utf8');
+  assert.match(skillMd, /wait --run "<run>" --max-wait 1s/);
+  assert.match(skillMd, /wait --run "<run>" --max-wait 180s/);
+  assert.match(codeMd, /code wait --run "<run>" --max-wait 1s --compact/);
+  assert.match(codeMd, /code wait --run "<run>" --max-wait 180s --compact/);
+  assert.match(planMd, /wait --run "<run>" --max-wait 1s --compact/);
+  assert.match(planMd, /wait --run "<run>" --max-wait 180s --compact/);
+  assert.match(planMd, /plan finish --run "<run>" --plan "<plan-file>" --compact/);
 });

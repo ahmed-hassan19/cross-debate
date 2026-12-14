@@ -39,7 +39,7 @@ Usage:
   begin --cwd <dir> --seat <seat> --session <id> --adopt [--base <commit>] --reason <unpublished-evidence>
   review --run <id> [--detach] [--timeout 30m] [--retry]
   resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--main-lane <lane>] [--debate-lane <lane>] [--detach]
-  wait --run <id> [--max-wait 60s]
+  wait --run <id> [--max-wait 180s] [--compact]
   verdict --run <id> --round <n> --verdicts <file>
   finish --run <id> [--self-review <report> --reason "user authorized: <quote>"]
   defer --cwd <dir> --seat <seat> --session <id> --reason <text>
@@ -75,10 +75,50 @@ function sumAgents(agents) {
   }
   return { usage, cost, complete };
 }
+function codeEarlyStopHint(run, round) {
+  if (run.status !== 'awaiting_verdict' || !round?.review || round.verdict || round.round >= MAX_ROUNDS) return null;
+  if (round.review.findings.some(f => f.severity === 'blocking')) return null;
+  return 'Zero blocking findings. If you amend only to address verified non-blocking findings or qualifying editorial Markdown follow-ups (no agent instruction files, no mixed code and Markdown, no secrets, and no missed findings declaring a change), you may set no_further_review: true in the verdict to stop as agreed without another review round.';
+}
+export function compactCodeDoc(doc) {
+  const findings = (doc.findings || []).map((f) => {
+    const out = { ...f };
+    if (out.finalClaim == null || out.finalClaim === out.claim) delete out.finalClaim;
+    if (out.finalAdvice && typeof out.finalAdvice === 'object') {
+      const fa = out.finalAdvice;
+      const sameLocation = fa.file === out.file && fa.line_start === out.line_start && fa.line_end === out.line_end;
+      const sameRec = fa.recommendation === undefined || (fa.recommendation ?? '') === (out.recommendation ?? '');
+      if (sameLocation && sameRec) {
+        delete out.finalAdvice;
+      } else {
+        out.finalAdvice = {
+          ...(sameLocation ? {} : { file: fa.file, line_start: fa.line_start, line_end: fa.line_end }),
+          ...(sameRec ? {} : { recommendation: fa.recommendation }),
+        };
+      }
+    }
+    return out;
+  });
+  const agents = (doc.agents || []).map((a) => ({
+    stage: a.stage,
+    lane: a.lane,
+    implementer: a.implementer,
+    model: a.model,
+    ...(a.servedModel && a.servedModel !== a.model ? { servedModel: a.servedModel } : {}),
+    status: a.status,
+    seconds: a.seconds,
+    coverage: a.coverage,
+    ...(a.failureDetails ? { failureDetails: a.failureDetails } : {}),
+    ...(a.supersededByFailover ? { supersededByFailover: true } : {}),
+    ...(a.sameModelAsOrchestrator === true ? { sameModelAsOrchestrator: true } : {}),
+  }));
+  return { ...doc, findings, agents };
+}
 export function codeDoc(run, extra = {}) {
   const round = currentRound(run);
   const attempt = currentAttempt(round);
   const sums = sumAgents(attempt ? attempt.agents : []);
+  const earlyStopHint = codeEarlyStopHint(run, round);
   return {
     ok: true, runId: run.runId, kind: 'code', seat: run.seat, round: round ? round.round : 0, attempt: attempt ? attempt.attempt : 0,
     status: attempt ? attempt.status : run.preflight ? run.preflight.status : run.status,
@@ -98,6 +138,7 @@ export function codeDoc(run, extra = {}) {
     error: attempt && attempt.error ? attempt.error : run.preflight ? run.preflight.reason : null,
     artifacts: { runDir: runDir(debateHome(), run.runId), attemptDir: attempt ? path.join(runDir(debateHome(), run.runId), attempt.dir) : null },
     warnings: [...run.warnings, ...(round ? round.warnings : []), ...((attempt && attempt.warnings) || [])],
+    ...(earlyStopHint ? { earlyStopHint } : {}),
     ...extra,
   };
 }
@@ -536,16 +577,17 @@ function reviewCommand(flags) {
     const logPath = path.join(runDir(home, run.runId), attempt.dir, 'worker.log');
     const pid = spawnDetached(CLI, ['code', '_worker', '--run', run.runId, '--round', String(round.round), '--attempt', String(attempt.attempt)], logPath);
     setAttemptPid(home, run.runId, round.round, attempt.attempt, pid);
-    printJson(codeDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`code wait --run ${run.runId} --max-wait 60s`) }));
+    printJson(codeDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`code wait --run ${run.runId} --max-wait 180s --compact`) }));
     return 0;
   }
   printJson(codeDoc(runCodeAttempt(home, run.runId, round.round, attempt.attempt)));
   return 0;
 }
 function waitCommand(flags) {
-  const maxWait = parseDuration(flags.maxWait || '60s');
-  if (!maxWait) throw usage('--max-wait must be a duration like 60s');
-  printJson(codeDoc(waitForCodeRun(debateHome(), validateRunId(flags.run), maxWait)));
+  const maxWait = parseDuration(flags.maxWait || '180s');
+  if (!maxWait) throw usage('--max-wait must be a duration like 180s');
+  const doc = codeDoc(waitForCodeRun(debateHome(), validateRunId(flags.run), maxWait));
+  printJson(flags.compact ? compactCodeDoc(doc) : doc, Boolean(flags.compact));
   return 0;
 }
 
@@ -960,10 +1002,11 @@ export function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
-    booleans: ['adopt', 'detach', 'retry', 'json'],
+    booleans: ['adopt', 'detach', 'retry', 'json', 'compact'],
     values: ['cwd', 'seat', 'session', 'base', 'reason', 'run', 'timeout', 'maxWait', 'round', 'verdicts', 'remote', 'ref', 'kind', 'since', 'attempt', 'mainLane', 'debateLane', 'selfReview', 'pr', 'hookSession'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
+  if (flags.compact && cmd !== 'wait') throw usage('--compact requires code wait');
   ensureHome(debateHome());
   switch (cmd) {
     case 'baseline': return baselineCommand(flags);

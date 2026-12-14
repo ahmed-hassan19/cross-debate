@@ -34,12 +34,12 @@ Usage:
   review --run <id> --plan <file|-> [--detach]
   review --run <id> --retry [--detach]
   resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--reviewer-lane <lane>] [--detach]
-  wait --run <id> [--max-wait 60s] [--compact]
+  wait --run <id> [--max-wait 180s] [--compact]
   judge --run <id> --disputes <json-file> [--detach]
   judge --run <id> --retry [--reason "investigated: <resolution>"] [--detach]
   judge --run <id> --resume --seat <seat> --session <id> --reason "user authorized: <quote>" [--detach]
   verdict --run <id> --round <n> --plan <file|-> --verdicts <file>
-  finish --run <id> [--plan <file|->] [--self-review <report> --reason "user authorized: <quote>"]
+  finish --run <id> [--plan <file|->] [--compact] [--self-review <report> --reason "user authorized: <quote>"]
   stats [--kind plan|code] [--seat <seat>] [--since 30d] [--json]
 
 Each plan lane uses its <lane>-<seat> override when configured, else plan-main or plan-debate.
@@ -60,6 +60,13 @@ export function newPlanRun({ seat, sessionId, cwd, sourcePath, origin, timeout }
 }
 function relativeAttemptDir(roundNo, attemptNo) { return path.join(`round-${roundNo}`, `attempt-${attemptNo}`); }
 
+function planEarlyStopHint(run, round) {
+  if (run.status !== 'awaiting_verdict' || !round?.review || round.verdict || round.round >= MAX_ROUNDS) return null;
+  if (round.judge && !round.judge.report) return null;
+  if (round.review.rating < ACCEPT_RATING || round.review.findings.some(f => f.severity === 'blocking')) return null;
+  return 'Rating is >= 8 with zero blocking findings. If every applied plan edit only addresses non-blocking findings or resolved assumptions (with no missed findings declaring a change), you may set no_further_review: true in the verdict to stop as agreed without another review round.';
+}
+
 /** Public view of a run's current round/attempt. */
 export function reviewDoc(run, extra = {}) {
   const round = currentRound(run);
@@ -67,6 +74,7 @@ export function reviewDoc(run, extra = {}) {
   const reviewers = attempt ? (attempt.reviewers || (attempt.reviewer ? [attempt.reviewer] : [])) : [];
   const judge = judgeDoc(run);
   const status = (run.status === 'judging' || run.status === 'judge_failed' || !attempt) ? run.status : attempt.status;
+  const earlyStopHint = planEarlyStopHint(run, round);
   const doc = {
     ok: true, runId: run.runId, kind: 'plan', seat: run.seat, round: round ? round.round : 0, attempt: attempt ? attempt.attempt : 0,
     status,
@@ -90,6 +98,7 @@ export function reviewDoc(run, extra = {}) {
     error: attempt && attempt.error ? attempt.error : run.preflight && run.preflight.status === 'failed' ? run.preflight.reason : null,
     artifacts: { runDir: runDir(debateHome(), run.runId), attemptDir: attempt ? path.join(runDir(debateHome(), run.runId), attempt.dir) : null },
     warnings: [...(run.warnings || []), ...((attempt && attempt.warnings) || [])],
+    ...(earlyStopHint ? { earlyStopHint } : {}),
     ...extra,
   };
   return doc;
@@ -857,7 +866,7 @@ async function reviewCommand(flags) {
     const logPath = path.join(runDir(home, run.runId), attempt.dir, 'worker.log');
     const pid = spawnDetached(CLI, ['plan', '_worker', '--run', run.runId, '--round', String(round.round), '--attempt', String(attempt.attempt)], logPath);
     setAttemptPid(home, run.runId, round.round, attempt.attempt, pid);
-    printJson(reviewDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 60s --compact`) }));
+    printJson(reviewDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 180s --compact`) }));
     return 0;
   }
   setAttemptPid(home, run.runId, round.round, attempt.attempt, process.pid);
@@ -867,8 +876,8 @@ async function reviewCommand(flags) {
 }
 function waitCommand(flags) {
   const home = debateHome();
-  const maxWait = parseDuration(flags.maxWait || '60s');
-  if (!maxWait) throw usage('--max-wait must be a duration like 60s');
+  const maxWait = parseDuration(flags.maxWait || '180s');
+  if (!maxWait) throw usage('--max-wait must be a duration like 180s');
   const run = waitForRun(home, validateRunId(flags.run), maxWait);
   const doc = reviewDoc(run);
   if (flags.compact) {
@@ -897,7 +906,7 @@ function judgeCommand(flags) {
   if (flags.detach) {
     const pid = spawnDetached(CLI, ['plan', '_judge-worker', '--run', run.runId, '--round', String(roundNo), '--attempt', String(attempt.attempt)], path.join(runDir(home, run.runId), attempt.dir, 'worker.log'));
     setJudgePid(home, run.runId, roundNo, attempt.attempt, pid);
-    printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 60s --compact`) }));
+    printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 180s --compact`) }));
   } else {
     setJudgePid(home, run.runId, roundNo, attempt.attempt, process.pid);
     printJson(reviewDoc(runJudgeAttempt(home, run.runId, roundNo, attempt.attempt)));
@@ -925,7 +934,13 @@ function finishCommand(flags) {
   const runId = validateRunId(flags.run);
   const opts = { selfReview: flags.selfReview, reason: flags.reason };
   if (flags.plan !== undefined) { const plan = readPlanArg(flags.plan); opts.body = plan.body; opts.sourcePath = plan.sourcePath; }
-  printJson(finishPlan(home, runId, opts));
+  const res = finishPlan(home, runId, opts);
+  if (flags.compact && res.writtenTo) {
+    const { finishedBody: _omitted, ...compactRes } = res;
+    printJson(compactRes, true);
+  } else {
+    printJson(res, Boolean(flags.compact));
+  }
   return 0;
 }
 async function workerCommand(flags) {
@@ -942,7 +957,7 @@ export function main(argv) {
     values: ['plan', 'cwd', 'seat', 'session', 'timeout', 'run', 'maxWait', 'round', 'verdicts', 'kind', 'since', 'attempt', 'reason', 'reviewerLane', 'selfReview', 'disputes'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
-  if (flags.compact && cmd !== 'wait') throw usage('--compact requires plan wait');
+  if (flags.compact && cmd !== 'wait' && cmd !== 'finish') throw usage('--compact requires plan wait or plan finish');
   ensureHome(debateHome());
   switch (cmd) {
     case 'review': return reviewCommand(flags);
