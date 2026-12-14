@@ -34,7 +34,7 @@ Usage:
   review --run <id> --plan <file|-> [--detach]
   review --run <id> --retry [--detach]
   resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--reviewer-lane <lane>] [--detach]
-  wait --run <id> [--max-wait 60s]
+  wait --run <id> [--max-wait 60s] [--compact]
   judge --run <id> --disputes <json-file> [--detach]
   judge --run <id> --retry [--reason "investigated: <resolution>"] [--detach]
   judge --run <id> --resume --seat <seat> --session <id> --reason "user authorized: <quote>" [--detach]
@@ -165,11 +165,11 @@ export function renderHistory(run, roundNo) {
   }));
   return history.length ? JSON.stringify(history) : '(none: this is the first round)';
 }
-export function buildBrief(run, roundNo, planBody, reviewer, role = reviewer?.role || 'primary') {
+export function buildBrief(run, roundNo, planBody, reviewer, role = reviewer?.role || 'primary', history = renderHistory(run, roundNo)) {
   const template = fs.readFileSync(TEMPLATE_PATH, 'utf8');
   const tooling = reviewTooling(reviewer.implementer);
   const vars = {
-    ROUND: String(roundNo), CWD: run.cwd, TOOLING: tooling, PLAN: planBody, HISTORY: renderHistory(run, roundNo),
+    ROUND: String(roundNo), CWD: run.cwd, TOOLING: tooling, PLAN: planBody, HISTORY: history,
     NEXT_FINDING_ID: nextId('F', allFindingIds(run)), NEXT_ASSUMPTION_ID: nextId('A', allAssumptionIds(run)),
     REVIEWER_ROLE: role,
   };
@@ -467,7 +467,8 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
     if (snapshot.error || snapshot.digest !== round.planDigest) throw new Error('stored plan snapshot changed before review');
     const planBody = snapshot.body;
     const planBytes = Buffer.byteLength(planBody);
-    const historyBytes = Buffer.byteLength(renderHistory(run, roundNo));
+    const history = renderHistory(run, roundNo);
+    const historyBytes = Buffer.byteLength(history);
     const reviewers = reviewersForAttempt(attempt);
     const repo = repoIdentity(run.cwd);
     const inWorktree = targetDir => {
@@ -489,7 +490,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
       const initialEntry = { role, reviewer: primary, relayDir };
       const promptSizes = [];
       try {
-        const brief = buildBrief(run, roundNo, planBody, primary, role);
+        const brief = buildBrief(run, roundNo, planBody, primary, role, history);
         fs.writeFileSync(briefPath, brief, { mode: 0o600 });
         promptSizes.push({ role, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief) });
         fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
@@ -518,7 +519,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           try {
             const recheck = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
             if (recheck.error || recheck.digest !== round.planDigest) throw new Error('stored plan snapshot changed before fallback review');
-            const brief = buildBrief(run, roundNo, planBody, candidate, slot.role);
+            const brief = buildBrief(run, roundNo, planBody, candidate, slot.role, history);
             const briefPath = stage ? path.join(slot.stagingRoot, briefName) : path.join(attemptDir, briefName);
             fs.writeFileSync(briefPath, brief, { mode: 0o600 });
             if (stage) {
@@ -826,7 +827,7 @@ async function reviewCommand(flags) {
     const logPath = path.join(runDir(home, run.runId), attempt.dir, 'worker.log');
     const pid = spawnDetached(CLI, ['plan', '_worker', '--run', run.runId, '--round', String(round.round), '--attempt', String(attempt.attempt)], logPath);
     setAttemptPid(home, run.runId, round.round, attempt.attempt, pid);
-    printJson(reviewDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 60s`) }));
+    printJson(reviewDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 60s --compact`) }));
     return 0;
   }
   setAttemptPid(home, run.runId, round.round, attempt.attempt, process.pid);
@@ -839,7 +840,13 @@ function waitCommand(flags) {
   const maxWait = parseDuration(flags.maxWait || '60s');
   if (!maxWait) throw usage('--max-wait must be a duration like 60s');
   const run = waitForRun(home, validateRunId(flags.run), maxWait);
-  printJson(reviewDoc(run));
+  const doc = reviewDoc(run);
+  if (flags.compact) {
+    doc.reviews = doc.reviews.map(({ findings, assumptions, ...review }) => ({
+      ...review, findingIds: findings.map(f => f.id), assumptionIds: assumptions.map(a => a.id),
+    }));
+  }
+  printJson(doc, flags.compact);
   return 0;
 }
 function judgeCommand(flags) {
@@ -860,7 +867,7 @@ function judgeCommand(flags) {
   if (flags.detach) {
     const pid = spawnDetached(CLI, ['plan', '_judge-worker', '--run', run.runId, '--round', String(roundNo), '--attempt', String(attempt.attempt)], path.join(runDir(home, run.runId), attempt.dir, 'worker.log'));
     setJudgePid(home, run.runId, roundNo, attempt.attempt, pid);
-    printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 60s`) }));
+    printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 60s --compact`) }));
   } else {
     setJudgePid(home, run.runId, roundNo, attempt.attempt, process.pid);
     printJson(reviewDoc(runJudgeAttempt(home, run.runId, roundNo, attempt.attempt)));
@@ -901,10 +908,11 @@ export function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
-    booleans: ['new', 'detach', 'retry', 'resume', 'json'],
+    booleans: ['new', 'detach', 'retry', 'resume', 'json', 'compact'],
     values: ['plan', 'cwd', 'seat', 'session', 'timeout', 'run', 'maxWait', 'round', 'verdicts', 'kind', 'since', 'attempt', 'reason', 'reviewerLane', 'selfReview', 'disputes'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
+  if (flags.compact && cmd !== 'wait') throw usage('--compact requires plan wait');
   ensureHome(debateHome());
   switch (cmd) {
     case 'review': return reviewCommand(flags);

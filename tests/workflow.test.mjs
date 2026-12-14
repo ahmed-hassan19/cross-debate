@@ -592,7 +592,8 @@ test('--help never launches a model and exits 0; helper imports have no CLI side
   const beginAt = codeSkill.indexOf('debate.mjs" code begin');
   assert.ok(resetAt >= 0 && beginAt >= 0);
   assert.ok(resetAt < beginAt);
-  for (const skill of [codeSkill, fs.readFileSync(path.join(SKILL, 'references', 'plan.md'), 'utf8')]) assert.match(skill, /take the result from wait --run "<run>" --max-wait 1s: it prints the recorded/);
+  assert.match(codeSkill, /take the result from wait --run "<run>" --max-wait 1s: it prints the recorded/);
+  assert.match(fs.readFileSync(path.join(SKILL, 'references', 'plan.md'), 'utf8'), /wait --run "<run>" --max-wait 1s --compact/);
   const brief = plan.buildBrief(plan.newPlanRun({ seat: SEAT, sessionId: SESSION, cwd: SCRATCH }), 1, PLAN_BODY, REVIEWER);
   assert.match(brief, /Do not write files anywhere, including temp directories; do not run tests or builds/);
   assert.doesNotMatch(brief, /summary names the finding IDs/);
@@ -661,6 +662,7 @@ test('detached plan wait joins overlapping reviewers and merges the secondary-fi
   const started = cli('plan', ['review', '--new', '--seat', SEAT, '--session', 'parallel-wait', '--cwd', SCRATCH, '--plan', source, '--detach'],
     { env: { DELEGATE_SKILLS_DIR: relayRoot, FIRST_RELAY: 'claude', HOLD_RELAY: '1' } });
   assert.equal(started.json?.status, 'running', started.stdout + started.stderr);
+  assert.match(started.json.wait, /--compact/);
   const { runId, artifacts: { attemptDir } } = started.json;
   try {
     const deadline = Date.now() + 10000;
@@ -676,6 +678,21 @@ test('detached plan wait joins overlapping reviewers and merges the secondary-fi
   assert.equal(waited.json?.runStatus, 'awaiting_verdict', waited.stdout + waited.stderr);
   assert.deepEqual(waited.json.reviews.map(r => [r.role, r.summary]), [['primary', primary.summary], ['secondary-1', 'Secondary review finished first.']]);
   assert.deepEqual(waited.json.findings.map(f => f.id), ['F1', 'F2', 'S1', 'S2']);
+  const { json: compact, stdout } = cli('plan', ['wait', '--run', runId, '--compact']);
+  assert.equal(stdout.trim(), JSON.stringify(compact));
+  assert.deepEqual(compact.reviews[1].findingIds, ['S1', 'S2']);
+  assert.deepEqual(compact.reviews[1].assumptionIds, ['B1']);
+  assert.equal(compact.findings[2].sourceId, 'F1');
+  assert.equal(compact.assumptions[1].sourceId, 'A1');
+  for (const review of compact.reviews) {
+    assert.ok(!('findings' in review || 'assumptions' in review));
+    review.findings = review.findingIds.map(id => compact.findings.find(f => f.id === id));
+    review.assumptions = review.assumptionIds.map(id => compact.assumptions.find(a => a.id === id));
+    delete review.findingIds;
+    delete review.assumptionIds;
+  }
+  assert.deepEqual(compact, waited.json);
+  assert.deepEqual(cli('plan', ['wait', '--run', runId]).json, waited.json);
   assert.equal(fs.readFileSync(path.join(attemptDir, 'finished-order'), 'utf8'), 'claude\ncodex\n');
   const done = common.loadRun(HOME, runId);
   const attempt = done.rounds[0].attempts[0];
@@ -707,6 +724,7 @@ test('paired review uses the saved snapshot and waits for the other relay after 
   assert.equal(worker.status, 0, worker.stdout + worker.stderr);
   const result = cli('plan', ['wait', '--run', runId, '--max-wait', '1s']);
   assert.equal(result.json?.runStatus, 'review_failed', result.stdout + result.stderr);
+  assert.deepEqual(cli('plan', ['wait', '--run', runId, '--compact']).json, result.json);
   assert.equal(result.json.retryAvailable, true);
   assert.equal(result.json.reviewerFailures[0].stage, 'primary');
   assert.equal(result.json.failureDetails.failureClass, 'service_error', 'a silent nonzero exit is not a timeout');
@@ -942,6 +960,9 @@ test('plan workflow: review, verdict with change, second round with contests, ra
   run = runReviewRound(runId, PLAN_REVISED, readFix('plan-review-round2.json'));
   assert.equal(run.status, 'awaiting_verdict');
   assert.equal(run.rounds[1].review.contests[0].stance, 'accept');
+  const compact = cli('plan', ['wait', '--run', runId, '--compact']).json;
+  assert.deepEqual(compact.contests, run.rounds[1].review.contests);
+  assert.deepEqual(compact.reviews[0].contests, run.rounds[1].review.reviews[0].contests);
   run = plan.applyVerdict(HOME, runId, 2, PLAN_REVISED, readFix('verdict-round2.json'));
   assert.equal(run.rounds[1].ratingValid, true);
   assert.equal(run.stopReason, 'rating');

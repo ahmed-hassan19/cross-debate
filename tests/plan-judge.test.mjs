@@ -100,6 +100,9 @@ fs.writeFileSync(path.join(get('--out-dir'), 'result.json'), JSON.stringify({sta
   const disputes = path.join(root, 'disputes.json'); write(disputes, payload());
   call('judge', '--run', id, '--disputes', disputes, '--detach');
   const done = call('wait', '--run', id, '--max-wait', '5s'); assert.equal(done.runStatus, 'awaiting_verdict'); assert.equal(done.judge.report.recommendations.length, 1);
+  const compact = call('wait', '--run', id, '--compact');
+  assert.deepEqual(compact.judge, done.judge);
+  assert.deepEqual(compact.reviews.map(r => r.contests), done.reviews.map(r => r.contests));
   const args = JSON.parse(fs.readFileSync(path.join(root, 'invocation.json'), 'utf8')); assert.equal(args[args.indexOf('--variant') + 1], 'high'); assert.equal(args[args.indexOf('--timeout') + 1], '2m');
   const saved = get(id); assert.equal(saved.rounds[0].attempts.length, 1); assert.equal(saved.rounds[0].judge.attempts.length, 1);
   write(path.join(root, 'plan.md'), body); write(path.join(root, 'verdict.json'), verdict({ judge_rulings: [{ id: 'D1', ruling: 'accept', reason: 'Evidence missing', evidence: 'app absent' }] }));
