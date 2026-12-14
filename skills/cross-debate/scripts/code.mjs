@@ -319,7 +319,7 @@ export function startCodeRound(home, runId, pre) {
     return run;
   });
 }
-export function startCodeAttempt(home, runId, { retry = false, resume = null } = {}) {
+export function startCodeAttempt(home, runId, { retry = false, resume = null, pid = null } = {}) {
   return updateRun(home, runId, (run) => {
     if (resume) {
       authorizeResume(run, resume, home);
@@ -347,7 +347,7 @@ export function startCodeAttempt(home, runId, { retry = false, resume = null } =
     }));
     const dir = path.join(`round-${round.round}`, `attempt-${attemptNo}`);
     fs.mkdirSync(path.join(runDir(home, runId), dir, 'backend'), { recursive: true, mode: 0o700 });
-    round.attempts.push({ attempt: attemptNo, resumed: Boolean(resume), laneOverrides: run.laneOverrides ?? null, reviewers, status: 'running', startedAt: nowIso(), finishedAt: null, pid: null, dir, agents: [], seconds: null, error: null, failure: null, warnings: [], backend: null });
+    round.attempts.push({ attempt: attemptNo, resumed: Boolean(resume), laneOverrides: run.laneOverrides ?? null, reviewers, status: 'running', startedAt: nowIso(), finishedAt: null, pid, dir, agents: [], seconds: null, error: null, failure: null, warnings: [], backend: null });
     run.status = 'running';
     return run;
   });
@@ -527,7 +527,7 @@ function reviewCommand(flags) {
   if (!flags.retry && !flags.resume) startCodeRound(home, run.runId, pre);
   else updateRun(home, run.runId, (r) => { const rd = currentRound(r); if (rd && rd.candidateCommit !== pre.candidateCommit) throw usage(`candidate moved to ${pre.candidateCommit.slice(0, 12)} since round ${rd.round} started; the retry must review the same commit`); return r; });
   updateLedger(home, { repoKey: run.code.repoKey, worktreeRoot: run.code.worktreeRoot, gitDir: run.code.gitDir }, (l) => { if (l.active && l.active.runId === run.runId) { l.active.candidateCommit = pre.candidateCommit; l.active.candidateTree = pre.candidateTree; l.active.phase = 'candidate'; } return l; });
-  const started = startCodeAttempt(home, run.runId, { retry: flags.retry === true, resume: flags.resume ? flags : null });
+  const started = startCodeAttempt(home, run.runId, { retry: flags.retry === true, resume: flags.resume ? flags : null, pid: flags.detach ? null : process.pid });
   const round = currentRound(started);
   const attempt = currentAttempt(round);
   if (flags.detach) {
@@ -537,7 +537,6 @@ function reviewCommand(flags) {
     printJson(codeDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`code wait --run ${run.runId} --max-wait 60s`) }));
     return 0;
   }
-  setAttemptPid(home, run.runId, round.round, attempt.attempt, process.pid);
   printJson(codeDoc(runCodeAttempt(home, run.runId, round.round, attempt.attempt)));
   return 0;
 }

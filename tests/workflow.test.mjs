@@ -1651,6 +1651,119 @@ test('code Stop reports an active review instead of suggesting a duplicate candi
   assert.match(result.output.reason, /awaiting a verdict/);
 });
 
+test('claude Stop pauses for a matching running background review task while keeping verdict and finish obligations', () => {
+  const repo = makeRepo();
+  const sid = 'sess-bg-review';
+  hook('claude', 'SessionStart', hookPayload(sid, repo));
+  const { runId } = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json;
+  fs.writeFileSync(path.join(repo, 'bg.txt'), 'review me\n');
+  commitAll(repo, 'feat: background review');
+  const reviewCmd = `node ${JSON.stringify(common.CLI)} code review --run ${JSON.stringify(runId)} --timeout 30m`;
+  const bgTask = (over = {}) => ({ id: 'task-1', type: 'shell', status: 'running', description: 'Run code review', command: reviewCmd, ...over });
+  const stopWith = (tasks, seat = 'claude') => hook(seat, 'Stop', hookPayload(sid, repo, { background_tasks: tasks }));
+
+  // Preflight startup race: run is still 'new' while Claude's background task is already running.
+  let res = stopWith([bgTask()]);
+  assert.equal(res.output, null);
+  assert.equal(res.note, 'background review task starting');
+  assert.equal(stopWith([bgTask({ command: `${reviewCmd} --retry` })]).output?.decision, 'block');
+
+  // Running attempt with atomic pid: matching Claude background task passes cleanly.
+  const pre = code.codePreflight(HOME, common.loadRun(HOME, runId), { skipLanes: true });
+  code.startCodeRound(HOME, runId, pre);
+  const started = code.startCodeAttempt(HOME, runId, { pid: process.pid });
+  assert.equal(started.rounds[0].attempts[0].pid, process.pid);
+
+  res = stopWith([bgTask()]);
+  assert.equal(res.output, null);
+  assert.equal(res.note, 'background review task running');
+  assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).active?.runId, runId);
+
+  // Also accepts cd <repo> && ..., matching DEBATE_HOME=..., a symlinked CLI path, and a linked worktree without baseline.
+  assert.equal(stopWith([bgTask({ command: `cd ${JSON.stringify(repo)} && DEBATE_HOME=${JSON.stringify(HOME)} ${reviewCmd}` })]).output, null);
+  const symDir = fs.mkdtempSync(path.join(SCRATCH, 'cli-link-'));
+  const symCli = path.join(symDir, 'debate.mjs');
+  fs.symlinkSync(common.CLI, symCli);
+  assert.equal(stopWith([bgTask({ command: `node ${JSON.stringify(symCli)} code review --run=${runId}` })]).output, null);
+  const linked = path.join(SCRATCH, 'bg-linked-wt');
+  gitc(repo, 'worktree', 'add', '-q', '-b', 'linked-bg', linked, 'HEAD^');
+  const linkedStop = hook('claude', 'Stop', hookPayload(sid, linked, { background_tasks: [bgTask()] }));
+  assert.equal(linkedStop.output, null);
+  assert.equal(linkedStop.note, 'background review task running');
+  const linkedBlocked = hook('claude', 'Stop', hookPayload(sid, linked, { background_tasks: [] }));
+  assert.equal(linkedBlocked.output?.decision, 'block');
+  assert.equal(linkedBlocked.note, 'blocked: review running');
+
+  // Rejects non-matching, completed, detached, fake CLI, mismatched DEBATE_HOME, chained or substituted tasks.
+  const fakeCli = path.join(symDir, 'fake-debate.mjs');
+  fs.writeFileSync(fakeCli, 'process.exit(0);\n');
+  for (const bad of [
+    [],
+    [bgTask({ type: 'subagent' })],
+    [bgTask({ status: 'completed' })],
+    [bgTask({ command: 'sleep 30' })],
+    [bgTask({ command: `node ${JSON.stringify(common.CLI)} code review --run 00000000-0000-4000-8000-000000000000` })],
+    [bgTask({ command: `${reviewCmd} --detach` })],
+    [bgTask({ command: `${reviewCmd} --help` })],
+    [bgTask({ command: `DEBATE_HOME=/tmp/other-debate-home ${reviewCmd}` })],
+    [bgTask({ command: `node ${JSON.stringify(fakeCli)} code review --run ${runId}` })],
+    [bgTask({ command: `node scripts/debate.mjs code review --run ${runId}` })],
+    [bgTask({ command: `sleep 60 && ${reviewCmd}` })],
+    [bgTask({ command: `${reviewCmd}; echo done` })],
+    [bgTask({ command: `node ${JSON.stringify(common.CLI)} code review --run $(echo ${runId})` })],
+  ]) {
+    const blocked = stopWith(bad);
+    assert.equal(blocked.output?.decision, 'block', JSON.stringify(bad));
+    assert.equal(blocked.note, 'blocked: review running');
+  }
+
+  // Codex ignores background_tasks (Codex uses detached workers without host task wakeups).
+  const codexRepo = makeRepo();
+  hook('codex', 'SessionStart', hookPayload(sid, codexRepo));
+  const codexRun = cli('code', ['begin', '--seat', 'codex', '--session', sid, '--cwd', codexRepo]).json.runId;
+  fs.writeFileSync(path.join(codexRepo, 'bg.txt'), 'review me\n');
+  commitAll(codexRepo, 'feat: codex review');
+  startCodeRoundAndAttempt(codexRun);
+  common.updateRun(HOME, codexRun, r => { r.rounds[0].attempts[0].pid = process.pid; return r; });
+  const codexStop = hook('codex', 'Stop', hookPayload(sid, codexRepo, {
+    background_tasks: [bgTask({ command: `node ${JSON.stringify(common.CLI)} code review --run ${codexRun}` })],
+  }));
+  assert.equal(codexStop.output?.decision, 'block');
+  assert.equal(codexStop.note, 'blocked: review running');
+
+  // Dead worker PID still blocks for reaping even if background_tasks still lists it.
+  common.updateRun(HOME, runId, r => { r.rounds[0].attempts[0].pid = 99999999; return r; });
+  res = stopWith([bgTask()]);
+  assert.equal(res.output?.decision, 'block');
+  assert.equal(res.note, 'blocked: review worker needs reaping');
+
+  // review_failed passes only for --retry; needsUserDecision passes only for code resume.
+  common.updateRun(HOME, runId, r => { r.status = 'review_failed'; r.rounds[0].attempts[0].status = 'failed'; return r; });
+  assert.equal(stopWith([bgTask()]).output?.decision, 'block');
+  assert.equal(stopWith([bgTask({ command: `${reviewCmd} --retry` })]).note, 'background review retry starting');
+
+  common.updateRun(HOME, runId, r => { r.status = 'stopped'; r.stopReason = 'reviewer_failed'; r.retryUsed = true; return r; });
+  const resumeCmd = `node ${JSON.stringify(common.CLI)} code resume --run ${runId} --seat claude --session ${sid} --reason "user authorized: retry"`;
+  assert.equal(stopWith([bgTask({ command: `${reviewCmd} --retry` })]).output?.decision, 'block');
+  assert.equal(stopWith([bgTask({ command: resumeCmd })]).note, 'background review resume starting');
+
+  // Once the review completes (awaiting_verdict) or awaits finish (stopped without reviewer failure), Stop always blocks.
+  common.updateRun(HOME, runId, r => { r.status = 'awaiting_verdict'; r.stopReason = null; r.rounds[0].attempts[0].status = 'completed'; return r; });
+  res = stopWith([bgTask()]);
+  assert.equal(res.output?.decision, 'block');
+  assert.equal(res.note, 'blocked: verdict required');
+
+  // Main Claude sessions launched with --agent carry agent_type without agent_id and must still enforce Stop.
+  const customAgentStop = hook('claude', 'Stop', hookPayload(sid, repo, { agent_type: 'reviewer', background_tasks: [] }));
+  assert.equal(customAgentStop.output?.decision, 'block');
+  assert.equal(customAgentStop.note, 'blocked: verdict required');
+
+  common.updateRun(HOME, runId, r => { r.status = 'stopped'; r.stopReason = 'no_changes'; return r; });
+  res = stopWith([bgTask()]);
+  assert.equal(res.output?.decision, 'block');
+  assert.equal(res.note, 'blocked: finish required');
+});
+
 test('owned review obligations beat missing or forged baselines, receipts and promotions', () => {
   for (const status of ['running', 'awaiting_verdict', 'continue', 'stopped', 'review_failed', 'finished']) {
     const repo = makeRepo(), sid = 'owner-order';

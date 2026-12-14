@@ -6,9 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  SESSION_RE, SHELLS, SKILL_DIR, usage, nowIso, log, newEventId, debateHome, ensureHome, automationOff, readStdin, cliCommand,
+  SESSION_RE, SHELLS, SKILL_DIR, CLI, usage, nowIso, log, newEventId, debateHome, ensureHome, automationOff, readStdin, cliCommand,
   loadRun, loadSession, updateSession, loadLedger, updateLedger, auditEvent, sessionKey, ownsCandidate, repoIdentity, headSha, emptyTreeSha, branchOf,
-  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, planPathFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, isPidAlive,
+  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, planPathFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
   repositoryScope, worktreeRoots, gitCommonDir, treeOf, remoteContains, git, appendAuditRow,
 } from './lib/common.mjs';
 import { checkReceipt } from './plan.mjs';
@@ -38,7 +38,7 @@ function commandFromToolInput(input) {
   return null;
 }
 const str = (v) => (typeof v === 'string' && v ? v : null);
-function agentParse(payload, subagent) {
+function agentParse(payload, subagent, { includeBackgroundTasks = false } = {}) {
   const input = payload.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : {};
   const tool = payload.tool_name === 'Bash' ? 'shell' : payload.tool_name === 'ExitPlanMode' ? 'exit_plan' : null;
   return {
@@ -46,6 +46,7 @@ function agentParse(payload, subagent) {
     command: tool === 'shell' ? commandFromToolInput(payload.tool_input) : null, toolCwd: str(input.cwd) || str(input.workdir),
     transcriptPath: str(payload.transcript_path), subagent, stopHookActive: Boolean(payload.stop_hook_active),
     lastMessage: payload.last_assistant_message ?? null,
+    backgroundTasks: includeBackgroundTasks && Array.isArray(payload.background_tasks) ? payload.background_tasks : [],
   };
 }
 function agentRender(event, { kind, text }) {
@@ -57,7 +58,7 @@ const AGENT_EVENTS = { SessionStart: 'SessionStart', UserPromptSubmit: 'UserProm
 const denyOnly = (render) => (event, result) => (result.kind === 'deny' ? render(result.text) : null);
 /** planGate: where a finished plan is enforced ('tool' = ExitPlanMode, 'stop' = the final proposed_plan). */
 export const HOSTS = {
-  claude: { events: AGENT_EVENTS, planGate: 'tool', remindAlways: false, parse: p => agentParse(p, Boolean(p.agent_id || p.agent_type)), render: agentRender },
+  claude: { events: AGENT_EVENTS, planGate: 'tool', remindAlways: false, parse: p => agentParse(p, Boolean(p.agent_id), { includeBackgroundTasks: true }), render: agentRender },
   codex: { events: AGENT_EVENTS, planGate: 'stop', remindAlways: true, parse: p => agentParse(p, Boolean(p.subagent)), render: agentRender },
   // Experimental: the Git commit/push gate only.
   cursor: {
@@ -226,7 +227,88 @@ function cleanCheckout(root, gitOpts) {
   }
   return true;
 }
-function trustedCheckout(home, cwd, identity, head, key, gitOpts) {
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+function isCurrentCli(scriptPath) {
+  if (typeof scriptPath !== 'string' || !path.isAbsolute(scriptPath)) return false;
+  try { return fs.realpathSync(scriptPath) === fs.realpathSync(CLI); } catch { return false; }
+}
+/** Return `{ action: 'review'|'resume', retry }` if a running Claude shell background task invokes this CLI for `runId` without `--detach`. */
+function matchingReviewBackgroundTask(backgroundTasks, runId, home) {
+  if (!Array.isArray(backgroundTasks) || !backgroundTasks.length) return null;
+  const resolvedHome = path.resolve(home);
+  for (const task of backgroundTasks) {
+    if (!task || typeof task !== 'object' || task.type !== 'shell' || task.status !== 'running') continue;
+    if (typeof task.command !== 'string' || !task.command.trim()) continue;
+    const tok = tokenizeShell(task.command);
+    if (tok.error || tok.substitution || !tok.tokens.length) continue;
+    const segments = [[]];
+    const ops = [];
+    for (const t of tok.tokens) {
+      if (t.op) { ops.push(t.op); segments.push([]); }
+      else if (t.word !== undefined) segments.at(-1).push(t.word);
+    }
+    let cmdWords = null;
+    if (segments.length === 1) cmdWords = segments[0];
+    else if (segments.length === 2 && ops[0] === '&&' && segments[0][0] === 'cd' && (segments[0].length === 2 || (segments[0].length === 3 && segments[0][1] === '--'))) {
+      cmdWords = segments[1];
+    }
+    if (!cmdWords?.length) continue;
+    let i = 0;
+    let homeMismatch = false;
+    while (i < cmdWords.length && ENV_ASSIGN_RE.test(cmdWords[i])) {
+      if (cmdWords[i].startsWith('DEBATE_HOME=') && path.resolve(cmdWords[i].slice('DEBATE_HOME='.length)) !== resolvedHome) homeMismatch = true;
+      i++;
+    }
+    if (homeMismatch) continue;
+    const argv = cmdWords.slice(i);
+    if (argv.length < 4) continue;
+    const cmdBase = path.basename(argv[0]).toLowerCase();
+    if (cmdBase !== 'node' && cmdBase !== 'node.exe') continue;
+    if (!isCurrentCli(argv[1]) || argv[2] !== 'code') continue;
+    const action = argv[3];
+    if (action !== 'review' && action !== 'resume') continue;
+    let parsed;
+    try {
+      const schema = action === 'review'
+        ? { booleans: ['detach', 'retry'], values: ['run', 'timeout'] }
+        : { booleans: ['detach'], values: ['run', 'timeout', 'seat', 'session', 'reason', 'mainLane', 'debateLane'] };
+      parsed = parseArgs(argv.slice(4), schema);
+    } catch { continue; }
+    if (parsed.positional.length || parsed.flags.help || parsed.flags.detach || parsed.flags.run !== runId) continue;
+    return { action, retry: parsed.flags.retry === true };
+  }
+  return null;
+}
+/** Allow Claude to pause its turn while a host-managed background shell task is running this active review. */
+function backgroundReviewPass(home, active, sessionKeyValue, backgroundTasks) {
+  if (!active?.runId || !ownsCandidate(active, sessionKeyValue) || !backgroundTasks?.length) return null;
+  let run;
+  try { run = loadRun(home, active.runId); } catch { return null; }
+  if (!run || run.kind !== 'code') return null;
+  const task = matchingReviewBackgroundTask(backgroundTasks, run.runId, home);
+  if (!task) return null;
+  const round = run.rounds?.at(-1) || null;
+  const attempt = round?.attempts?.at(-1) || null;
+  if (run.status === 'running' && attempt?.status === 'running') {
+    if (Number.isInteger(attempt.pid) && !isPidAlive(attempt.pid)) return null;
+    return { output: null, note: 'background review task running' };
+  }
+  if ((run.status === 'new' || run.status === 'continue') && task.action === 'review' && !task.retry) {
+    return { output: null, note: 'background review task starting' };
+  }
+  if (run.status === 'round_open') {
+    return { output: null, note: 'background review task starting' };
+  }
+  if (run.status === 'review_failed' && task.action === 'review' && task.retry && !run.retryUsed) {
+    return { output: null, note: 'background review retry starting' };
+  }
+  if (needsUserDecision(run) && task.action === 'resume') {
+    return { output: null, note: 'background review resume starting' };
+  }
+  return null;
+}
+
+function trustedCheckout(home, cwd, identity, head, key, gitOpts, backgroundTasks = []) {
   const root = identity.worktreeRoot;
   try {
     if (!cleanCheckout(root, gitOpts)) return null;
@@ -239,7 +321,7 @@ function trustedCheckout(home, cwd, identity, head, key, gitOpts) {
     if (note && (!cleanCheckout(root, gitOpts) || headSha(root, gitOpts) !== head || repoIdentity(cwd, gitOpts)?.repoKey !== identity.repoKey)) return null;
     for (const wt of worktrees) {
       const active = loadLedger(home, wt.repoKey)?.active;
-      if (ownsCandidate(active, key)) return existingCandidate(home, active, key, headSha(wt.worktreeRoot, gitOpts), wt.worktreeRoot);
+      if (ownsCandidate(active, key)) return existingCandidate(home, active, key, headSha(wt.worktreeRoot, gitOpts), wt.worktreeRoot, backgroundTasks);
     }
     return note ? { output: null, note } : null;
   } catch { /* incomplete evidence grants no automatic exception */ }
@@ -306,7 +388,9 @@ function activeCodeRunHint(home, active, sessionKeyValue, head, includePending =
   };
   return null;
 }
-function existingCandidate(home, active, key, head, root) {
+function existingCandidate(home, active, key, head, root, backgroundTasks = []) {
+  const bgPass = backgroundReviewPass(home, active, key, backgroundTasks);
+  if (bgPass) return bgPass;
   const hint = activeCodeRunHint(home, active, key, head, true);
   const reason = hint?.reason || `this session owns active candidate ${active.runId}; continue review --run ${active.runId} per ${CODE_GUIDE}.`;
   return { output: block(`debate-code: ${reason} Worktree: ${root}.`), note: hint?.note || 'blocked: active candidate' };
@@ -358,6 +442,8 @@ function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts, identity = n
   const head = headSha(root, gitOpts);
   const active = ledger?.active;
   const owns = ownsCandidate(active, key);
+  const bgPass = backgroundReviewPass(home, active, key, input.backgroundTasks);
+  if (bgPass) return bgPass;
   const activeHint = activeCodeRunHint(home, active, key, head);
   if (activeHint) return { output: block(`debate-code: ${activeHint.reason}`), note: activeHint.note };
   if (!head) return { output: null, note: 'unborn HEAD' };
@@ -365,9 +451,9 @@ function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts, identity = n
   const baseline = ledger && ledger.baselines[key];
   const deferHint = `If this turn is an unfinished checkpoint or a question, run: ${code(`defer --seat ${seat} --session ${sessionId} --cwd ${JSON.stringify(root)}`)} --reason "<why unfinished>"`;
   if (head === baseline?.headSha && startFingerprint(root, gitOpts) === baseline.startFingerprint) return { output: null, note: 'nothing changed since the session baseline' };
-  if (owns) return existingCandidate(home, active, key, head, root);
+  if (owns) return existingCandidate(home, active, key, head, root, input.backgroundTasks);
   if (!baseline) {
-    const trusted = trustedCheckout(home, cwd, identity, head, key, gitOpts);
+    const trusted = trustedCheckout(home, cwd, identity, head, key, gitOpts, input.backgroundTasks);
     if (trusted) return trusted;
     if (active) return { output: block(`debate-code: no session baseline is registered for ${root}. ${observerHint} ${deferHint}`), note: 'blocked: no baseline' };
     return { output: block(`debate-code: no session baseline is registered for ${root}. Register the before-change commit explicitly: ${code(`baseline --seat ${seat} --session ${sessionId} --cwd ${JSON.stringify(root)}`)} --base <before-change-sha> --reason "<basis>" (current HEAD ${head.slice(0, 12)} is acceptable only if nothing changed in this session). Then follow ${CODE_GUIDE} (begin/adopt → commit → review → verdict → finish). ${observerHint} ${deferHint}`), note: 'blocked: no baseline' };
