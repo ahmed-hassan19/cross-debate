@@ -493,9 +493,10 @@ export async function main(argv) {
     });
     log(`main: ${findings.findings.length} finding(s) after the confidence filter`);
 
+    const findingsJson = JSON.stringify(findings);
     const debateBrief = buildBrief('debate', {
       ...common,
-      FINDINGS_JSON: JSON.stringify(findings, null, 2),
+      FINDINGS_JSON: findingsJson,
     });
     const debate = runStage('debate', 'debate', debateBrief, (text) => {
       const doc = validateDebate(extractJson(text), findings);
@@ -524,8 +525,8 @@ export async function main(argv) {
     } else {
       const finalBrief = buildBrief('final', {
         ...common,
-        FINDINGS_JSON: JSON.stringify(findings, null, 2),
-        DEBATE_JSON: JSON.stringify(debate, null, 2),
+        FINDINGS_JSON: findingsJson,
+        DEBATE_JSON: JSON.stringify(debate),
       });
       finalDoc = runStage('final', 'main', finalBrief, (text) => {
         const doc = validateFinal(extractJson(text), findings, debate);

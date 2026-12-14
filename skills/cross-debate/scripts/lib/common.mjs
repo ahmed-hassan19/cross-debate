@@ -61,7 +61,7 @@ export function sha256(...parts) {
   for (const p of parts) h.update(p);
   return h.digest('hex');
 }
-export function printJson(doc) { process.stdout.write(`${JSON.stringify(doc, null, 2)}\n`); }
+export function printJson(doc, compact = false) { process.stdout.write(`${JSON.stringify(doc, null, compact ? 0 : 2)}\n`); }
 export function log(message) { process.stderr.write(`[debate] ${message}\n`); }
 export function readStdin() { return fs.readFileSync(0, 'utf8'); }
 export function onPath(name) {

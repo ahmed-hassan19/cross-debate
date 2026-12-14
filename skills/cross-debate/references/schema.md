@@ -12,26 +12,19 @@ reorder them or add a `##` heading above section 3.
 ```json
 {
   "schema": "debate-review.findings.v1",
-  "head": "<head sha reviewed>",
-  "verdict": "approve | needs-attention",
-  "summary": "one-paragraph ship/no-ship read",
+  "head": "0123456789abcdef0123456789abcdef01234567",
+  "verdict": "needs-attention",
+  "summary": "Checkout crashes on empty carts.",
   "findings": [
-    {
-      "id": "F1",
-      "file": "src/foo.py",
-      "line_start": 42,
-      "line_end": 48,
-      "severity": "blocking | non-blocking",
-      "axis": "correctness | security | spec | standards | tests | docs | efficiency",
-      "claim": "what is wrong, one sentence",
-      "evidence": "why: the code path, the quoted line, the spec line",
-      "recommendation": "concrete change",
-      "suggestion": "optional: exact replacement text for line_start..line_end",
-      "confidence": 0.0
-    }
+    {"id":"F1","file":"src/cart.py","line_start":42,"line_end":42,"severity":"blocking","axis":"correctness",
+     "claim":"Empty cart crashes checkout.","evidence":"items[0] read before length check.","recommendation":"Return early on empty cart.","confidence":0.9}
   ]
 }
 ```
+
+- `head`: reviewed SHA; `verdict`: `approve` or `needs-attention`; `severity`: `blocking` or `non-blocking`;
+  `axis`: `correctness`, `security`, `spec`, `standards`, `tests`, `docs`, or `efficiency`.
+- Before responding, check required fields, IDs, and matching brackets/braces.
 
 - `id` is `F<n>` for the main reviewer and `D<n>` for findings the debate reviewer adds.
 - `line_start` and `line_end` must be lines on the new side of the PR diff, because GitHub can only
@@ -54,13 +47,18 @@ reorder them or add a `##` heading above section 3.
 ```json
 {
   "schema": "debate-review.debate.v1",
-  "head": "<same sha>",
-  "verdicts": [
-    { "id": "F1", "verdict": "confirm | refute | downgrade", "reason": "one sentence", "evidence": "file:line or quoted code" }
-  ],
-  "new_findings": [ /* same shape as findings[], ids D1, D2, ... */ ]
+  "head": "0123456789abcdef0123456789abcdef01234567",
+  "verdicts": [{"id":"F1","verdict":"confirm","reason":"Empty list reaches items[0].","evidence":"src/cart.py:42"}],
+  "new_findings": [
+    {"id":"D1","file":"src/cart.py","line_start":57,"line_end":57,"severity":"blocking","axis":"correctness",
+     "claim":"Zero quantity divides by zero.","evidence":"total/qty unguarded.","recommendation":"Reject qty == 0.","confidence":0.9}
+  ]
 }
 ```
+
+- `head`: reviewed SHA; `verdict`: `confirm`, `refute`, or `downgrade`; `new_findings` IDs: `D1`, `D2`, ...;
+  `axis`: `correctness`, `security`, `spec`, `standards`, `tests`, or `docs`; positive new-side lines.
+- Before responding, check required fields, IDs, and matching brackets/braces.
 
 - Every `F*` id gets exactly one explicit verdict. A missing verdict fails the review; silence never counts as confirmation.
 - Blocking requires an evidence-backed, reachable trigger and a material failure of current requirements
@@ -84,20 +82,20 @@ reorder them or add a `##` heading above section 3.
 ```json
 {
   "schema": "debate-review.final.v1",
-  "head": "<same sha>",
-  "summary": "final ship/no-ship read after debate",
+  "head": "0123456789abcdef0123456789abcdef01234567",
+  "summary": "Fix empty cart and zero quantity before shipping.",
   "findings": [
-    {
-      "id": "F1",
-      "status": "agreed | contested | withdrawn",
-      "severity": "blocking | non-blocking",
-      "file": "...", "line_start": 0, "line_end": 0,
-      "claim": "...", "evidence": "...", "recommendation": "...",
-      "debate_note": "one line: what the challenge said and why the finding was kept, dropped, or changed"
-    }
+    {"id":"F1","file":"src/cart.py","line_start":42,"line_end":42,"severity":"blocking","status":"agreed",
+     "claim":"Empty cart crashes checkout.","evidence":"items[0] read before length check.","recommendation":"Return early on empty cart.","debate_note":"Challenge confirmed missing guard."},
+    {"id":"D1","file":"src/cart.py","line_start":57,"line_end":57,"severity":"blocking","status":"agreed",
+     "claim":"Zero quantity divides by zero.","evidence":"total/qty unguarded.","recommendation":"Reject qty == 0.","debate_note":"Second pass found unguarded division."}
   ]
 }
 ```
+
+- `head`: reviewed SHA; return every `F*` and `D*` ID once with positive lines; `severity`: `blocking` or `non-blocking`;
+  `status`: `agreed`, `contested`, or `withdrawn`.
+- Before responding, check required fields, IDs, and matching brackets/braces.
 
 - Blocking requires an evidence-backed, reachable trigger and a material failure of current requirements
   or safety guarantees. A real defect that is rare in supported use and low in impact is non-blocking.

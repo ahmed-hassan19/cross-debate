@@ -129,3 +129,44 @@ test('final prompt and its schema keep downgrade disputes agreed and reserve con
   assert.ok(!schema.includes('both models stand behind it'));
   assert.ok(!schema.includes('"confidence":'));
 });
+
+test('rendered code examples pass the three production validators together', async () => {
+  const { validateFindings, validateDebate, validateFinal } = await import('../skills/cross-debate/scripts/lib/validate.mjs');
+  const { extractJson } = await import('../skills/cross-debate/scripts/lib/dispatch.mjs');
+  const example = role => extractJson(buildBrief(role, input).split('## Schema\n')[1]);
+  const main = validateFindings(example('main'));
+  const debate = validateDebate(example('debate'), main);
+  const final = validateFinal(example('final'), main, debate);
+  assert.match(main.head, /^[a-f0-9]{40}$/);
+  assert.equal(debate.head, main.head);
+  assert.equal(final.head, main.head);
+  assert.equal(debate.new_findings.length, 1);
+});
+
+test('rendered plan examples use allowed axes, fresh IDs and a valid contest', async () => {
+  const { buildBrief, newPlanRun } = await import('../skills/cross-debate/scripts/plan.mjs');
+  const { validatePlanReview } = await import('../skills/cross-debate/scripts/lib/common.mjs');
+  const run = newPlanRun({ cwd: '.', seat: 'codex', sessionId: 'test' });
+  const render = round => buildBrief(run, round, 'Review this plan.', { implementer: 'codex' });
+  const example = brief => JSON.parse(brief.match(/^\{\n[\s\S]*?^\}/m)[0]);
+  const brief = render(1);
+  const doc = example(brief);
+  const axes = brief.match(/^Axes: (.*)\.$/m)[1].split(', ');
+  assert.equal(new Set(axes).size, 7);
+  for (const axis of axes) {
+    doc.findings[0].axis = axis;
+    const result = validatePlanReview(doc, { round: 1 });
+    assert.ok(result.ok, result.errors.join(', '));
+    assert.deepEqual(result.warnings, []);
+  }
+
+  run.rounds.push({ round: 1, review: { findings: [{ id: 'F2' }], assumptions: [{ id: 'A1' }] },
+    verdict: { verdicts: [{ id: 'F2', verdict: 'discard' }] } });
+  const second = render(2);
+  const next = example(second);
+  next.contests.push(JSON.parse(second.match(/`(\{.*\})`/m)[1]));
+  const result = validatePlanReview(next, { round: 2, priorContestIds: ['F2'],
+    usedFindingIds: new Set(['F1', 'F2']), usedAssumptionIds: new Set(['A1']) });
+  assert.ok(result.ok, result.errors.join(', '));
+  assert.deepEqual(result.warnings, []);
+});

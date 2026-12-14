@@ -52,7 +52,8 @@ Your seat is your host: `claude`, `codex`, `cursor` or `opencode`. Claude runs r
 with `run_in_background: true`; on completion it reads the result with `wait --run "<run>" --max-wait 1s` (the
 task output file is not pure JSON), or the printed output for `review`. For `plan` and `code` reviews every other host
 adds `--detach` and polls with `wait --run "<run>" --max-wait 60s`; `review` has no detach mode, so other hosts run it
-in the foreground with a long command timeout. Never start a duplicate review while one is running.
+in the foreground with a long command timeout.
+Add `--compact` to each `plan wait` command on every host. Never start a duplicate review while one is running.
 
 ## Setup commands
 

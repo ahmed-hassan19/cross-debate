@@ -8,7 +8,7 @@ Claude and Codex use the hook-provided ID; Cursor and OpenCode choose and reuse 
 For scope, dirty artifacts, recovery, or hook verification, read [operations](operations.md).
 
 **Execution rule.** Claude runs review commands as a Bash call with `run_in_background: true` and, when it
-completes, reads the result with `wait --run "<run>" --max-wait 1s`. Every other host adds `--detach` and polls with `wait --run "<run>" --max-wait 60s`.
+completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `wait --run "<run>" --max-wait 60s --compact`.
 
 1. Draft the complete plan. Claude uses its assigned plan file; other hosts may pass the plan on stdin (`--plan -`).
    Both reviewers read the same plan snapshot in parallel. Each lane uses its seat-specific binding
@@ -20,13 +20,16 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s`. Every other
    Otherwise start one run; retain its runId for every later command.
    Claude: invoke this Bash command with run_in_background: true:
    node "<cross-debate-dir>/scripts/debate.mjs" plan review --new --seat claude --session "<session>" --cwd "<cwd>" --plan "<plan-file>" --timeout 20m
-   When the background task completes, take the result from wait --run "<run>" --max-wait 1s: it prints the recorded
+   When the background task completes, use `plan wait --run "<run>" --max-wait 1s --compact`. It prints the recorded
    review document as clean JSON (the task output file ends with a host exit-status line, so it is not valid JSON),
    and it also reaps a worker that died without recording a result.
    Other hosts (Codex: request review-prefix escalation first) supply the plan on stdin and detach:
    node "<cross-debate-dir>/scripts/debate.mjs" plan review --new --seat <seat> --session "<session>" --cwd "<cwd>" --plan - --timeout 20m --detach
    Then observe (inside workspace-write on Codex):
-   node "<cross-debate-dir>/scripts/debate.mjs" plan wait --run "<run>" --max-wait 60s
+   node "<cross-debate-dir>/scripts/debate.mjs" plan wait --run "<run>" --max-wait 60s --compact
+   With `--compact`, each review lists `findingIds` and `assumptionIds`. Look up each ID in the top-level
+   `findings` or `assumptions` array. Use its merged `id` for verdicts. The reviewer's original ID is
+   `sourceId`. Omit the flag to include the full entries in each review too.
    Poll at reasonable intervals and keep the user informed.
 
 2. Read every retained finding from both reviewers and its cited files. Confirm, modify, or discard each
@@ -44,7 +47,7 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s`. Every other
 
    For a specific unresolved factual dispute, optionally request an advisory third opinion before the verdict:
    node "<cross-debate-dir>/scripts/debate.mjs" plan judge --run "<run>" --disputes "<json-file>" --detach
-   Observe with plan wait. Claude may run in the background without --detach. Submit one nonempty batch per
+   Observe with `plan wait --compact`. Claude may run in the background without --detach. Submit one nonempty batch per
    round, using the current round and merged finding IDs. Example disputes file:
    {"round":1,"disputes":[{"id":"D1","findingIds":["F1"],"question":"Is the guard sufficient?","positions":[{"position":"Sufficient","reason":"Checks callers","evidence":"app:12"},{"position":"Insufficient","reason":"Public entry bypasses it","evidence":"app:30"}]}]}
    References must be current findings or findings contested this round. Identical submissions return the stored
@@ -79,7 +82,7 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s`. Every other
    If next is continue:
    node "<cross-debate-dir>/scripts/debate.mjs" plan review --run "<run>" --plan "<revised-plan-file>"
    Follow the execution rule: Claude backgrounds it (with the dead-worker wait exception in step 1);
-   other hosts use --plan - with stdin, add --detach, then wait --max-wait 60s.
+   other hosts use --plan - with stdin, add --detach, then wait --max-wait 60s --compact.
    Never start a fourth round.
 
 6. A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 
 const root = new URL('../../', import.meta.url);
+let schemaSections;
 const roles = {
   main: { template: 'review-main.md', section: 1, schema: 'SCHEMA_FINDINGS', fields: ['BASE', 'HEAD', 'PR_TITLE', 'PR_BODY', 'SPEC', 'STANDARDS'] },
   debate: { template: 'review-debate.md', section: 2, schema: 'SCHEMA_DEBATE', fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON'] },
@@ -11,8 +12,8 @@ const roles = {
 export function buildBrief(role, input) {
   const contract = roles[role];
   if (!contract) throw new Error(`unknown review brief role: ${role}`);
-  const schema = fs.readFileSync(new URL('references/schema.md', root), 'utf8');
-  const values = { [contract.schema]: '## ' + schema.split(/^## /m)[contract.section] };
+  schemaSections ??= fs.readFileSync(new URL('references/schema.md', root), 'utf8').split(/^## /m);
+  const values = { [contract.schema]: '## ' + schemaSections[contract.section] };
   for (const field of contract.fields) {
     if (input[field] === undefined) throw new Error(`${role} brief missing ${field}`);
     values[field] = input[field];

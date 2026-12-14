@@ -989,6 +989,10 @@ test('plan in-worktree DEBATE_HOME detached _worker keeps checkout untouched and
   const waited = JSON.parse(wait.stdout);
   assert.equal(waited.runStatus, 'awaiting_verdict', JSON.stringify(waited));
   assert.equal(waited.failovers.length, 1);
+  const compact = JSON.parse(runCli(['plan', 'wait', '--run', runId, '--compact'], env).stdout);
+  assert.deepEqual(compact.failovers, waited.failovers);
+  assert.deepEqual(compact.reviewerFailures, waited.reviewerFailures);
+  assert.deepEqual(compact.reviews.map(r => r.reviewer), waited.reviews.map(r => r.reviewer));
 
   // During Promise.all (observed by the slow sibling after primary already failed over), no fallback files existed in-worktree and worker.log had 0 bytes.
   const midFlight = JSON.parse(fs.readFileSync(checkOut, 'utf8'));
