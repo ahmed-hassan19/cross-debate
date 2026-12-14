@@ -277,6 +277,15 @@ function debateAgree(head) {
   });
 }
 
+function debateDispute(head) {
+  return JSON.stringify({
+    schema: 'debate-review.debate.v1',
+    head,
+    verdicts: [{ id: 'F1', verdict: 'downgrade', reason: 'Borderline note on app.js:1; keep low priority' }],
+    new_findings: [],
+  });
+}
+
 function debateClean(head) {
   return JSON.stringify({
     schema: 'debate-review.debate.v1',
@@ -631,7 +640,7 @@ test('code + review failover: main fails over to fallback #1, final starts on wi
         { status: 'completed', finalMessage: finalAgreed(head1), servedModel: 'fallback-claude-served' },
       ],
       'claude:primary-claude': {
-        status: 'completed', finalMessage: debateAgree(head1), servedModel: 'primary-claude-served',
+        status: 'completed', finalMessage: debateDispute(head1), servedModel: 'primary-claude-served',
       },
     },
   }));
@@ -764,7 +773,7 @@ test('review: stage 3 (final) fails over cleanly while renderBody names stage-1 
         { status: 'completed', finalMessage: oneMainFinding(head) },
         { status: 'failed', events: [{ type: 'turn.failed', error: { message: 'You hit your usage limit; try again at 5:30 PM' } }], finalMessage: '' },
       ],
-      'claude:primary-claude': { status: 'completed', finalMessage: debateAgree(head) },
+      'claude:primary-claude': { status: 'completed', finalMessage: debateDispute(head) },
       'claude:fallback-claude': { status: 'completed', finalMessage: finalAgreed(head) },
     },
   }));
@@ -1348,7 +1357,7 @@ test('fallbackByImplementer end-to-end offline failover in review (direct --main
         { status: 'completed', finalMessage: oneMainFinding(revHead) },
         { status: 'completed', finalMessage: finalAgreed(revHead) },
       ],
-      'claude:default': { status: 'completed', finalMessage: debateAgree(revHead) },
+      'claude:default': { status: 'completed', finalMessage: debateDispute(revHead) },
     },
   }));
   const revRes = runCli(['review', '--local', '--repo-dir', reviewRepo, '--base', revBase, '--main', 'codex', '--debate', 'claude', '--out-dir', revOut], { FAKE_RELAY_SCENARIO: revScenario });
@@ -1387,7 +1396,7 @@ test('fallbackByImplementer end-to-end offline failover in review (direct --main
         { status: 'completed', finalMessage: oneMainFinding(codeHead1) },
         { status: 'completed', finalMessage: finalAgreed(codeHead1) },
       ],
-      'claude:primary-claude': { status: 'completed', finalMessage: debateAgree(codeHead1) },
+      'claude:primary-claude': { status: 'completed', finalMessage: debateDispute(codeHead1) },
     },
   }));
   const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'impl-code-sess', '--cwd', codeRepo, '--adopt', '--base', codeBase, '--reason', 'local']);

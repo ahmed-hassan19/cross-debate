@@ -146,23 +146,53 @@ function priorContestIds(run, roundNo) {
   return prev.verdict.verdicts.filter(v => v.verdict === 'modify' || v.verdict === 'discard').map(v => v.id);
 }
 // Explicit projections keep operational metadata and raw reports in local artifacts only.
+function projectRow(row, fields) {
+  return Object.fromEntries(fields.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
+}
 function project(rows, fields) {
-  return (rows || []).map(row => Object.fromEntries(fields.filter(key => row[key] !== undefined).map(key => [key, row[key]])));
+  return (rows || []).map(row => projectRow(row, fields));
 }
 export function renderHistory(run, roundNo) {
-  const history = run.rounds.slice(0, roundNo - 1).map(round => ({
-    round: round.round,
-    findings: project(round.review?.findings, ['id', 'where', 'claim', 'evidence', 'severity', 'recommendation']),
-    verdicts: project(round.verdict?.verdicts, ['id', 'verdict', 'reason', 'evidence', 'change']),
-    contests: project(round.review?.contests, ['id', 'stance', 'reason', 'evidence']),
-    contest_rulings: project(round.verdict?.contest_rulings, ['id', 'ruling', 'reason', 'evidence']),
-    ...(round.judge ? { judge_recommendations: project(round.judge.report?.recommendations, ['id', 'recommendation', 'rationale', 'evidence']),
-      judge_rulings: project(round.verdict?.judge_rulings, ['id', 'ruling', 'reason', 'evidence']) } : {}),
-    assumptions: project(round.review?.assumptions, ['id', 'decision', 'recommended', 'options']),
-    resolutions: project(round.verdict?.assumptions, ['id', 'resolution', 'answer', 'changed_plan']),
-    missed: project((round.verdict?.missed || []).filter(m => missedDeclaresChange({ missed: [m] })), ['claim', 'evidence', 'change', 'fixed']),
-    ...(!round.review ? { unresolved: 'Review failed; no findings recorded.' } : !round.verdict ? { unresolved: 'Findings await verdicts.' } : {}),
-  }));
+  const history = run.rounds.slice(0, roundNo - 1).map(round => {
+    const isPrev = round.round === roundNo - 1;
+    const verdictById = new Map((round.verdict?.verdicts || []).map(v => [v.id, v]));
+    const isContestable = (id) => {
+      if (!isPrev) return false;
+      const v = verdictById.get(id);
+      return !v || v.verdict === 'modify' || v.verdict === 'discard';
+    };
+    const findings = (round.review?.findings || []).map(f => (
+      isContestable(f.id)
+        ? projectRow(f, ['id', 'where', 'claim', 'evidence', 'severity', 'recommendation'])
+        : projectRow(f, ['id', 'claim'])
+    ));
+    const verdicts = (round.verdict?.verdicts || []).map(v => (
+      isContestable(v.id)
+        ? projectRow(v, ['id', 'verdict', 'reason', 'evidence', 'change'])
+        : projectRow(v, ['id', 'verdict', 'change'])
+    ));
+    const contests = isPrev
+      ? project(round.review?.contests, ['id', 'stance', 'reason', 'evidence'])
+      : project(round.review?.contests, ['id', 'stance']);
+    const contestRulings = isPrev
+      ? project(round.verdict?.contest_rulings, ['id', 'ruling', 'reason', 'evidence'])
+      : project(round.verdict?.contest_rulings, ['id', 'ruling']);
+    return {
+      round: round.round,
+      findings,
+      verdicts,
+      contests,
+      contest_rulings: contestRulings,
+      ...(round.judge ? {
+        judge_recommendations: project(round.judge.report?.recommendations, ['id', 'recommendation', 'rationale', 'evidence']),
+        judge_rulings: project(round.verdict?.judge_rulings, ['id', 'ruling', 'reason', 'evidence']),
+      } : {}),
+      assumptions: project(round.review?.assumptions, ['id', 'decision', 'recommended', 'options']),
+      resolutions: project(round.verdict?.assumptions, ['id', 'resolution', 'answer', 'changed_plan']),
+      missed: project((round.verdict?.missed || []).filter(m => missedDeclaresChange({ missed: [m] })), ['claim', 'evidence', 'change', 'fixed']),
+      ...(!round.review ? { unresolved: 'Review failed; no findings recorded.' } : !round.verdict ? { unresolved: 'Findings await verdicts.' } : {}),
+    };
+  });
   return history.length ? JSON.stringify(history) : '(none: this is the first round)';
 }
 export function buildBrief(run, roundNo, planBody, reviewer, role = reviewer?.role || 'primary', history = renderHistory(run, roundNo)) {
