@@ -324,7 +324,7 @@ export function resolveReviewOverride(cwd, laneName, { globalOnly = false, confi
 export function resolveFallbackChain(
   cwd,
   primaryLane,
-  { config = null, settings = readSettings(), seatBaseLane = null, allowInheritance = false, primaryImplementer = null } = {},
+  { config = null, getConfig = () => loadLaneConfig(cwd), settings = readSettings(), seatBaseLane = null, allowInheritance = false, primaryImplementer = null } = {},
 ) {
   const laneMap = settings?.fallbackLanes && typeof settings.fallbackLanes === 'object' ? settings.fallbackLanes : null;
   const implMap = settings?.fallbackByImplementer && typeof settings.fallbackByImplementer === 'object' ? settings.fallbackByImplementer : null;
@@ -336,13 +336,13 @@ export function resolveFallbackChain(
   } else if (implMap) {
     let impl = primaryImplementer;
     if (!impl && primaryLane) {
-      config ??= loadLaneConfig(cwd);
+      config ??= getConfig();
       impl = config.lanes?.[primaryLane]?.implementer ?? null;
     }
     if (impl && Object.hasOwn(implMap, impl)) raw = implMap[impl];
   }
   if (!Array.isArray(raw) || !raw.length) return [];
-  config ??= loadLaneConfig(cwd);
+  config ??= getConfig();
   const seen = new Set(primaryLane ? [primaryLane] : []);
   const resolved = [];
   for (const altLane of raw) {
@@ -370,8 +370,8 @@ function runtimeModels(file, { from = null, to = null, transcript = false } = {}
   }
   return [...models];
 }
-export function modelIdentity(dir, requestedModel = null) {
-  const result = readJsonIfExists(path.join(dir, 'result.json')) || {};
+export function modelIdentity(dir, requestedModel = null, parsedResult = undefined) {
+  const result = (parsedResult !== undefined ? parsedResult : readJsonIfExists(path.join(dir, 'result.json'))) || {};
   const models = runtimeModels(path.join(dir, 'events.jsonl'));
   return { requestedModel: result.model ?? requestedModel, servedModel: models.length === 1 ? models[0] : null };
 }

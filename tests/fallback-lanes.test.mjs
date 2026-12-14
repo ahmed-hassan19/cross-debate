@@ -768,8 +768,16 @@ test('review: stage 3 (final) fails over cleanly while renderBody names stage-1 
       'claude:fallback-claude': { status: 'completed', finalMessage: finalAgreed(head) },
     },
   }));
-  const res = runCli(['review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outDir], { FAKE_RELAY_SCENARIO: scenarioFile });
+  const counter = path.join(SCRATCH, 'config-loads');
+  const probe = path.join(SCRATCH, 'count-config.cjs');
+  fs.writeFileSync(probe, `
+    if (process.argv[1]?.endsWith(require('node:path').join('delegate-setup', 'scripts', 'config.mjs')) && process.argv[2] === 'load')
+      require('node:fs').appendFileSync(${JSON.stringify(counter)}, 'load ');
+  `);
+  const res = runCli(['review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outDir],
+    { FAKE_RELAY_SCENARIO: scenarioFile, NODE_OPTIONS: `--require="${probe}"` });
   assert.equal(res.status, 0, res.stderr + res.stdout);
+  assert.equal(fs.readFileSync(counter, 'utf8'), 'load ');
   assert.match(res.stdout, /<!-- debate-review head=[0-9a-f]+ main=codex debate=claude /);
   assert.match(res.stdout, /main `codex`, second `claude`/);
   assert.doesNotMatch(res.stdout, /failover|review-lite|5:30 PM|rate limit/i);

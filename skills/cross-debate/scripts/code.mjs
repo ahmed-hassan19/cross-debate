@@ -385,14 +385,15 @@ export function joinBackendFindings(backendRun, roundNo) {
 }
 function agentRecordFromDir(stage, dir, role, secondsFallback, { supersededByFailover = false } = {}) {
   const implementer = role ? role.implementer : null;
-  const info = usageFromRelayDir(implementer, dir);
-  const result = readJsonIfExists(path.join(dir, 'result.json')) || {};
+  const parsed = readJsonIfExists(path.join(dir, 'result.json'));
+  const info = usageFromRelayDir(implementer, dir, parsed);
+  const result = parsed || {};
   const seconds = secondsFallback ?? (result.startedAt && result.finishedAt ? Math.round((Date.parse(result.finishedAt) - Date.parse(result.startedAt)) / 1000) : null);
   const failureKind = result.status === 'timeout' ? 'timeout' : 'backend';
   const requested = role?.dials?.model ?? role?.model ?? null;
   return {
     stage, lane: role ? role.lane : null, implementer,
-    model: result.model ?? requested, ...modelIdentity(dir, requested),
+    model: result.model ?? requested, ...modelIdentity(dir, requested, parsed),
     failureDetails: result.status !== 'completed' ? failureDetails(result, failureKind, '', stage) : null,
     dials: { effort: result.effort ?? null, variant: result.variant ?? null },
     sessionId: info.sessionId, seconds, usage: info.usage, cost: info.cost, coverage: info.coverage, status: info.status,

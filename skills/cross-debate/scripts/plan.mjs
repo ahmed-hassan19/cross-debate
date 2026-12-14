@@ -372,8 +372,8 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
         }
         agent.status = result?.status ?? 'missing';
         agent.seconds = secondsFromResult(result, entry.seconds);
-        Object.assign(reviewer, modelIdentity(relayDir, reviewer.model));
-        Object.assign(agent, reviewer, usageFromRelayDir(reviewer.implementer, relayDir));
+        Object.assign(reviewer, modelIdentity(relayDir, reviewer.model, result));
+        Object.assign(agent, reviewer, usageFromRelayDir(reviewer.implementer, relayDir, result));
       } catch (error) {
         if (agent.coverage === 'violation') return fail('read_only_violation', `changed relay report; could not save the original: ${error.message}`, { forceTerminal: true });
         if (result?.readOnlyViolation !== true && result?.status !== 'timeout') return fail('internal', error.message, { forceTerminal: true });

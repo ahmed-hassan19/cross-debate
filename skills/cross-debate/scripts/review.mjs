@@ -428,15 +428,16 @@ export async function main(argv) {
     runLog.warnings = [];
     const warn = (list) => { for (const w of list) { log(w); runLog.warnings.push(w); } };
 
+    const shared = {};
     const who = {
-      main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }),
-      debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }),
-    };
-    const chains = {
-      main: [stripRoleFallbacks(who.main), ...(who.main.fallbacks || []).map(stripRoleFallbacks)],
-      debate: [stripRoleFallbacks(who.debate), ...(who.debate.fallbacks || []).map(stripRoleFallbacks)],
+      main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }, shared),
+      debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }, shared),
     };
     runLog.who = { main: stripRoleFallbacks(who.main), debate: stripRoleFallbacks(who.debate) };
+    const chains = {
+      main: [runLog.who.main, ...(who.main.fallbacks || [])],
+      debate: [runLog.who.debate, ...(who.debate.fallbacks || [])],
+    };
     runLog.failovers = [];
     save();
 
