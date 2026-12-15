@@ -15,7 +15,7 @@ import {
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
   commitsInRange as listCommits, startFingerprint, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
-  loadLaneConfig, readSettings, childEnv, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
+  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, childEnv, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
   scopeWarning, withRepositoryScopeLock,
 } from './lib/common.mjs';
@@ -75,9 +75,97 @@ function sumAgents(agents) {
   }
   return { usage, cost, complete };
 }
+function priorBlockerResolved(origin, disposition, reviewedTree) {
+  if (!disposition) return false;
+  if (disposition.status === 'not_applicable') return true;
+  if (disposition.status === 'fixed') return Boolean(reviewedTree && reviewedTree !== origin.originTree);
+  return false;
+}
+/** Unresolved blocking findings confirmed with fixed !== true in rounds before `upToRound`. */
+export function carriedBlockersForRound(run, upToRound) {
+  const open = new Map();
+  for (const rd of run?.rounds || []) {
+    if (!rd || rd.round >= upToRound) break;
+    if (rd.review?.priorBlockers) {
+      for (const disp of rd.review.priorBlockers) {
+        const origin = open.get(disp.id);
+        if (origin && priorBlockerResolved(origin, disp, rd.candidateTree)) open.delete(disp.id);
+      }
+    }
+    if (rd.review && rd.verdict) {
+      const byId = new Map((rd.review.findings || []).map(f => [f.id, f]));
+      for (const id of unfixedBlockers(rd)) {
+        const f = byId.get(id);
+        if (!f) continue;
+        open.set(id, {
+          id, originRound: rd.round, originTree: rd.candidateTree ?? null,
+          file: f.file, line_start: f.line_start, line_end: f.line_end,
+          claim: f.claim, evidence: f.evidence ?? '', recommendation: f.recommendation ?? '',
+        });
+      }
+    }
+  }
+  return [...open.values()];
+}
+function unresolvedCarriedAfterReview(run, round) {
+  if (!round) return [];
+  const carried = carriedBlockersForRound(run, round.round);
+  if (!carried.length) return [];
+  const dispositions = new Map((round.review?.priorBlockers || []).map(d => [d.id, d]));
+  return carried.filter(origin => !priorBlockerResolved(origin, dispositions.get(origin.id), round.candidateTree));
+}
+/** All unresolved blocking finding IDs as of `roundNo` (carried prior blockers plus current round's unfixed blockers). */
+export function unresolvedBlockers(run, roundNo = run?.rounds?.length || 0) {
+  const round = (run?.rounds || []).find(r => r.round === roundNo);
+  if (!round) return [];
+  const ids = unresolvedCarriedAfterReview(run, round).map(b => b.id);
+  const current = Array.isArray(round.unfixedBlockers) ? round.unfixedBlockers : unfixedBlockers(round);
+  for (const id of current) if (!ids.includes(id)) ids.push(id);
+  return ids;
+}
+function priorRoundCoverageComplete(prevRound, baseSha) {
+  if (!prevRound || !prevRound.review || !prevRound.candidateTree) return false;
+  const attempt = (prevRound.attempts || []).find(a => a.attempt === prevRound.review.attempt) || currentAttempt(prevRound);
+  if (!attempt || attempt.status !== 'completed') return false;
+  if (attempt.backend?.baseSha && baseSha && attempt.backend.baseSha !== baseSha) return false;
+  const activeAgents = (attempt.agents || []).filter(a => !a.supersededByFailover);
+  if (!activeAgents.length) return false;
+  return activeAgents.every(a => a.status === 'completed' && (a.coverage === 'complete' || a.coverage === 'sandbox'));
+}
+export function buildPriorRoundsDoc(run, roundNo) {
+  const prior = (run.rounds || []).filter(r => r.round < roundNo && r.review);
+  const prevRound = prior.at(-1) || null;
+  const carried = carriedBlockersForRound(run, roundNo);
+  return {
+    schema: 'debate-review.prior-rounds.v1',
+    round: roundNo,
+    baseSha: run.code.baseSha,
+    prevTree: prevRound?.candidateTree ?? null,
+    prevCoverageComplete: priorRoundCoverageComplete(prevRound, run.code.baseSha),
+    carriedBlockers: carried.map(({ id, originRound, file, line_start, line_end, claim, evidence, recommendation }) => ({
+      id, originRound, file, line_start, line_end, claim, evidence, recommendation,
+    })),
+    rounds: prior.map(rd => {
+      const rulings = new Map((rd.verdict?.verdicts || []).map(v => [v.id, v]));
+      return {
+        round: rd.round,
+        findings: (rd.review.findings || []).map(f => {
+          const v = rulings.get(f.id);
+          return {
+            id: f.id, severity: f.severity, status: f.status,
+            file: f.file, line_start: f.line_start, line_end: f.line_end, claim: f.claim,
+            ...(v ? { verdict: v.verdict, fixed: v.fixed === true, ...(v.change ? { change: v.change } : {}) } : {}),
+          };
+        }),
+        ...(rd.review.priorBlockers?.length ? { priorBlockers: rd.review.priorBlockers } : {}),
+      };
+    }),
+  };
+}
 function codeEarlyStopHint(run, round) {
   if (run.status !== 'awaiting_verdict' || !round?.review || round.verdict || round.round >= MAX_ROUNDS) return null;
   if (round.review.findings.some(f => f.severity === 'blocking')) return null;
+  if (unresolvedCarriedAfterReview(run, round).length > 0) return null;
   return 'Zero blocking findings. If you amend only to address verified non-blocking findings or qualifying editorial Markdown follow-ups (no agent instruction files, no mixed code and Markdown, no secrets, and no missed findings declaring a change), you may set no_further_review: true in the verdict to stop as agreed without another review round.';
 }
 export function compactCodeDoc(doc) {
@@ -119,6 +207,8 @@ export function codeDoc(run, extra = {}) {
   const attempt = currentAttempt(round);
   const sums = sumAgents(attempt ? attempt.agents : []);
   const earlyStopHint = codeEarlyStopHint(run, round);
+  const carried = round ? (round.review ? unresolvedCarriedAfterReview(run, round) : carriedBlockersForRound(run, round.round)) : [];
+  const priorBlockers = round?.review?.priorBlockers || [];
   return {
     ok: true, runId: run.runId, kind: 'code', seat: run.seat, round: round ? round.round : 0, attempt: attempt ? attempt.attempt : 0,
     status: attempt ? attempt.status : run.preflight ? run.preflight.status : run.status,
@@ -129,6 +219,8 @@ export function codeDoc(run, extra = {}) {
     adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, phase: run.code.phase,
     summary: round && round.review ? round.review.summary : null,
     findings: round && round.review ? round.review.findings : [],
+    ...(priorBlockers.length ? { priorBlockers } : {}),
+    ...(carried.length ? { carriedBlockers: carried.map(b => b.id) } : {}),
     assumptions: [], contests: [],
     usage: sums.usage, cost: sums.cost, tokensComplete: sums.complete, seconds: attempt ? attempt.seconds : null,
     agents: attempt ? attempt.agents : [],
@@ -424,7 +516,21 @@ export function joinBackendFindings(backendRun, roundNo) {
     findings.push({ id: `R${roundNo}:${f.id}`, backendId: f.id, lane: f.lane, status: d.status, severity, axis, file: f.file, line_start: f.line_start, line_end: f.line_end, claim: f.claim, evidence: f.evidence ?? '', recommendation: f.recommendation ?? d.recommendation ?? '', confidence: typeof f.confidence === 'number' ? f.confidence : null, debateVerdict: v ? v.verdict : null, debateReason: v ? v.reason : null, debateNote: d.debate_note ?? null, finalClaim: d.claim ?? null, finalAdvice });
   }
   for (const id of dispositions.keys()) if (!all.some(f => f.id === id)) return { error: `final disposition ${id} has no source finding` };
-  return { findings, summary: finalDoc.summary || main.summary || '' };
+  const rawPrior = finalDoc.prior_blockers;
+  const priorBlockers = [];
+  if (rawPrior !== undefined) {
+    if (!Array.isArray(rawPrior)) return { error: 'final stage prior_blockers is not an array' };
+    const seenPrior = new Set();
+    for (const p of rawPrior) {
+      if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !p.id) return { error: 'malformed prior_blockers entry in final stage' };
+      if (seenPrior.has(p.id)) return { error: `duplicate prior_blockers id ${p.id} in final stage` };
+      seenPrior.add(p.id);
+      if (!['still_present', 'fixed', 'not_applicable'].includes(p.status)) return { error: `prior blocker ${p.id} has invalid status ${p.status}` };
+      if (typeof p.evidence !== 'string' || !p.evidence.trim()) return { error: `prior blocker ${p.id} has empty evidence` };
+      priorBlockers.push({ id: p.id, status: p.status, evidence: p.evidence, ...(p.debate_note ? { debateNote: p.debate_note } : {}) });
+    }
+  }
+  return { findings, summary: finalDoc.summary || main.summary || '', priorBlockers };
 }
 function agentRecordFromDir(stage, dir, role, secondsFallback, { supersededByFailover = false } = {}) {
   const implementer = role ? role.implementer : null;
@@ -501,7 +607,7 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     if (joined.error) { failAttempt(run, round, attempt, 'bad_output', joined.error); return run; }
     attempt.status = 'completed';
     attempt.finishedAt = nowIso();
-    round.review = { findings: joined.findings, summary: joined.summary, attempt: attemptNo };
+    round.review = { findings: joined.findings, summary: joined.summary, attempt: attemptNo, ...(joined.priorBlockers.length ? { priorBlockers: joined.priorBlockers } : {}) };
     run.code.reviewedTree = round.candidateTree;
     run.code.reviewedCommit = round.candidateCommit;
     if (run.code.commitsInRange > 1) attempt.warnings.push(`candidate spans ${run.code.commitsInRange} commits; the whole ${run.code.baseSha.slice(0, 7)}..HEAD range was reviewed`);
@@ -519,6 +625,19 @@ export function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const backendDir = path.join(attemptDir, 'backend');
   try {
     const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', '--global-lanes-only', '--out-dir', backendDir, '--timeout', run.timeout];
+    if (roundNo >= 2) {
+      const incEnabled = incrementalCodeReviewEnabled(home);
+      const carried = carriedBlockersForRound(run, roundNo);
+      if (incEnabled || carried.length > 0) {
+        const priorDoc = buildPriorRoundsDoc(run, roundNo);
+        const priorPath = path.join(attemptDir, 'prior-rounds.json');
+        fs.writeFileSync(priorPath, JSON.stringify(priorDoc, null, 2), { mode: 0o600 });
+        args.push('--prior-rounds', priorPath);
+        if (incEnabled && priorDoc.prevTree && priorDoc.prevCoverageComplete) {
+          args.push('--prev-tree', priorDoc.prevTree);
+        }
+      }
+    }
     const started = Date.now();
     const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
     const seconds = Math.round((Date.now() - started) / 1000);
@@ -598,8 +717,9 @@ export function unfixedBlockers(round) {
   const verdictOf = new Map(round.verdict.verdicts.map(v => [v.id, v]));
   return round.review.findings.filter(f => { const v = verdictOf.get(f.id); return f.severity === 'blocking' && v && (v.verdict === 'confirm' || v.verdict === 'modify') && v.fixed !== true; }).map(f => f.id);
 }
-function agreementReason(root, round, doc) {
+function agreementReason(root, round, doc, run) {
   if (!round.changed || !doc.no_further_review || missedDeclaresChange(doc)) return null;
+  if (run && unresolvedCarriedAfterReview(run, round).length > 0) return null;
   const rulings = new Map(doc.verdicts.map(v => [v.id, v]));
   const blockers = round.review.findings.filter(f => f.severity === 'blocking');
   if (blockers.some(f => {
@@ -648,7 +768,7 @@ export function applyCodeVerdict(home, runId, roundNo, doc) {
     round.changed = changed;
     round.headAfter = { commit: state.head, tree: headTree };
     round.unfixedBlockers = unfixedBlockers(round);
-    round.agreementReason = agreementReason(identity.worktreeRoot, round, doc);
+    round.agreementReason = agreementReason(identity.worktreeRoot, round, doc, cur);
     round.agreed = Boolean(round.agreementReason);
     cur.code.checks.push(...(doc.checks || []).map(c => ({ ...c, round: roundNo })));
     let decision;
@@ -698,7 +818,7 @@ export function computeOutcome(run, currentTree) {
   const verdictTree = last.headAfter?.tree ?? (last.changed ? null : run.code.reviewedTree);
   if (currentTree !== verdictTree) return 'changed_after_review';
   if (last.stopReason !== 'agreed' && currentTree !== run.code.reviewedTree) return 'changed_after_review';
-  if (last.unfixedBlockers.length) return last.round >= MAX_ROUNDS ? 'exhausted_with_blockers' : 'blocked';
+  if (unresolvedBlockers(run).length) return last.round >= MAX_ROUNDS ? 'exhausted_with_blockers' : 'blocked';
   return 'passed';
 }
 function closeCandidate(home, run, identity, outcome, extra = {}) {
@@ -763,7 +883,7 @@ function finishCommand(flags) {
   closeCandidate(home, finished, identity, outcome, unreviewedAmendment ? { unreviewedAmendment: true, reviewedCommit: finished.code.reviewedCommit } : {});
   upsertStatsRow(home, statsRowFromRun(finished));
   const last = currentRound(finished);
-  printJson({ ok: true, runId: run.runId, outcome, candidateCommit: state.head, candidateTree: tree, baseSha: run.code.baseSha, branch: run.code.branch, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, rounds: finished.rounds.length, unresolvedFindings: last && last.unfixedBlockers ? last.unfixedBlockers : [], checks: finished.code.checks, unreviewedAmendment, candidateClosed: TERMINAL_OUTCOMES.has(outcome), baselineAdvanced: TERMINAL_OUTCOMES.has(outcome), warnings: [...finished.warnings, ...(last ? last.warnings : [])], note: 'the candidate commit remains local; pushing requires approve-push after explicit user approval' });
+  printJson({ ok: true, runId: run.runId, outcome, candidateCommit: state.head, candidateTree: tree, baseSha: run.code.baseSha, branch: run.code.branch, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, rounds: finished.rounds.length, unresolvedFindings: unresolvedBlockers(finished), checks: finished.code.checks, unreviewedAmendment, candidateClosed: TERMINAL_OUTCOMES.has(outcome), baselineAdvanced: TERMINAL_OUTCOMES.has(outcome), warnings: [...finished.warnings, ...(last ? last.warnings : [])], note: 'the candidate commit remains local; pushing requires approve-push after explicit user approval' });
   return 0;
 }
 function waiveCommand(flags) {

@@ -1100,7 +1100,20 @@ export function readSettings(home = debateHome()) {
   if (keep !== undefined && (!Array.isArray(keep) || !keep.every(p => typeof p === 'string'))) throw new Error(`${file}: opencodeKeepPlugins must be an array of paths`);
   validateFallbackLanes(doc.fallbackLanes, file);
   validateFallbackByImplementer(doc.fallbackByImplementer, file);
+  if (doc.incrementalCodeReview !== undefined && typeof doc.incrementalCodeReview !== 'boolean') {
+    throw new Error(`${file}: incrementalCodeReview must be a boolean`);
+  }
   return doc;
+}
+/** Resolve incremental Round 2-3 code review toggle: DEBATE_INCREMENTAL_CODE_REVIEW env overrides settings.json (default false). */
+export function incrementalCodeReviewEnabled(home = debateHome(), env = process.env) {
+  const raw = env?.DEBATE_INCREMENTAL_CODE_REVIEW;
+  if (raw !== undefined && raw !== '') {
+    if (raw === '1' || raw === 'true') return true;
+    if (raw === '0' || raw === 'false') return false;
+    throw new Error(`DEBATE_INCREMENTAL_CODE_REVIEW must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
+  }
+  return readSettings(home).incrementalCodeReview === true;
 }
 /**
  * OpenCode 2.x reviewers run isolated: a private server with no user or project config, plugins or instructions,

@@ -691,3 +691,93 @@ process.exit(2);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('runReplay passes --prev-tree and prior-rounds.json on Round 2+ code replays when incremental mode is enabled without leaking Round 2 expected findings', () => {
+  const dir = makeTmp('debate-bench-inc-');
+  try {
+    const repo = path.join(dir, 'repo');
+    const { baseSha, r1Sha, r2Sha } = initRepo(repo);
+    const home = path.join(dir, 'home');
+    const codeRunId = '77777777-7777-4777-8777-777777777777';
+    const codeDir = path.join(home, 'runs', codeRunId);
+    fs.mkdirSync(codeDir, { recursive: true });
+    fs.writeFileSync(path.join(codeDir, 'run.json'), JSON.stringify({
+      schema: 'debate.run.v1', kind: 'code', runId: codeRunId, seat: 'codex', outcome: 'passed',
+      code: { worktreeRoot: repo, baseSha, candidateCommit: r2Sha },
+      rounds: [
+        {
+          round: 1, candidateCommit: r1Sha,
+          attempts: [{ attempt: 1, status: 'completed', seconds: 10, agents: [] }],
+          review: { findings: [{ id: 'R1:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 2, line_end: 2, claim: 'R1 null bug' }] },
+          verdict: { verdicts: [{ id: 'R1:F1', verdict: 'confirm', fixed: false }] },
+        },
+        {
+          round: 2, candidateCommit: r2Sha,
+          attempts: [{ attempt: 1, status: 'completed', seconds: 8, agents: [] }],
+          review: { findings: [{ id: 'R2:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 3, line_end: 3, claim: 'SECRET_R2_FINDING_DO_NOT_LEAK' }] },
+          verdict: { verdicts: [{ id: 'R2:F1', verdict: 'confirm', fixed: true }] },
+        },
+      ],
+    }));
+
+    const suiteDir = path.join(dir, 'suite');
+    freezeSuite({ home, outDir: suiteDir, manifest: [{ id: 'code-2r', kind: 'code', runId: codeRunId, repoPath: repo }] });
+
+    const seenFile = path.join(dir, 'seen-inc.json');
+    const stubCli = path.join(dir, 'stub-inc.mjs');
+    fs.writeFileSync(stubCli, `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const argv = process.argv.slice(2);
+const outDir = argv[argv.indexOf('--out-dir') + 1];
+const prevIdx = argv.indexOf('--prev-tree');
+const priorIdx = argv.indexOf('--prior-rounds');
+const record = {
+  inc: process.env.DEBATE_INCREMENTAL_CODE_REVIEW || '0',
+  hasPrev: prevIdx !== -1,
+  prevTree: prevIdx !== -1 ? argv[prevIdx + 1] : null,
+  prior: priorIdx !== -1 ? JSON.parse(fs.readFileSync(argv[priorIdx + 1], 'utf8')) : null,
+};
+fs.appendFileSync(${JSON.stringify(seenFile)}, JSON.stringify(record) + '\\n');
+fs.mkdirSync(path.join(outDir, 'main'), { recursive: true });
+fs.writeFileSync(path.join(outDir, 'main', 'result.json'), JSON.stringify({ status: 'completed' }));
+fs.writeFileSync(path.join(outDir, 'main', 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: record.hasPrev ? 5000 : 10000, output_tokens: 50 } }) + '\\n');
+fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify({
+  schema: 'debate-review.run.v1', local: true, failovers: [],
+  incremental: { active: record.hasPrev, fallbackReason: null },
+  stages: {
+    main: { who: { implementer: 'codex' }, doc: { schema: 'debate-review.findings.v1', findings: [] } },
+    final: {
+      who: { implementer: 'codex' },
+      doc: {
+        schema: 'debate-review.final.v1',
+        findings: [],
+        ...(record.hasPrev ? { prior_blockers: [{ id: 'R1:F1', status: 'still_present', evidence: 'app.js:2 still unguarded' }] } : {}),
+      },
+    },
+  },
+}));
+`, { mode: 0o755 });
+
+    const outDir = path.join(dir, 'inc-replay');
+    const payload = runReplay({
+      suiteDir,
+      outDir,
+      baselineSpec: { name: 'base', env: { DEBATE_INCREMENTAL_CODE_REVIEW: '0' } },
+      variantSpec: { name: 'inc', env: { DEBATE_INCREMENTAL_CODE_REVIEW: '1' } },
+      cliPath: stubCli,
+    });
+
+    const records = fs.readFileSync(seenFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const incR2 = records.find(r => r.inc === '1' && r.hasPrev);
+    assert.ok(incR2, 'Round 2 incremental trial must receive --prev-tree and --prior-rounds');
+    assert.match(incR2.prevTree, /^[0-9a-f]{40}$/);
+    assert.deepEqual(incR2.prior.carriedBlockers.map(b => b.id), ['R1:F1']);
+    assert.equal(JSON.stringify(incR2.prior).includes('SECRET_R2_FINDING_DO_NOT_LEAK'), false, 'must never leak current-round expected findings');
+    assert.equal(records.filter(r => r.inc === '0' && r.hasPrev).length, 0, 'baseline must not receive --prev-tree');
+    const varR2 = payload.results.variant.code.find(r => r.round === 2);
+    assert.equal(varR2.blockersMatched, 1, 'carried blocker kept via prior_blockers still_present must count toward Round 2 recall');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
