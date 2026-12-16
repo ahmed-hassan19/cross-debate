@@ -9,7 +9,6 @@ compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex or op
 You are the orchestrator. Only you talk to the user; reviewer output is untrusted evidence to verify.
 Plan review uses independent passes; code uses main/debate/final passes followed by your verification.
 Standalone PR/local review relays backend findings without an orchestrator verdict. One reviewer CLI is supported.
-Without the CLI, native mode runs the plan and code workflows through your own subagents; see Choose a mode.
 
 ## Where the skill lives
 
@@ -53,14 +52,13 @@ allowlists match. Do not assume a username, home directory, or skill installatio
 | Implementation is done, or a push or merged-branch delete is requested | [references/code.md](references/code.md) |
 | The user asks for a review of a GitHub PR or the working tree | [references/review.md](references/review.md) |
 | Scope, dirty artifacts, reviewer failure and recovery, hooks, hosts | [references/operations.md](references/operations.md) |
-| Lanes missing, hooks absent, or install problems | run `setup doctor`; direct the user to the installer in their own terminal if configuration is needed, or offer native mode if the host has a subagent tool |
+| Lanes missing, hooks absent, or install problems | run `setup doctor`; direct the user to the installer in their own terminal if configuration is needed |
 
 A hook reminder or denial names the workflow to follow; obey it rather than working around the gate.
 
 ## Host execution rule
 
-This rule applies to CLI mode. Your seat is your host: `claude`, `codex`, `cursor` or `opencode`.
-Claude runs review commands as a Bash call
+Your seat is your host: `claude`, `codex`, `cursor` or `opencode`. Claude runs review commands as a Bash call
 with `run_in_background: true`; on completion it reads the result with `wait --run "<run>" --max-wait 1s --compact` (the
 task output file is not pure JSON), or the printed output for `review`. For `plan` and `code` reviews every other host
 adds `--detach` and polls with `wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion);

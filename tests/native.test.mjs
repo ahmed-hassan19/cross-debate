@@ -44,7 +44,7 @@ test('native snapshot captures the working tree without touching the index and q
     const env = { ...process.env, TMPDIR: root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
     const opts = { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] };
     const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], opts);
-    const bash = script => execFileSync('bash', ['-c', `set -e\n${script}`], { ...opts, cwd: repo });
+    const bash = script => execFileSync('bash', ['-c', `set -eo pipefail\n${script}`], { ...opts, cwd: repo });
     const write = (rel, text) => {
       fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
       fs.writeFileSync(path.join(repo, rel), text);
@@ -85,8 +85,11 @@ test('native snapshot captures the working tree without touching the index and q
       assert.equal(fs.existsSync(path.join(snapshot, rel)), false, `${rel} survived quarantine`);
     }
     assert.ok(fs.existsSync(path.join(snapshot, 'app.txt')));
-    git('worktree', 'remove', '--force', snapshot);
-    assert.equal(fs.existsSync(snapshot), false);
+    const cleanup = native.match(/`(rm -rf "\$\{snapshot%\/\*\}" && git worktree prune)`/)?.[1];
+    assert.ok(cleanup, 'native.md names the snapshot cleanup');
+    bash(`snapshot=${JSON.stringify(snapshot)}\n${cleanup}`);
+    assert.equal(fs.existsSync(path.dirname(snapshot)), false, 'the snapshot and its temporary index are removed');
+    assert.equal(git('worktree', 'list', '--porcelain').match(/^worktree /gm).length, 1, 'the snapshot worktree is pruned');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

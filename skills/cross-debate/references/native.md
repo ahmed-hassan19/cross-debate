@@ -50,20 +50,18 @@ GitHub posting, the advisory plan judge, rate-limit fallback lanes and `stats` a
 5. Follow steps 2 and 3 of [plan](plan.md) as written: verify every finding, rule on every contest, record missed
    issues, settle factual assumptions from the repository, and ask remaining decisions once as a numbered batch.
    Skip its judge command.
-6. Apply accepted changes and answers. Record the verdict in the shape of plan step 4 (`verdicts`,
-   `contest_rulings`, `assumptions`, `missed`, `no_further_review`) in a scratch file outside the repository.
+6. Apply accepted changes and answers. Keep each round's verdicts, contest rulings, assumption resolutions and
+   missed issues for later rounds and the handoff.
 7. Decide the next step:
    - Stop after round three, or when the plan text did not change.
    - Also stop when the combined rating is 8 or higher, neither seat reported a blocking finding, every applied change
      answers a non-blocking finding or a resolved assumption, and no missed issue changed the plan. Report those
      changes as unrated.
    - Otherwise review the revised plan in the next round.
-8. Later rounds set `{{HISTORY}}` to a JSON array with one object per earlier round: `round`, `findings`, `verdicts`,
-   `contests`, `contest_rulings`, `assumptions`, `resolutions` (your assumption resolutions), and `missed` (entries
-   that declared a change). For the previous round, findings you modified or discarded keep `id`, `where`, `claim`,
-   `evidence`, `severity` and `recommendation`; their verdicts keep `id`, `verdict`, `reason`, `evidence` and
-   `change`; contests and rulings keep their reasons and evidence. Every other entry keeps only `id` and `claim`,
-   `id`, `verdict` and `change`, or `id` and `stance`/`ruling`.
+8. Later rounds set `{{HISTORY}}` to a JSON array with one object per earlier round: its findings, your verdicts,
+   contests and contest rulings, assumptions with your resolutions, and missed issues that changed the plan. Give full
+   detail for the previous round's modified or discarded findings and their verdicts, contests and rulings, so
+   reviewers can contest them; elsewhere keep findings, verdicts, contests and rulings to their ID and claim or outcome.
 9. Finish by appending a section headed `## Implementation handoff (cross-debate, native mode)`: the outcome, applied
    changes, unresolved findings and contests, reversed findings, open decisions, whether the text changed after the
    last review, any reviewer failure, and the line `Native mode: no receipt or gate checked this review.` Then present
@@ -75,16 +73,17 @@ GitHub posting, the advisory plan judge, rate-limit fallback lanes and `stats` a
    before your change. The change is that base to the working tree, untracked files included. Native mode needs no
    candidate commit; do not commit, push or stash for the review, and never touch unrelated work.
 2. From the repository root, snapshot the working tree into a throwaway checkout without touching your index.
-   Shell state may not persist between tool calls, so keep the printed values for later steps:
+   Shell state may not persist between tool calls, so keep the printed values for later steps. Whenever the round ends
+   or stops early, remove the snapshot from the repository with `rm -rf "${snapshot%/*}" && git worktree prune`:
 
    ```sh
    base="<base-sha>"
-   snap_index="$(mktemp -d)/index"
-   GIT_INDEX_FILE="$snap_index" git read-tree HEAD
-   GIT_INDEX_FILE="$snap_index" git add -A
-   tree="$(GIT_INDEX_FILE="$snap_index" git write-tree)"
+   tmp="$(mktemp -d)"
+   GIT_INDEX_FILE="$tmp/index" git read-tree HEAD
+   GIT_INDEX_FILE="$tmp/index" git add -A
+   tree="$(GIT_INDEX_FILE="$tmp/index" git write-tree)"
    snap="$(git -c user.name=cross-debate -c user.email=cross-debate@localhost commit-tree "$tree" -p HEAD -m "cross-debate snapshot")"
-   snapshot="$(mktemp -d)/review"
+   snapshot="$tmp/review"
    git worktree add -q --detach "$snapshot" "$snap"
    mkdir "$snapshot/.debate-review"
    git -C "$snapshot" diff --no-ext-diff --no-textconv --no-color "$base...HEAD" > "$snapshot/.debate-review/diff.patch"
@@ -103,7 +102,7 @@ GitHub posting, the advisory plan judge, rate-limit fallback lanes and `stats` a
 
    ```sh
    (cd "$snapshot" && rm -rf .claude .codex .opencode opencode.json opencode.jsonc .mcp.json &&
-     git ls-files -z | grep -zEi '(^|/)(claude|claude\.local|agents|agents\.override)\.md$' | xargs -0 rm -f --)
+     git ls-files -z | { grep -zEi '(^|/)(claude|claude\.local|agents|agents\.override)\.md$' || true; } | xargs -0 rm -f --)
    ```
 
 6. Run the main pass. Fill [review-main.md](../assets/prompts/review-main.md):
@@ -131,17 +130,15 @@ GitHub posting, the advisory plan judge, rate-limit fallback lanes and `stats` a
    document, and `{{SCHEMA_FINAL}}` set to section 3. It must return every `F*` and `D*` once. Skip this pass, treating
    every finding as `agreed`, when neither seat reported anything, or when the debate confirmed every finding, added
    none, and every finding is non-blocking without a `suggestion`.
-9. Follow step 6 of [code](code.md): verify every finding whatever its final status, fix confirmed blockers with the
-   smallest complete change, leave non-blocking findings as advisories unless the user asks, and rerun the checks.
-   Remove the snapshot with `git worktree remove --force "$snapshot"`.
+9. Verify every finding whatever its final status, fix confirmed blockers with the smallest complete change, leave
+   non-blocking findings as advisories unless the user asks, and rerun the checks. Do not commit or amend.
 10. Decide the next step:
     - Stop after round three, or when nothing changed.
     - Also stop when every change fixes a non-blocking finding, every blocking finding was withdrawn in the final pass
       and you discarded it with evidence, no missed issue needed a change, and no change touches agent instructions.
-      Report those changes as unreviewed.
-    - Otherwise start the next round from step 2 on the amended working tree, with the same base. Code rounds send
+    - Otherwise start the next round from step 2 on the updated working tree, with the same base. Code rounds send
       no history to reviewers, as in CLI mode.
-11. Report with the three sections from step 8 of [code](code.md) (**Changed**, **Found**, **Blocked on me**). Name
-    the reviewer models, say `native mode` in **Found**, and never describe the result as a passed receipt. Unfixed
-    blockers after round three stay in **Found** and **Blocked on me**. Pushing or publishing still requires explicit
-    approval of the exact destination.
+11. Report in three sections: **Changed**, **Found** and **Blocked on me**. Name the reviewer models, say
+    `native mode` in **Found**, and never describe the result as a passed receipt. Report changes made after the last
+    review as unreviewed. Unfixed blockers stay in **Found** and **Blocked on me**. Pushing or publishing still
+    requires explicit approval of the exact destination.
