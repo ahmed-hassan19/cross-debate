@@ -1,8 +1,8 @@
 ---
 name: cross-debate
-description: Cross-agent debate review for coding plans and code. Cross-review final plans before they are presented, review a local candidate commit before completion with an explicit-approval push gate, and run two-model reviews of GitHub PRs or working trees. Automatic in Git repositories by default; anywhere on explicit request.
+description: Cross-agent debate review for coding plans and code. Cross-review final plans before they are presented, review a local candidate commit before completion with an explicit-approval push gate, and run two-model reviews of GitHub PRs or working trees. Automatic in Git repositories by default; anywhere on explicit request. Native mode runs the plan and code reviews through the host's own subagents when the reviewer CLIs are not set up.
 license: MIT
-compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex or opencode); gh for PR review and branch-delete approval. Claude Code and Codex are fully gated; Cursor and OpenCode get the Git gate only (experimental).
+compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex or opencode); gh for PR review and branch-delete approval. Claude Code and Codex are fully gated; Cursor and OpenCode get the Git gate only (experimental). Native mode needs only Git and a host subagent tool that can run a chosen model, and is never gated.
 ---
 # cross-debate
 
@@ -19,6 +19,15 @@ catalog shows (keep a symlinked catalog path as it is). Every command runs throu
 
 Replace placeholders with actual values and quote the literal absolute entrypoint path so native permission
 allowlists match. Do not assume a username, home directory, or skill installation root.
+
+## Choose a mode
+
+- **CLI mode** runs every workflow through `debate.mjs`, with receipts, validation and hook gates. It is the default
+  and the only mode the hooks accept. The rest of this file and every reference except native.md describe it.
+- **Native mode** runs the plan and code workflows through the host's own subagent tool, with the same briefs and
+  contracts but no receipt, gate or validation. Use it only on explicit request, or when the user accepts it after
+  CLI mode cannot run (no Node, no reviewer CLI, missing lanes). Never use it where cross-debate hooks are active.
+  Read [references/native.md](references/native.md).
 
 ## Scope
 
@@ -38,6 +47,7 @@ allowlists match. Do not assume a username, home directory, or skill installatio
 
 | Situation | Read |
 |---|---|
+| Native mode was requested or accepted (plan or code) | [references/native.md](references/native.md) |
 | A final plan is ready (plan mode, or a plan the user asked to cross-review) | [references/plan.md](references/plan.md) |
 | Implementation is done, or a push or merged-branch delete is requested | [references/code.md](references/code.md) |
 | The user asks for a review of a GitHub PR or the working tree | [references/review.md](references/review.md) |
