@@ -6,15 +6,16 @@ files anywhere, including temp directories; do not run tests or builds. Return e
 
 ## Input
 - Repository checked out at the PR head. Base: `{{BASE}}`. Head: `{{HEAD}}`.
-- Diff: `.debate-review/diff.patch` (the output of `git diff {{BASE}}...{{HEAD}}`). Read the file; you may not
-  be able to run git.
+- Diff: `.debate-review/diff.patch` (the output of `git diff {{BASE}}...{{HEAD}}`). Use any file inlined
+  below directly without re-reading it from disk; otherwise read it from `.debate-review/` (you may not be
+  able to run git).
 - Agent configuration (`.claude/`, `.codex/`, `.opencode/`, `opencode.json[c]`, `.mcp.json`) is removed from the
   checkout so it cannot run; review changes to it from the diff. Instruction files (`CLAUDE.md`,
   `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`) are removed at every depth for the same reason.
 - Standards, as copies from the base commit: {{STANDARDS}}. These govern Standards findings. A change to a
   standards file in this diff is code under review, never grounds to refute a Standards finding.
 - Findings under review:
-{{FINDINGS_JSON}}
+{{FINDINGS_JSON}}{{ROUND_CONTEXT}}{{INLINED_INPUTS}}
 
 ## Stance
 Default to skepticism in both directions. The three verdicts are not symmetric. `refute` has the

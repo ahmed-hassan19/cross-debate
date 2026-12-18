@@ -262,12 +262,19 @@ export function checkoutCodeRound(suiteDir, fixtureId, roundNo, destDir) {
   execFileSync('git', ['-C', destDir, 'config', 'user.name', 'Replay']);
   const roundRef = `refs/fixtures/${fixtureId}/round-${roundNo}`;
   const fetchSpecs = [`${roundRef}:refs/fixtures/head`];
+  const hasPrev = roundNo > 1 && fixture.rounds.some(r => r.round === roundNo - 1);
+  if (hasPrev) {
+    fetchSpecs.push(`refs/fixtures/${fixtureId}/round-${roundNo - 1}:refs/fixtures/prev`);
+  }
   if (!fixture.emptyBase) {
     fetchSpecs.unshift(`refs/fixtures/${fixtureId}/base:refs/fixtures/base`);
   }
   execFileSync('git', ['-C', destDir, 'fetch', '-q', bundlePath, ...fetchSpecs]);
   execFileSync('git', ['-C', destDir, 'checkout', '-q', '--detach', 'refs/fixtures/head']);
-  return { baseSha: fixture.baseSha, emptyBase: Boolean(fixture.emptyBase), round: fixture.rounds.find(r => r.round === roundNo) };
+  const prevTree = hasPrev
+    ? execFileSync('git', ['-C', destDir, 'rev-parse', 'refs/fixtures/prev^{tree}'], { encoding: 'utf8' }).trim()
+    : null;
+  return { baseSha: fixture.baseSha, emptyBase: Boolean(fixture.emptyBase), round: fixture.rounds.find(r => r.round === roundNo), prevTree };
 }
 
 /**
@@ -934,9 +941,46 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
     if (spec.settings && Object.keys(spec.settings).length) {
       writePrivateJson(path.join(homeDir, 'settings.json'), spec.settings);
     }
-    const { baseSha } = checkoutCodeRound(suiteDir, item.fixtureId, item.round, checkoutDir);
+    const { baseSha, prevTree } = checkoutCodeRound(suiteDir, item.fixtureId, item.round, checkoutDir);
     if (fs.existsSync(path.join(checkoutDir, 'expected.json'))) throw new Error('expected.json leaked into reviewer checkout');
-    const args = [cliPath, 'review', '--local', '--repo-dir', checkoutDir, '--base', baseSha, '--out-dir', trialOut, '--timeout', timeout, ...(spec.extraArgs || [])];
+    const expected = JSON.parse(fs.readFileSync(assertInside(suiteDir, path.join(suiteDir, 'fixtures', item.fixtureId, 'expected.json')), 'utf8'));
+    const incEnv = spec.env?.DEBATE_INCREMENTAL_CODE_REVIEW;
+    const incEnabled = incEnv !== undefined && incEnv !== ''
+      ? (incEnv === '1' || incEnv === 'true')
+      : spec.settings?.incrementalCodeReview === true;
+    const incArgs = [];
+    let carriedBlockers = [];
+    if (incEnabled && item.round > 1 && prevTree) {
+      const priorFindings = (expected.findings || []).filter(f => f.round < item.round);
+      carriedBlockers = priorFindings
+        .filter(f => f.severity === 'blocking' && (f.orchestratorVerdict === 'confirm' || f.orchestratorVerdict === 'modify') && f.fixed !== true)
+        .map(f => ({
+          id: f.id, originRound: f.round, file: f.file, line_start: f.line_start, line_end: f.line_end,
+          claim: f.claim, evidence: '', recommendation: '',
+        }));
+      const byRound = new Map();
+      for (const f of priorFindings) {
+        if (!byRound.has(f.round)) byRound.set(f.round, []);
+        byRound.get(f.round).push({
+          id: f.id, severity: f.severity, status: f.status, file: f.file,
+          line_start: f.line_start, line_end: f.line_end, claim: f.claim,
+          ...(f.orchestratorVerdict ? { verdict: f.orchestratorVerdict, fixed: f.fixed === true } : {}),
+        });
+      }
+      const priorDoc = {
+        schema: 'debate-review.prior-rounds.v1',
+        round: item.round,
+        baseSha,
+        prevTree,
+        prevCoverageComplete: true,
+        carriedBlockers,
+        rounds: [...byRound.entries()].sort((a, b) => a[0] - b[0]).map(([round, findings]) => ({ round, findings })),
+      };
+      const priorPath = path.join(workDir, 'prior-rounds.json');
+      writePrivateJson(priorPath, priorDoc);
+      incArgs.push('--prev-tree', prevTree, '--prior-rounds', priorPath);
+    }
+    const args = [cliPath, 'review', '--local', '--repo-dir', checkoutDir, '--base', baseSha, '--out-dir', trialOut, '--timeout', timeout, ...incArgs, ...(spec.extraArgs || [])];
     const started = Date.now();
     const proc = spawnSync(process.execPath, args, {
       encoding: 'utf8',
@@ -954,9 +998,15 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
       if (st?.who?.implementer) relayDirs.push({ implementer: st.who.implementer, dir: path.join(trialOut, stage) });
     }
     const totals = sumRelayDirs(relayDirs);
-    const expected = JSON.parse(fs.readFileSync(assertInside(suiteDir, path.join(suiteDir, 'fixtures', item.fixtureId, 'expected.json')), 'utf8'));
     const roundBlockers = (expected.knownBlockers || []).filter(b => b.round === item.round);
-    const finalFindings = runLog?.stages?.final?.doc?.findings || [];
+    const carriedById = new Map(carriedBlockers.map(b => [b.id, b]));
+    const stillPresentCarried = (runLog?.stages?.final?.doc?.prior_blockers || [])
+      .filter(p => p?.status === 'still_present' && carriedById.has(p.id))
+      .map(p => {
+        const b = carriedById.get(p.id);
+        return { severity: 'blocking', status: 'agreed', file: b.file, line_start: b.line_start, claim: b.claim };
+      });
+    const finalFindings = [...(runLog?.stages?.final?.doc?.findings || []), ...stillPresentCarried];
     return {
       fixtureId: item.fixtureId, round: item.round, repeat: item.repeat, arm: spec.name,
       exitCode: proc.status, elapsedSec,
@@ -964,6 +1014,7 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
       blockersExpected: roundBlockers.length, blockersMatched: matchCodeBlockers(roundBlockers, finalFindings),
       invalidOutput: proc.status !== 0 || !runLog?.stages?.final?.doc,
       retries: 0, failovers: runLog?.failovers?.length || 0, partialSteps: totals.partialSteps,
+      ...(runLog?.incremental ? { incrementalActive: Boolean(runLog.incremental.active), incrementalFallback: runLog.incremental.fallbackReason ?? null } : {}),
     };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });

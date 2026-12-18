@@ -3,9 +3,21 @@ import fs from 'node:fs';
 const root = new URL('../../', import.meta.url);
 let schemaSections;
 const roles = {
-  main: { template: 'review-main.md', section: 1, schema: 'SCHEMA_FINDINGS', fields: ['BASE', 'HEAD', 'PR_TITLE', 'PR_BODY', 'SPEC', 'STANDARDS'] },
-  debate: { template: 'review-debate.md', section: 2, schema: 'SCHEMA_DEBATE', fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON'] },
-  final: { template: 'review-rebuttal.md', section: 3, schema: 'SCHEMA_FINAL', fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON', 'DEBATE_JSON'] },
+  main: {
+    template: 'review-main.md', section: 1, schema: 'SCHEMA_FINDINGS',
+    fields: ['BASE', 'HEAD', 'PR_TITLE', 'PR_BODY', 'SPEC', 'STANDARDS'],
+    optionalFields: ['ROUND_CONTEXT', 'INLINED_INPUTS'],
+  },
+  debate: {
+    template: 'review-debate.md', section: 2, schema: 'SCHEMA_DEBATE',
+    fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON'],
+    optionalFields: ['ROUND_CONTEXT', 'INLINED_INPUTS'],
+  },
+  final: {
+    template: 'review-rebuttal.md', section: 3, schema: 'SCHEMA_FINAL',
+    fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON', 'DEBATE_JSON'],
+    optionalFields: ['ROUND_CONTEXT', 'INLINED_INPUTS'],
+  },
 };
 
 /** Keep each role's input limited to its template contract, including on future template edits. */
@@ -17,6 +29,10 @@ export function buildBrief(role, input) {
   for (const field of contract.fields) {
     if (input[field] === undefined) throw new Error(`${role} brief missing ${field}`);
     values[field] = input[field];
+  }
+  for (const field of contract.optionalFields || []) {
+    const val = input[field];
+    values[field] = typeof val === 'string' && val.trim().length > 0 ? `\n\n${val.trim()}` : '';
   }
   const template = fs.readFileSync(new URL(`assets/prompts/${contract.template}`, root), 'utf8');
   return template.replace(/\{\{([A-Z_]+)\}\}/g, (_, field) => {

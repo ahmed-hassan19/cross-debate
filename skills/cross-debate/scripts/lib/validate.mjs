@@ -5,6 +5,7 @@ const SEVERITIES = new Set(['blocking', 'non-blocking']);
 const AXES = new Set(['correctness', 'security', 'spec', 'standards', 'tests', 'docs', 'efficiency']);
 const VERDICTS = new Set(['confirm', 'refute', 'downgrade']);
 const STATUSES = new Set(['agreed', 'contested', 'withdrawn']);
+const PRIOR_BLOCKER_STATUSES = new Set(['still_present', 'fixed', 'not_applicable']);
 
 function problem(role, message) {
   return new Error(`${role}: ${message}`);
@@ -46,13 +47,47 @@ function checkUniqueIds(role, list, label) {
   }
 }
 
+function validatePriorBlockers(role, doc, priorBlockerIds = []) {
+  const expected = new Set(priorBlockerIds);
+  if (expected.size === 0) {
+    if (doc.prior_blockers === undefined) return;
+    if (!Array.isArray(doc.prior_blockers)) throw problem(role, 'prior_blockers must be an array');
+    for (const item of doc.prior_blockers) {
+      throw problem(role, `prior_blockers references unknown prior blocker ${item?.id ?? '(missing id)'}`);
+    }
+    return;
+  }
+  if (!Array.isArray(doc.prior_blockers)) {
+    throw problem(role, `prior_blockers must be an array covering ${[...expected].join(', ')}`);
+  }
+  const seen = new Set();
+  doc.prior_blockers.forEach((item, i) => {
+    const where = `prior_blockers[${i}]`;
+    if (!item || typeof item !== 'object') throw problem(role, `${where} is not an object`);
+    if (typeof item.id !== 'string' || item.id.length === 0) throw problem(role, `${where} has no id`);
+    if (!expected.has(item.id)) throw problem(role, `${where} references unknown prior blocker ${item.id}`);
+    if (seen.has(item.id)) throw problem(role, `duplicate prior_blockers id ${item.id}`);
+    seen.add(item.id);
+    if (!PRIOR_BLOCKER_STATUSES.has(item.status)) {
+      throw problem(role, `${where} (${item.id}) status must be still_present|fixed|not_applicable`);
+    }
+    if (typeof item.evidence !== 'string' || item.evidence.trim().length === 0) {
+      throw problem(role, `${where} (${item.id}) requires non-empty evidence`);
+    }
+  });
+  for (const id of expected) {
+    if (!seen.has(id)) throw problem(role, `prior blocker ${id} has no disposition in prior_blockers`);
+  }
+}
+
 /** debate-review.findings.v1 */
-export function validateFindings(doc, role = 'main') {
+export function validateFindings(doc, role = 'main', { priorBlockerIds = [] } = {}) {
   if (!doc || doc.schema !== 'debate-review.findings.v1') throw problem(role, 'expected schema debate-review.findings.v1');
   if (!['approve', 'needs-attention'].includes(doc.verdict)) throw problem(role, 'verdict must be approve|needs-attention');
   if (!Array.isArray(doc.findings)) throw problem(role, 'findings must be an array');
   doc.findings.forEach((f, i) => checkFinding(role, f, i, { idPrefix: 'F', needStatus: false }));
   checkUniqueIds(role, doc.findings, 'finding');
+  validatePriorBlockers(role, doc, priorBlockerIds);
   return doc;
 }
 
@@ -60,7 +95,7 @@ export function validateFindings(doc, role = 'main') {
  * debate-review.debate.v1. checked against the findings it answers.
  * Every finding needs an explicit verdict; silence is not independent confirmation.
  */
-export function validateDebate(doc, findings, role = 'debate') {
+export function validateDebate(doc, findings, role = 'debate', { priorBlockerIds = [] } = {}) {
   if (!doc || doc.schema !== 'debate-review.debate.v1') throw problem(role, 'expected schema debate-review.debate.v1');
   if (!Array.isArray(doc.verdicts)) throw problem(role, 'verdicts must be an array');
   if (doc.new_findings === undefined) doc.new_findings = [];
@@ -81,11 +116,12 @@ export function validateDebate(doc, findings, role = 'debate') {
 
   doc.new_findings.forEach((f, i) => checkFinding(role, f, i, { idPrefix: 'D', needStatus: false }));
   checkUniqueIds(role, doc.new_findings, 'new finding');
+  validatePriorBlockers(role, doc, priorBlockerIds);
   return doc;
 }
 
 /** debate-review.final.v1. every F* and D* must come back with a status; nothing may appear from nowhere. */
-export function validateFinal(doc, findings, debate, role = 'final') {
+export function validateFinal(doc, findings, debate, role = 'final', { priorBlockerIds = [] } = {}) {
   if (!doc || doc.schema !== 'debate-review.final.v1') throw problem(role, 'expected schema debate-review.final.v1');
   if (!Array.isArray(doc.findings)) throw problem(role, 'findings must be an array');
 
@@ -102,5 +138,6 @@ export function validateFinal(doc, findings, debate, role = 'final') {
       throw problem(role, `${f.id}: a D* finding cannot be contested, only agreed or withdrawn`);
     }
   }
+  validatePriorBlockers(role, doc, priorBlockerIds);
   return doc;
 }

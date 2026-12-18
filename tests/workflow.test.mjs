@@ -2562,7 +2562,14 @@ test('blocked finish keeps ownership and receipts, requires an amended tree to r
   const amended = amendAll(repo);
   assert.equal(gitc(repo, 'rev-parse', 'HEAD^'), blocked.baseSha);
   assert.equal(cli('code', ['finish', '--run', runId]).json.repeated, true);
-  const clean = review(runId, 'backend-clean.json');
+  const cleanFixture = path.join(SCRATCH, 'backend-clean-fixed-r1f1.json');
+  const cleanDoc = JSON.parse(fs.readFileSync(path.join(FIX, 'backend-clean.json'), 'utf8'));
+  const resolved = [{ id: 'R1:F1', status: 'fixed', evidence: 'app.py:2 guards empty list' }];
+  cleanDoc.stages.main.doc.prior_blockers = resolved;
+  cleanDoc.stages.debate.doc.prior_blockers = resolved;
+  cleanDoc.stages.final = { shortCircuited: true, seconds: 0, doc: { schema: 'debate-review.final.v1', head: 'HEAD', summary: 'Looks fine.', findings: [], prior_blockers: resolved } };
+  fs.writeFileSync(cleanFixture, JSON.stringify(cleanDoc));
+  const clean = cli('code', ['review', '--run', runId], { cli: fakeCli, env: { TEST_RUN_FILE: path.join(common.runDir(HOME, runId), 'run.json'), TEST_BACKEND_FIXTURE: cleanFixture } });
   assert.equal(clean.status, 0, clean.stderr);
   assert.equal(clean.json.round, 2);
   assert.equal(clean.json.runStatus, 'awaiting_verdict');
@@ -3116,7 +3123,7 @@ test('code backend results: malformed output, base/snapshot mismatch, non-zero e
   assert.throws(() => code.startCodeRound(HOME, third.runId, {}), /already used 3 rounds|is stopped/);
   const fin3 = cli('code', ['finish', '--run', third.runId]).json;
   assert.equal(fin3.outcome, 'exhausted_with_blockers');
-  assert.deepEqual(fin3.unresolvedFindings, ['R3:F1']);
+  assert.deepEqual(fin3.unresolvedFindings, ['R1:F1', 'R2:F1', 'R3:F1']);
   assert.equal(common.loadRun(HOME, third.runId).status, 'finished');
   assert.equal(cli('code', ['review', '--run', third.runId]).status, 2);
   assert.equal(cli('code', ['waive', '--run', third.runId, '--reason', 'user approved: waive exhausted blockers']).json.outcome, 'waived');
