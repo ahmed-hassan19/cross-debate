@@ -84,6 +84,7 @@ test('readSettings validates incrementalCodeReview boolean, setup lanes preserve
   const home = makeTmp('debate-inc-settings-');
   const prevHome = process.env.DEBATE_HOME;
   const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevPath = process.env.PATH;
   try {
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), false);
 
@@ -105,18 +106,23 @@ test('readSettings validates incrementalCodeReview boolean, setup lanes preserve
     // setup lanes preserves incrementalCodeReview when updating settings.json
     fs.writeFileSync(common.settingsPath(home), JSON.stringify({ incrementalCodeReview: true }));
     const xdg = path.join(home, 'xdg');
+    const binDir = path.join(home, 'bin');
     const pluginFile = path.join(home, 'keep.js');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     fs.writeFileSync(pluginFile, 'export default {};\n');
     fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
     fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: {} }));
     process.env.DEBATE_HOME = home;
     process.env.XDG_CONFIG_HOME = xdg;
+    process.env.PATH = `${binDir}:${prevPath || ''}`;
     await lanesCommand({ opencodeKeepPlugin: [pluginFile], write: true }, () => 'y');
     assert.equal(common.readSettings(home).incrementalCodeReview, true);
     assert.deepEqual(common.readSettings(home).opencodeKeepPlugins, [pluginFile]);
   } finally {
     if (prevHome === undefined) delete process.env.DEBATE_HOME; else process.env.DEBATE_HOME = prevHome;
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+    if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
