@@ -30,6 +30,7 @@ export const LOCK_STALE_MS = 60_000;
 export const LOCK_MAX_AGE_MS = 10 * 60_000;
 export const PLAN_LANES = { main: 'plan-main', debate: 'plan-debate' };
 export const CODE_REVIEW_LANES = ['review-main', 'review-debate'];
+export const OPTIONAL_CODE_FINAL_LANE = 'review-final';
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 export const LANE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;

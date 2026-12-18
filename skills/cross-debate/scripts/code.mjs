@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, CODE_REVIEW_LANES, SHA_RE, usage, nowIso, log, printJson, newEventId,
+  RUN_SCHEMA, MAX_ROUNDS, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, SHA_RE, usage, nowIso, log, printJson, newEventId,
   debateHome, ensureHome, requireWritableHome, readJsonIfExists, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, loadLedger, updateLedger, auditEvent, validateSeat, sessionIdFor, sessionKey, ownsCandidate, validateSessionId, validateRunId,
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
@@ -38,7 +38,7 @@ Usage:
   begin --cwd <dir> --seat <seat> --session <id> [--base <commit>]
   begin --cwd <dir> --seat <seat> --session <id> --adopt [--base <commit>] --reason <unpublished-evidence>
   review --run <id> [--detach] [--timeout 30m] [--retry]
-  resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--main-lane <lane>] [--debate-lane <lane>] [--detach]
+  resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--main-lane <lane>] [--debate-lane <lane>] [--final-lane <lane>] [--detach]
   wait --run <id> [--max-wait 180s] [--compact]
   verdict --run <id> --round <n> --verdicts <file>
   finish --run <id> [--self-review <report> --reason "user authorized: <quote>"]
@@ -377,6 +377,12 @@ function beginCommand(flags) {
   return 0;
 }
 
+function effectiveFinalLane(run, config) {
+  if (run.laneOverrides?.final) return run.laneOverrides.final;
+  if (run.laneOverrides?.main && run.laneOverrides.main !== 'review-main') return null;
+  return config?.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? OPTIONAL_CODE_FINAL_LANE : null;
+}
+
 // ---------- preflight ----------
 
 export function codePreflight(home, run, { skipLanes = false } = {}) {
@@ -423,6 +429,13 @@ export function codePreflight(home, run, { skipLanes = false } = {}) {
       try {
         const selected = resolveReviewOverride(root, chosen, { globalOnly: true, config });
         resolveFallbackChain(root, chosen, { config, settings, primaryImplementer: selected.reviewer.implementer });
+      } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
+    }
+    const finalLane = effectiveFinalLane(run, config);
+    if (finalLane) {
+      try {
+        const selected = resolveReviewOverride(root, finalLane, { globalOnly: true, config });
+        resolveFallbackChain(root, finalLane, { config, settings, primaryImplementer: selected.reviewer.implementer });
       } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     }
   }
@@ -473,9 +486,15 @@ export function startCodeAttempt(home, runId, { retry = false, resume = null, pi
       throw usage(`run ${runId} is ${run.status}`);
     }
     const attemptNo = round.attempts.length + 1;
-    const lanes = loadLaneConfig(run.cwd).lanes;
-    const reviewers = Object.fromEntries(['main', 'debate'].map(stage => {
-      const lane = run.laneOverrides?.[stage] || `review-${stage}`;
+    const config = loadLaneConfig(run.cwd);
+    const lanes = config.lanes;
+    const finalLane = effectiveFinalLane(run, config);
+    const stageLanes = [
+      ['main', run.laneOverrides?.main || 'review-main'],
+      ['debate', run.laneOverrides?.debate || 'review-debate'],
+      ...(finalLane ? [['final', finalLane]] : []),
+    ];
+    const reviewers = Object.fromEntries(stageLanes.map(([stage, lane]) => {
       const entry = lanes[lane];
       return [stage, { lane, implementer: entry?.implementer ?? null, model: entry?.model ?? entry?.dials?.model ?? null }];
     }));
@@ -551,7 +570,7 @@ function agentRecordFromDir(stage, dir, role, secondsFallback, { supersededByFai
 }
 function agentsFromBackend(backendDir, backendRun, attempt) {
   const who = (backendRun && backendRun.who) || attempt.reviewers || {};
-  const stages = [['main', 'main'], ['debate', 'debate'], ['final', 'main']];
+  const stages = [['main', 'main'], ['debate', 'debate'], ['final', who.final ? 'final' : 'main']];
   const agents = [];
   for (const [stage, roleKey] of stages) {
     const stageLog = backendRun?.stages?.[stage];
@@ -624,7 +643,8 @@ export function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const attemptDir = path.join(runDir(home, runId), attempt.dir);
   const backendDir = path.join(attemptDir, 'backend');
   try {
-    const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', '--global-lanes-only', '--out-dir', backendDir, '--timeout', run.timeout];
+    const finalLane = effectiveFinalLane(run, loadLaneConfig(run.code.worktreeRoot));
+    const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', ...(finalLane ? ['--final-lane', finalLane] : []), '--global-lanes-only', '--out-dir', backendDir, '--timeout', run.timeout];
     if (roundNo >= 2) {
       const incEnabled = incrementalCodeReviewEnabled(home);
       const carried = carriedBlockersForRound(run, roundNo);
@@ -658,7 +678,7 @@ export function waitForCodeRun(home, runId, maxWaitMs) {
 }
 
 function reviewCommand(flags) {
-  if ((flags.mainLane || flags.debateLane) && !flags.resume) throw usage('lane overrides require a user-authorized resume');
+  if ((flags.mainLane !== undefined || flags.debateLane !== undefined || flags.finalLane !== undefined) && !flags.resume) throw usage('lane overrides require a user-authorized resume');
   const home = debateHome();
   requireWritableHome(home);
   const run = loadRun(home, validateRunId(flags.run));
@@ -666,8 +686,18 @@ function reviewCommand(flags) {
   if (flags.resume) {
     validateResume(run, flags, home);
     flags.overrides = {};
-    if (flags.mainLane) flags.overrides.main = flags.mainLane;
-    if (flags.debateLane) flags.overrides.debate = flags.debateLane;
+    if (flags.mainLane !== undefined) {
+      if (!flags.mainLane.trim()) throw usage('--main-lane requires a lane name');
+      flags.overrides.main = flags.mainLane;
+    }
+    if (flags.debateLane !== undefined) {
+      if (!flags.debateLane.trim()) throw usage('--debate-lane requires a lane name');
+      flags.overrides.debate = flags.debateLane;
+    }
+    if (flags.finalLane !== undefined) {
+      if (!flags.finalLane.trim()) throw usage('--final-lane requires a lane name');
+      flags.overrides.final = flags.finalLane;
+    }
     run.laneOverrides = { ...run.laneOverrides, ...flags.overrides };
   }
   if (flags.timeout) { if (!parseDuration(flags.timeout)) throw usage('--timeout must be a duration like 30m'); updateRun(home, run.runId, (r) => { r.timeout = flags.timeout; return r; }); }
@@ -1123,7 +1153,7 @@ export function main(argv) {
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
     booleans: ['adopt', 'detach', 'retry', 'json', 'compact'],
-    values: ['cwd', 'seat', 'session', 'base', 'reason', 'run', 'timeout', 'maxWait', 'round', 'verdicts', 'remote', 'ref', 'kind', 'since', 'attempt', 'mainLane', 'debateLane', 'selfReview', 'pr', 'hookSession'],
+    values: ['cwd', 'seat', 'session', 'base', 'reason', 'run', 'timeout', 'maxWait', 'round', 'verdicts', 'remote', 'ref', 'kind', 'since', 'attempt', 'mainLane', 'debateLane', 'finalLane', 'selfReview', 'pr', 'hookSession'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
   if (flags.compact && cmd !== 'wait') throw usage('--compact requires code wait');

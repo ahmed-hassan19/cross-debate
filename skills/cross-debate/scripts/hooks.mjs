@@ -271,7 +271,7 @@ function matchingReviewBackgroundTask(backgroundTasks, runId, home) {
     try {
       const schema = action === 'review'
         ? { booleans: ['detach', 'retry'], values: ['run', 'timeout'] }
-        : { booleans: ['detach'], values: ['run', 'timeout', 'seat', 'session', 'reason', 'mainLane', 'debateLane'] };
+        : { booleans: ['detach'], values: ['run', 'timeout', 'seat', 'session', 'reason', 'mainLane', 'debateLane', 'finalLane'] };
       parsed = parseArgs(argv.slice(4), schema);
     } catch { continue; }
     if (parsed.positional.length || parsed.flags.help || parsed.flags.detach || parsed.flags.run !== runId) continue;
