@@ -1138,6 +1138,79 @@ export function isolationHint(result) {
   if (!/provider\.no-route|model unavailable/i.test(`${result.error ?? ''}\n${result.finalMessage ?? ''}\n${events}`)) return null;
   return `the isolated OpenCode reviewer cannot reach its model; if a plugin defines its provider, keep it: in your terminal, ${cliCommand('setup lanes --opencode-keep-plugin <path> --write')}, then check with setup doctor`;
 }
+/** Resolve Codex user-instruction isolation toggle: DEBATE_CODEX_ISOLATE env (default true). */
+export function codexIsolationEnabled(env = process.env) {
+  const raw = env?.DEBATE_CODEX_ISOLATE;
+  if (raw === undefined || raw === '') return true;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  throw new Error(`DEBATE_CODEX_ISOLATE must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
+}
+const CODEX_AUTH_ALLOWLIST = ['auth.json', 'auth.json.lock', 'auth.lock'];
+const CODEX_RESUME_ALLOWLIST = ['sessions', 'session_index.jsonl'];
+function linkCodexEntry(src, dest) {
+  let st;
+  try { st = fs.statSync(src); } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw err;
+  }
+  const isDir = st.isDirectory();
+  try {
+    fs.symlinkSync(src, dest, isDir ? 'junction' : 'file');
+  } catch (err) {
+    if (process.platform === 'win32' && !isDir && (err?.code === 'EPERM' || err?.code === 'EACCES')) {
+      try { fs.copyFileSync(src, dest); } catch (copyErr) {
+        if (copyErr?.code === 'ENOENT') return;
+        throw copyErr;
+      }
+      return;
+    }
+    throw err;
+  }
+}
+/**
+ * Isolate Codex from ~/.codex/AGENTS.md, skills/, plugins/, hooks.json, and ~/.agents/skills/* using a private
+ * mode-0700 fake HOME + CODEX_HOME that links only allowlisted auth files (and session files when resuming).
+ * Never mutates caller env or real user config; callers must invoke cleanup() after the child exits.
+ */
+export function prepareCodexIsolation({ implementer, extraArgs = [], env = process.env } = {}) {
+  const baseEnv = { ...env };
+  const noop = () => {};
+  if (implementer !== 'codex' || !codexIsolationEnabled(baseEnv)) {
+    return { env: baseEnv, cleanup: noop };
+  }
+  const realHome = baseEnv.HOME || baseEnv.USERPROFILE || os.homedir();
+  const realCodexHome = baseEnv.CODEX_HOME
+    ? path.resolve(baseEnv.CODEX_HOME)
+    : (realHome ? path.join(path.resolve(realHome), '.codex') : null);
+  const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-codex-iso-'));
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { fs.rmSync(isoRoot, { recursive: true, force: true }); } catch { /* Best-effort temp cleanup. */ }
+  };
+  try {
+    fs.chmodSync(isoRoot, 0o700);
+    const fakeHome = path.join(isoRoot, 'home');
+    const codexHome = path.join(isoRoot, 'codex');
+    fs.mkdirSync(fakeHome, { mode: 0o700 });
+    fs.chmodSync(fakeHome, 0o700);
+    fs.mkdirSync(codexHome, { mode: 0o700 });
+    fs.chmodSync(codexHome, 0o700);
+    if (realCodexHome && fs.existsSync(realCodexHome)) {
+      const resuming = Array.isArray(extraArgs) && extraArgs.some(a => a === '--session' || a === '--resume-last' || (typeof a === 'string' && a.startsWith('--session=')));
+      const names = resuming ? [...CODEX_AUTH_ALLOWLIST, ...CODEX_RESUME_ALLOWLIST] : CODEX_AUTH_ALLOWLIST;
+      for (const name of names) linkCodexEntry(path.join(realCodexHome, name), path.join(codexHome, name));
+    }
+    const isolatedEnv = { ...baseEnv, HOME: fakeHome, CODEX_HOME: codexHome };
+    if (process.platform === 'win32' || baseEnv.USERPROFILE !== undefined) isolatedEnv.USERPROFILE = fakeHome;
+    return { env: isolatedEnv, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
 // Dials are passed resolved, never --lane: the relay would resolve the lane again with its own rules
 // (lane.mjs refuses a shared lane an agents fleet overrides) and could disagree with this preflight.
 export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [], relay = findScript(`${implementer}-delegate`, 'relay.mjs') }) {
@@ -1146,19 +1219,35 @@ export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout,
 /** Run one relay read-only. Returns { result, seconds, exitCode } where result is result.json or null. */
 export function runRelay(options) {
   const started = Date.now();
-  const proc = spawnSync(process.execPath, relayArgs(options), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(options.env) });
+  const args = relayArgs(options);
+  const iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env) });
+  let proc;
+  try {
+    proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: iso.env });
+  } finally {
+    iso.cleanup();
+  }
   const seconds = Math.round((Date.now() - started) / 1000);
   const result = readJsonIfExists(path.join(options.outDir, 'result.json'));
   return { exitCode: proc.status, signal: proc.signal, stderrTail: String(proc.stderr || '').split('\n').slice(-20).join('\n'), result, seconds };
 }
 export function runRelayAsync(options) {
   const started = Date.now();
-  return new Promise(resolve => {
-    const child = execFile(process.execPath, relayArgs(options), { maxBuffer: 64 * 1024 * 1024, env: childEnv(options.env) }, (error, stdout, stderr) => {
-      resolve({ exitCode: error ? (Number.isInteger(error.code) ? error.code : 1) : 0,
-        stderrTail: (stderr || '').split('\n').slice(-20).join('\n'), seconds: Math.round((Date.now() - started) / 1000) });
-    });
-    child.stdin.end();
+  return new Promise((resolve, reject) => {
+    let iso = null;
+    try {
+      const args = relayArgs(options);
+      iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env) });
+      const child = execFile(process.execPath, args, { maxBuffer: 64 * 1024 * 1024, env: iso.env }, (error, stdout, stderr) => {
+        iso.cleanup();
+        resolve({ exitCode: error ? (Number.isInteger(error.code) ? error.code : 1) : 0,
+          stderrTail: (stderr || '').split('\n').slice(-20).join('\n'), seconds: Math.round((Date.now() - started) / 1000) });
+      });
+      child.stdin.end();
+    } catch (err) {
+      iso?.cleanup();
+      reject(err);
+    }
   });
 }
 export function spawnDetached(script, args, logPath, env) {

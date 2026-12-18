@@ -5,7 +5,7 @@ import path from 'node:path';
 import { log } from './shell.mjs';
 import {
   findScript, loadLaneConfig, readSettings, debateHome, nowIso, relaySupportsReadOnly,
-  childEnv, cliCommand, laneDials, relayArgs, isolationHint,
+  childEnv, cliCommand, laneDials, relayArgs, isolationHint, prepareCodexIsolation,
   extractJson as extractJsonDocument, writeJson, relocateResultPaths,
 } from './common.mjs';
 import { failureDetails, isRateLimitedFailoverEligible, resolveFallbackChain } from './recovery.mjs';
@@ -86,7 +86,13 @@ function runSingleCandidate({ role, who, brief, cwd, dir, timeout }) {
 
   log(`${role}: ${who.implementer}${who.lane ? ` (lane ${who.lane})` : ''} …`);
   const started = Date.now();
-  const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'], env: childEnv(NO_PROJECT_INSTRUCTIONS) });
+  const iso = prepareCodexIsolation({ implementer: who.implementer, env: childEnv(NO_PROJECT_INSTRUCTIONS) });
+  let proc;
+  try {
+    proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'], env: iso.env });
+  } finally {
+    iso.cleanup();
+  }
   const seconds = Math.round((Date.now() - started) / 1000);
 
   const resultPath = path.join(dir, 'result.json');

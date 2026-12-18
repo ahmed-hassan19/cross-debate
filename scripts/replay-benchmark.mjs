@@ -19,7 +19,7 @@ Subcommands:
   analyze  --suite <dir> [--results <file>] [--format json|markdown]
            Report code and plan baseline (or baseline vs variant replay) metrics separately.
   run      --suite <dir> --out <dir> --variant <json|file> [--baseline <json|file>]
-           [--repeats 1] [--alternate] [--only <id,...>] [--kind code|plan] [--timeout 30m] [--dry-run]
+           [--repeats 1] [--min-round 1] [--alternate] [--only <id,...>] [--kind code|plan] [--timeout 30m] [--dry-run]
            Run paired baseline vs variant replays on identical frozen inputs.
 `;
 
@@ -1077,7 +1077,13 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
   }
 }
 
-export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats = 1, alternate = true, only = null, kindFilter = null, timeout = '30m', dryRun = false, cliPath = CLI }) {
+export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats = 1, minRound = 1, alternate = true, only = null, kindFilter = null, timeout = '30m', dryRun = false, cliPath = CLI }) {
+  if (!Number.isInteger(repeats) || repeats < 1) {
+    throw new Error(`repeats must be a positive integer (got ${JSON.stringify(repeats)})`);
+  }
+  if (!Number.isInteger(minRound) || minRound < 1) {
+    throw new Error(`--min-round must be a positive integer (got ${JSON.stringify(minRound)})`);
+  }
   const suite = JSON.parse(fs.readFileSync(path.join(suiteDir, 'suite.json'), 'utf8'));
   const seen = new Set();
   const items = [];
@@ -1088,14 +1094,19 @@ export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats
     if (kindFilter && f.kind !== kindFilter) continue;
     if (only && !only.includes(id)) continue;
     const doc = loadFixtureDoc(suiteDir, id);
-    for (const rd of doc.rounds) items.push({ fixtureId: id, kind: f.kind, round: rd.round });
+    for (const rd of doc.rounds) {
+      if (rd.round < minRound) continue;
+      items.push({ fixtureId: id, kind: f.kind, round: rd.round });
+    }
   }
   const schedule = buildTrialSchedule(items, { repeats, alternate });
   if (dryRun) {
-    for (const f of suite.fixtures.filter(x => (!kindFilter || x.kind === kindFilter) && (!only || only.includes(x.id)))) {
+    const activeIds = new Set(items.map(i => i.fixtureId));
+    for (const f of suite.fixtures.filter(x => activeIds.has(x.id))) {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-dry-'));
       try {
-        if (f.kind === 'code') checkoutCodeRound(suiteDir, f.id, 1, tmp);
+        const firstRound = items.find(i => i.fixtureId === f.id)?.round ?? 1;
+        if (f.kind === 'code') checkoutCodeRound(suiteDir, f.id, firstRound, tmp);
         else checkoutPlanRepo(suiteDir, f.id, tmp);
         if (fs.existsSync(path.join(tmp, 'expected.json'))) throw new Error(`expected.json leaked in ${f.id}`);
       } finally {
@@ -1135,7 +1146,7 @@ function main(argv) {
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
     booleans: ['alternate', 'dryRun', 'help'],
-    values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'repeats', 'only', 'kind', 'timeout'],
+    values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'repeats', 'minRound', 'only', 'kind', 'timeout'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
 
@@ -1167,7 +1178,8 @@ function main(argv) {
       outDir: path.resolve(flags.out),
       baselineSpec: loadSpec(flags.baseline),
       variantSpec: loadSpec(flags.variant),
-      repeats: flags.repeats ? Number(flags.repeats) : 1,
+      repeats: flags.repeats !== undefined ? Number(flags.repeats) : 1,
+      minRound: flags.minRound !== undefined ? Number(flags.minRound) : 1,
       alternate: Boolean(flags.alternate),
       only: flags.only ? flags.only.split(',').map(s => s.trim()).filter(Boolean) : null,
       kindFilter: flags.kind || null,

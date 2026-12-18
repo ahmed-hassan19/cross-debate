@@ -777,6 +777,43 @@ fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify({
     assert.equal(records.filter(r => r.inc === '0' && r.hasPrev).length, 0, 'baseline must not receive --prev-tree');
     const varR2 = payload.results.variant.code.find(r => r.round === 2);
     assert.equal(varR2.blockersMatched, 1, 'carried blocker kept via prior_blockers still_present must count toward Round 2 recall');
+
+    // minRound=2 skips Round 1 completely in both dry-run and execution, saving half the trials on R2+ toggles
+    const dryMin2 = runReplay({
+      suiteDir,
+      outDir: path.join(dir, 'dry-min2'),
+      baselineSpec: { name: 'base', env: { DEBATE_INCREMENTAL_CODE_REVIEW: '0' } },
+      variantSpec: { name: 'inc', env: { DEBATE_INCREMENTAL_CODE_REVIEW: '1' } },
+      minRound: 2,
+      dryRun: true,
+      cliPath: stubCli,
+    });
+    assert.deepEqual(dryMin2.schedule.map(s => s.round), [2]);
+
+    const r2OnlyOut = path.join(dir, 'r2-only-replay');
+    const r2Only = runReplay({
+      suiteDir,
+      outDir: r2OnlyOut,
+      baselineSpec: { name: 'base', env: { DEBATE_INCREMENTAL_CODE_REVIEW: '0' } },
+      variantSpec: { name: 'inc', env: { DEBATE_INCREMENTAL_CODE_REVIEW: '1' } },
+      minRound: 2,
+      cliPath: stubCli,
+    });
+    assert.deepEqual(r2Only.results.baseline.code.map(r => r.round), [2]);
+    assert.deepEqual(r2Only.results.variant.code.map(r => r.round), [2]);
+    assert.throws(() => runReplay({ suiteDir, outDir: path.join(dir, 'bad-min'), variantSpec: { name: 'v' }, minRound: 0, dryRun: true }), /min-round/i);
+    assert.throws(() => runReplay({ suiteDir, outDir: path.join(dir, 'bad-rep'), variantSpec: { name: 'v' }, repeats: 0, dryRun: true }), /repeats/i);
+
+    // CLI flag parsing for --min-round and --repeats validation
+    const cliDry = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-dry'), '--variant', '{"name":"v"}', '--min-round', '2', '--dry-run'], { encoding: 'utf8' });
+    assert.equal(cliDry.status, 0, cliDry.stderr);
+    assert.deepEqual(JSON.parse(cliDry.stdout).schedule.map(s => s.round), [2]);
+    const cliBadMin = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-bad-min'), '--variant', '{"name":"v"}', '--min-round', '0', '--dry-run'], { encoding: 'utf8' });
+    assert.equal(cliBadMin.status, 2);
+    assert.match(cliBadMin.stderr, /min-round/i);
+    const cliBadRep = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-bad-rep'), '--variant', '{"name":"v"}', '--repeats', '0', '--dry-run'], { encoding: 'utf8' });
+    assert.equal(cliBadRep.status, 2);
+    assert.match(cliBadRep.stderr, /repeats/i);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
