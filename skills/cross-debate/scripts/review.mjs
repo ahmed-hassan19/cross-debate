@@ -16,7 +16,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import { run, text, log } from './lib/shell.mjs';
-import { scanDiffForSecrets, hasSymlinkParent } from './lib/common.mjs';
+import { scanDiffForSecrets, hasSymlinkParent, loadLaneConfig, OPTIONAL_CODE_FINAL_LANE } from './lib/common.mjs';
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
@@ -47,6 +47,7 @@ Options:
   --debate <implementer>    Debate reviewer. Default: the lane.
   --main-lane <name>        Fleet lane for main (default: review-main).
   --debate-lane <name>      Fleet lane for debate (default: review-debate).
+  --final-lane <name>       Optional fleet lane for stage 3 adjudication (uses global review-final when main is default; project review-final fails closed; else reuses main).
   --global-lanes-only       Require global bindings for reviewer lanes.
   --contested post|drop     Findings debate refuted but main kept (default: post, tagged).
   --min-confidence <0-1>    Drop findings (main F* and debate D*) below this confidence (default: 0.5).
@@ -86,6 +87,7 @@ function parseArgs(argv) {
     else if (arg === '--debate') opts.debate = value();
     else if (arg === '--main-lane') opts.mainLane = value();
     else if (arg === '--debate-lane') opts.debateLane = value();
+    else if (arg === '--final-lane') opts.finalLane = value();
     else if (arg === '--global-lanes-only') opts.globalLanesOnly = true;
     else if (arg === '--contested') opts.contested = value();
     else if (arg === '--min-confidence') opts.minConfidence = Number(value());
@@ -116,6 +118,7 @@ function parseArgs(argv) {
     fail(2, '--dry-run needs a PR URL; for a working tree use --local');
   }
   if (!opts.local && positional.length !== 1) fail(2, HELP);
+  if (opts.finalLane !== undefined && !opts.finalLane.trim()) fail(2, '--final-lane requires a lane name');
   if (!['post', 'drop'].includes(opts.contested)) fail(2, '--contested must be post or drop');
   if (!(opts.minConfidence >= 0 && opts.minConfidence <= 1)) fail(2, '--min-confidence must be 0..1');
 
@@ -748,10 +751,27 @@ export async function main(argv) {
       main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }, shared),
       debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }, shared),
     };
-    runLog.who = { main: stripRoleFallbacks(who.main), debate: stripRoleFallbacks(who.debate) };
+    let finalLane = opts.finalLane || null;
+    let finalGlobalOnly = Boolean(opts.globalLanesOnly);
+    if (!finalLane && !opts.main && opts.mainLane === 'review-main') {
+      const config = (shared.config ??= loadLaneConfig(repoDirForRoles));
+      if (config.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE)) {
+        finalLane = OPTIONAL_CODE_FINAL_LANE;
+        finalGlobalOnly = true;
+      }
+    }
+    if (finalLane) {
+      who.final = resolveRole('final', { explicit: null, lane: finalLane, cwd: repoDirForRoles, globalOnly: finalGlobalOnly }, shared);
+    }
+    runLog.who = {
+      main: stripRoleFallbacks(who.main),
+      debate: stripRoleFallbacks(who.debate),
+      ...(who.final ? { final: stripRoleFallbacks(who.final) } : {}),
+    };
     const chains = {
       main: [runLog.who.main, ...(who.main.fallbacks || [])],
       debate: [runLog.who.debate, ...(who.debate.fallbacks || [])],
+      ...(who.final ? { final: [runLog.who.final, ...(who.final.fallbacks || [])] } : {}),
     };
     runLog.failovers = [];
     save();
@@ -851,7 +871,7 @@ export async function main(argv) {
         ROUND_CONTEXT: buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'final' }),
         INLINED_INPUTS: inlinedFinal.text,
       });
-      finalDoc = runStage('final', 'main', finalBrief, (text) => {
+      finalDoc = runStage('final', chains.final ? 'final' : 'main', finalBrief, (text) => {
         const doc = validateFinal(extractJson(text), findings, debate, 'final', { priorBlockerIds: carriedBlockerIds });
         warn(finalizeFindings(doc, findings, debate));
         return doc;

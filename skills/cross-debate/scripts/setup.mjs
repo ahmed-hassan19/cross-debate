@@ -7,12 +7,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
-  CLI, PLAN_LANES, CODE_REVIEW_LANES, LANE_NAME_RE, MAX_FALLBACK_LANES, IMPLEMENTER_BY_KEY,
+  CLI, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, LANE_NAME_RE, MAX_FALLBACK_LANES, IMPLEMENTER_BY_KEY,
   validateFallbackLanes, validateFallbackByImplementer, onPath, planLaneNames,
   usage, parseArgs, debateHome, probeWritable, findScript, skillRoots, VENDOR_SKILLS_DIR,
   loadLaneConfig, sleepMs, skillVersion, repositoryScope, opencodeMajor, readSettings, settingsPath,
 } from './lib/common.mjs';
-import { resolveReviewOverride } from './lib/recovery.mjs';
+import { resolveReviewOverride, diagnostic } from './lib/recovery.mjs';
 import { discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
 import { codexHookStatus } from './lib/codex-hooks.mjs';
 import { judgeReadiness } from './lib/plan-judge.mjs';
@@ -524,6 +524,29 @@ function hooksCommand(flags, ask = null) {
 
 // ---------- doctor ----------
 
+/** Optional Stage 3 adjudication lane readiness (global-only); returns null when review-final is not configured. */
+export function reviewFinalReadiness(cwd, config) {
+  try {
+    config ??= loadLaneConfig(cwd);
+    const entry = config.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? config.lanes[OPTIONAL_CODE_FINAL_LANE] : null;
+    if (!entry) return null;
+    resolveReviewOverride(cwd, OPTIONAL_CODE_FINAL_LANE, { globalOnly: true, config });
+    const bin = IMPLEMENTER_BY_KEY[entry.implementer]?.binary ?? entry.implementer;
+    if (!onPath(bin)) {
+      const binNote = bin === entry.implementer ? entry.implementer : `${entry.implementer} (${bin})`;
+      throw usage(`${binNote} is not on PATH`);
+    }
+    return { lane: OPTIONAL_CODE_FINAL_LANE, ok: true, entry };
+  } catch (error) {
+    return {
+      lane: OPTIONAL_CODE_FINAL_LANE,
+      ok: false,
+      entry: config?.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? config.lanes[OPTIONAL_CODE_FINAL_LANE] : undefined,
+      error: diagnostic(error.message),
+    };
+  }
+}
+
 /** Check the effective reviewers without writing settings or launching a reviewer. */
 export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, home = debateHome() } = {}) {
   let config;
@@ -591,13 +614,14 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, hom
       ? `uses the same implementer (${impl}); a CLI-wide usage limit will usually affect it unless it routes to an independent provider`
       : null
   ));
+  const finalCheck = reviewFinalReadiness(cwd, config);
   return {
     ok: checks.every(check => check.ok),
     fallbackOk: fallbackChecks.every(check => check.ok),
     lanes: config.lanes,
     checks,
     fallbackChecks,
-    optionalChecks: [judgeReadiness(cwd, config)],
+    optionalChecks: [judgeReadiness(cwd, config), ...(finalCheck ? [finalCheck] : [])],
   };
 }
 
@@ -640,7 +664,7 @@ async function doctorCommand(flags) {
   const scope = repositoryScope(cwd);
   add(scope.warnings.length ? 'warn' : 'ok', 'automatic reviews', !scope.identity ? 'off: not a Git repository' : scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? `on: ${scope.configured === null ? 'Git default' : 'explicitly enabled'}${scope.effective ? '' : ' (session off)'}${scope.effective && !scope.gitGate ? ' (git gate off)' : ''}` : 'off: explicit project opt-out');
   const { lanes, checks, fallbackChecks = [], optionalChecks = [] } = await reviewerReadiness(cwd, { seats });
-  for (const check of optionalChecks) add(check.ok ? 'ok' : 'warn', `optional lane ${check.lane}`, check.ok ? `${check.entry.implementer} ${check.entry.model || '(CLI default model)'} (sign-in/provider unverified)` : check.error);
+  for (const check of optionalChecks) add(check.ok ? 'ok' : 'warn', `optional lane ${check.lane}`, check.ok ? `${check.entry.implementer} ${check.entry.model || '(CLI default model)'}${check.entry.effort ? ` effort=${check.entry.effort}` : ''}${check.entry.variant ? ` variant=${check.entry.variant}` : ''} (sign-in/provider unverified)` : check.error);
   const formatBinding = (entry) => (entry
     ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''} (${entry.source})`
     : '');

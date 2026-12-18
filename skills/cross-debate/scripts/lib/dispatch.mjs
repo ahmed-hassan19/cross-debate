@@ -57,7 +57,8 @@ export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, hom
   const config = getConfig();
   const entry = config.lanes && config.lanes[lane];
   if (!entry) {
-    throw new Error(`lane "${lane}" is not configured. Run ${cliCommand('setup init')} in your own terminal (or setup lanes), or pass --${role} <implementer>`);
+    const explicitHint = role === 'main' || role === 'debate' ? `, or pass --${role} <implementer>` : '';
+    throw new Error(`lane "${lane}" is not configured. Run ${cliCommand('setup init')} in your own terminal (or setup lanes)${explicitHint}`);
   }
   if (globalOnly && entry.source !== 'global') {
     throw new Error(`lane "${lane}" must use a global binding`);
