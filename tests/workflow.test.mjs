@@ -1368,6 +1368,22 @@ test('ExitPlanMode gate: deny without run, pass after finish, deny after a new p
   assert.match(hook('claude', 'PreToolUse', payload()).output.hookSpecificOutput.permissionDecisionReason, /current plan file/);
 });
 
+test('a blocked Codex plan Stop and a denied push are recorded and summarized as plan and code gates', () => {
+  const sid = 'sess-gate-kinds';
+  const repo = makeRepo();
+  hook('codex', 'UserPromptSubmit', hookPayload(sid, repo, { permission_mode: 'plan', prompt: 'p' }));
+  const blocked = hook('codex', 'Stop', { ...hookPayload(sid, repo, { permission_mode: 'plan', stop_hook_active: false }), last_assistant_message: `<proposed_plan>\n${PLAN_BODY}</proposed_plan>` });
+  assert.equal(blocked.output.decision, 'block');
+  const denied = hook('codex', 'PreToolUse', hookPayload(sid, repo, { tool_name: 'Bash', tool_input: { command: ['bash', '-lc', 'git push origin main'] } }));
+  assert.equal(denied.output.hookSpecificOutput.permissionDecision, 'deny');
+  const rows = common.readStats(HOME).filter(r => r.type === 'gate' && r.sessionId === sid);
+  assert.deepEqual(rows.map(({ kind, event, decision, note }) => ({ kind, event, decision, note })), [
+    { kind: 'plan', event: 'Stop', decision: 'block', note: 'blocked' },
+    { kind: 'code', event: 'PreToolUse', decision: 'deny', note: 'denied' },
+  ]);
+  assert.deepEqual(common.computeStats(rows).gates, { total: 2, byKind: { plan: 1, code: 1 }, byEvent: { Stop: 1, PreToolUse: 1 }, byNote: { blocked: 1, denied: 1 } });
+});
+
 test('Codex Stop plan gate: no proposed_plan passes, missing block blocks once, valid finished block passes, code route otherwise', () => {
   const sid = 'sess-codex-plan';
   const repo = makeRepo();

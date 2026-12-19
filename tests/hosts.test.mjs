@@ -58,6 +58,42 @@ function binWith(names) {
   return `${dir}:${BIN}:/usr/bin:/bin`;
 }
 
+test('gate denials are recorded as audit rows and summarized by stats; a failed stats write still denies', () => {
+  const repo = enrolledRepo('gate-stats-repo');
+  const sessionID = 'ses_gate_stats';
+  const gate = (command, home = HOME) => hooks.handleHook('opencode', 'tool.execute.before', { sessionID, directory: repo, tool: 'bash', args: { command } }, { home });
+  assert.equal(gate('git push origin main').output.deny, true);
+  assert.equal(gate('git status').output, null);
+
+  const rows = common.readStats(HOME).filter(r => r.sessionId === sessionID);
+  assert.equal(rows.length, 1, 'only the denial is recorded, not the pass');
+  const { recordType, type, kind, seat, event, decision, note } = rows[0];
+  assert.deepEqual({ recordType, type, kind, seat, event, decision, note }, { recordType: 'audit', type: 'gate', kind: 'code', seat: 'opencode', event: 'PreToolUse', decision: 'deny', note: 'denied' });
+  assert.deepEqual(common.computeStats(rows).gates, { total: 1, byKind: { code: 1 }, byEvent: { PreToolUse: 1 }, byNote: { denied: 1 } });
+
+  const secretPush = 'git push --no-follow-tags --recurse-submodules=no https://user:s3cret-token@example.com/repo.git 0123456789abcdef0123456789abcdef01234567:refs/heads/main';
+  assert.match(gate(secretPush).output.reason, /s3cret-token/, 'precondition: this denial echoes the remote');
+  assert.doesNotMatch(fs.readFileSync(common.statsPath(HOME), 'utf8'), /s3cret-token/, 'denial text that echoes the remote is not stored');
+
+  const brokenHome = path.join(SCRATCH, 'broken-stats-home');
+  common.ensureHome(brokenHome);
+  fs.mkdirSync(common.statsPath(brokenHome));
+  assert.equal(gate('git push origin main', brokenHome).output.deny, true);
+
+  const lockedHome = path.join(SCRATCH, 'locked-stats-home');
+  common.ensureHome(lockedHome);
+  fs.writeFileSync(path.join(lockedHome, 'stats.lock'), JSON.stringify({ pid: process.pid, token: 'held', at: Date.now() }));
+  const started = Date.now();
+  assert.equal(gate('git push origin main', lockedHome).output.deny, true);
+  assert.ok(Date.now() - started < 3000, 'a held stats lock does not delay the denial toward the host hook timeout');
+
+  const lateHome = path.join(SCRATCH, 'late-stats-home');
+  common.ensureHome(lateHome);
+  const late = hooks.handleHook('opencode', 'tool.execute.before', { sessionID, directory: repo, tool: 'bash', args: { command: 'git push origin main' } }, { home: lateHome, now: Date.now() - 9_000 });
+  assert.equal(late.output.deny, true);
+  assert.equal(fs.existsSync(common.statsPath(lateHome)), false, 'a decision past the hook deadline is returned without recording');
+});
+
 test('cursor and opencode render a denied push in their own formats; the generated OpenCode plugin throws', async () => {
   const repo = enrolledRepo('gate-repo');
   const cursor = run(['hook', 'cursor', 'beforeShellExecution'], { input: JSON.stringify({ conversation_id: 'c0ffee00-0000-4000-8000-000000000001', command: 'git push origin main', cwd: repo, workspace_roots: [repo] }) });

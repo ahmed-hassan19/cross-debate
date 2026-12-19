@@ -67,7 +67,9 @@ Use `setup doctor --agent <host> --cwd <project>` to see effective bindings and 
 | `<DEBATE_HOME>/settings.json` `opencodeKeepPlugins` | Plugins isolated OpenCode 2.x reviewers keep, such as the plugin that defines a lane's provider; set with `setup lanes --opencode-keep-plugin <path> --write` ([details](../skills/cross-debate/references/operations.md#opencode-isolation)) |
 | `~/.cache/debate-review/` | Standalone PR/local review artifacts |
 
-`npx --yes cross-debate stats --since 30d` shows local review statistics.
+`npx --yes cross-debate stats --since 30d` shows local review statistics. Its `gates` section counts how often
+the automatic gates denied or blocked an action, by plan or code, hook event and hook note (such as `denied` or
+`blocked: unreviewed changes`).
 
 Optional judge binding (merge into the fleet's `lanes` object):
 `"plan-judge": {"implementer":"opencode","model":"agent-platform/google/gemini-4-argon","variant":"high"}`.

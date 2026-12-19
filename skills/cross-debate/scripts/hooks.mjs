@@ -506,10 +506,26 @@ export function handleHook(agent, event, payload, { home = debateHome(), env = p
   const deadline = now + DEADLINE_MS;
   const gitOpts = { timeout: Math.max(500, deadline - Date.now()) };
   ensureHome(home);
-  const ctx = { host, seat: agent, event: internal, sessionId, cwd, input, home, now, gitOpts };
+  const ctx = { host, seat: agent, event: internal, sessionId, cwd, input, home, now, deadline, gitOpts };
   const handlers = { SessionStart: onSessionStart, UserPromptSubmit: onUserPromptSubmit, PreToolUse: onPreToolUse, Stop: onStop };
   const { output, note } = handlers[internal](ctx);
+  if (output && output.kind !== 'context') recordGate(ctx, output, note);
   return { output: output ? host.render(event, output) : null, note };
+}
+/**
+ * Count deny/block decisions in stats. The rendered text is not stored: it can echo a push remote with credentials.
+ * Recording only spends what is left of the hook deadline (at most 500ms of lock wait), so a slow decision or a
+ * contended stats file cannot delay it past the host's hook timeout; a failed or skipped write is logged, never
+ * allowed to turn a deny into a pass.
+ */
+function recordGate({ seat, sessionId, event, cwd, home, deadline }, { kind, text }, note) {
+  const budgetMs = deadline - Date.now();
+  if (budgetMs <= 0) { log('gate decision not recorded: hook deadline passed'); return; }
+  try {
+    appendAuditRow(home, { type: 'gate', kind: text.startsWith('debate-plan:') ? 'plan' : 'code', seat, sessionId, cwd, event, decision: kind, note, eventId: newEventId(), at: nowIso() }, { waitMs: Math.min(500, budgetMs) });
+  } catch (e) {
+    log(`could not record gate decision: ${e.message}`);
+  }
 }
 
 /** `hook <agent> <event>`: always exits 0 so a hook failure never blocks the host; errors pass with a stderr note. */
