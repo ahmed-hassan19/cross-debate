@@ -1283,6 +1283,57 @@ test('CLI: detached review persists stdin input before the worker starts, wait o
   assert.equal(typeof stats.json.summary.runs, 'number');
 });
 
+test('CLI: a new plan run records the HEAD of the checkout it reviews, or null outside Git', () => {
+  const repo = makeRepo(undefined, { enrolled: false });
+  const outside = fs.mkdtempSync(path.join(SCRATCH, 'not-git-'));
+  for (const [cwd, head] of [[repo, gitc(repo, 'rev-parse', 'HEAD')], [outside, null]]) {
+    const started = cli('plan', ['review', '--new', '--seat', 'claude', '--session', `repo-head-${head ? 'git' : 'none'}`, '--cwd', cwd, '--plan', '-', '--detach', '--timeout', '1m'], { input: PLAN_BODY });
+    assert.equal(started.status, 0, started.stderr);
+    assert.equal(common.readJson(path.join(HOME, 'runs', started.json.runId, 'run.json')).repoHead, head);
+    let status = 'running';
+    for (let i = 0; i < 20 && status === 'running'; i++) status = cli('plan', ['wait', '--run', started.json.runId, '--max-wait', '3s']).json?.status;
+  }
+});
+
+test('CLI: a plan records the commit its Round 1 attempt reads, after a failed preflight and after a retry', () => {
+  const repo = makeRepo(undefined, { enrolled: false });
+  const noLanes = fs.mkdtempSync(path.join(SCRATCH, 'no-lanes-'));
+  const failed = cli('plan', ['review', '--new', '--seat', 'claude', '--session', 'repo-head-preflight', '--cwd', repo, '--plan', '-', '--detach', '--timeout', '1m'], { input: PLAN_BODY, env: { XDG_CONFIG_HOME: noLanes } });
+  assert.equal(failed.json?.status, 'preflight_failed', failed.stdout + failed.stderr);
+  const runId = failed.json.runId;
+  assert.equal(common.readJson(path.join(HOME, 'runs', runId, 'run.json')).repoHead, null);
+  fs.writeFileSync(path.join(repo, 'app.py'), 'def avg(items):\n    return sum(items) / max(len(items), 1)\n');
+  gitc(repo, 'commit', '-q', '-am', 'fix: guard empty input');
+  const started = cli('plan', ['review', '--run', runId, '--plan', '-', '--detach'], { input: PLAN_BODY });
+  assert.equal(started.status, 0, started.stderr);
+  assert.equal(common.readJson(path.join(HOME, 'runs', runId, 'run.json')).repoHead, gitc(repo, 'rev-parse', 'HEAD'));
+  let status = 'running';
+  for (let i = 0; i < 20 && status === 'running'; i++) status = cli('plan', ['wait', '--run', runId, '--max-wait', '3s']).json?.status;
+  assert.equal(status, 'failed', 'the test relay is unavailable, so the first attempt fails');
+  // The retry reads a newer commit; the accepted review's attempt decides repoHead.
+  fs.writeFileSync(path.join(repo, 'app.py'), 'def avg(items):\n    return sum(items) / len(items) if items else 0\n');
+  gitc(repo, 'commit', '-q', '-am', 'fix: return zero for empty input');
+  const retried = cli('plan', ['review', '--run', runId, '--retry']);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.equal(common.readJson(path.join(HOME, 'runs', runId, 'run.json')).repoHead, gitc(repo, 'rev-parse', 'HEAD'));
+});
+
+test('CLI: retrying a plan attempt after its checkout was removed does not leave a running attempt without a worker', () => {
+  const repo = makeRepo(undefined, { enrolled: false });
+  const head = gitc(repo, 'rev-parse', 'HEAD');
+  const started = cli('plan', ['review', '--new', '--seat', 'claude', '--session', 'repo-head-removed', '--cwd', repo, '--plan', '-', '--detach', '--timeout', '1m'], { input: PLAN_BODY });
+  assert.equal(started.status, 0, started.stderr);
+  const runId = started.json.runId;
+  let status = 'running';
+  for (let i = 0; i < 20 && status === 'running'; i++) status = cli('plan', ['wait', '--run', runId, '--max-wait', '3s']).json?.status;
+  assert.equal(status, 'failed');
+  fs.rmSync(repo, { recursive: true, force: true });
+  const retried = cli('plan', ['review', '--run', runId, '--retry']);
+  const run = common.readJson(path.join(HOME, 'runs', runId, 'run.json'));
+  assert.notEqual(run.status, 'running', retried.stdout + retried.stderr);
+  assert.equal(run.repoHead, head, 'an unreadable checkout keeps the commit the earlier attempt read');
+});
+
 test('CLI: usage errors exit 2 with JSON; unknown run rejected; path traversal rejected', () => {
   assert.equal(cli('plan', ['review', '--new']).status, 2);
   assert.equal(cli('plan', ['wait', '--run', '../../etc']).status, 2);

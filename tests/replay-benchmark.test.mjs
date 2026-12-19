@@ -225,6 +225,7 @@ test('freezeSuite creates offline git bundles and keeps expected findings strict
       runId: planRunId,
       seat: 'claude',
       cwd: repo,
+      repoHead: r2Sha,
       createdAt: '2026-12-14T11:00:00.000Z',
       finishedAt: '2026-12-14T11:04:00.000Z',
       status: 'finished',
@@ -368,7 +369,7 @@ test('runReplay executes paired code and plan trials against a stub CLI with alt
       rounds: [{
         round: 1, candidateCommit: r1Sha,
         attempts: [{ attempt: 1, status: 'completed', seconds: 10, agents: [] }],
-        review: { findings: [{ id: 'R1:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 2, line_end: 2, claim: 'bug' }] },
+        review: { findings: [{ id: 'R1:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 2, line_end: 2, claim: 'Null input returns NaN' }] },
         verdict: { verdicts: [{ id: 'R1:F1', verdict: 'confirm', fixed: true }] },
       }],
     }));
@@ -378,7 +379,7 @@ test('runReplay executes paired code and plan trials against a stub CLI with alt
     fs.mkdirSync(path.join(planDir, 'round-1'), { recursive: true });
     fs.writeFileSync(path.join(planDir, 'round-1', 'plan.md'), '# Sample Plan\n\nStep 1.\n');
     fs.writeFileSync(path.join(planDir, 'run.json'), JSON.stringify({
-      schema: 'debate.run.v1', kind: 'plan', runId: planRunId, seat: 'claude', cwd: repo, outcome: 'completed',
+      schema: 'debate.run.v1', kind: 'plan', runId: planRunId, seat: 'claude', cwd: repo, repoHead: r1Sha, outcome: 'completed',
       rounds: [{
         round: 1, planPath: 'round-1/plan.md',
         attempts: [{ attempt: 1, status: 'completed', seconds: 10, agents: [] }],
@@ -415,7 +416,7 @@ if (argv[0] === 'review') {
     schema: 'debate-review.run.v1', local: true, failovers: [],
     stages: {
       main: { who: { implementer: 'codex' }, doc: { schema: 'debate-review.findings.v1', findings: [] } },
-      final: { who: { implementer: 'codex' }, doc: { schema: 'debate-review.final.v1', findings: [{ id: 'F1', status: 'agreed', severity: 'blocking', file: 'app.js', line_start: 2, line_end: 2, claim: 'bug' }] } },
+      final: { who: { implementer: 'codex' }, doc: { schema: 'debate-review.final.v1', findings: [{ id: 'F1', status: 'agreed', severity: 'blocking', file: 'app.js', line_start: 2, line_end: 2, claim: 'Null input returns NaN' }] } },
     },
   }));
   process.exit(0);
@@ -430,7 +431,7 @@ if (argv[0] === 'plan' && argv[1] === 'review') {
   fs.writeFileSync(path.join(attemptDir, 'relay', 'result.json'), JSON.stringify({ status: 'completed' }));
   fs.writeFileSync(path.join(attemptDir, 'relay', 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: isVar ? 15000 : 20000, output_tokens: 200 } }) + '\\n');
   fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify({
-    runId, kind: 'plan', rounds: [{ round: 1, attempts: [{ attempt: 1, agents: [{ stage: 'primary', implementer: 'codex' }] }] }],
+    runId, kind: 'plan', rounds: [{ round: 1, attempts: [{ attempt: 1, agents: [{ stage: 'primary', implementer: 'codex' }] }], ...(process.env.OMIT_PLAN_REVIEW === '1' ? {} : { review: { rating: 8, findings: [] } }) }],
   }));
   console.log(JSON.stringify({ ok: true, runId, runStatus: 'awaiting_verdict', rating: 8, findings: [], artifacts: { attemptDir } }));
   process.exit(0);
@@ -458,6 +459,21 @@ process.exit(2);
     assert.match(cliAnalyze.stdout, /-20%/);
     assert.match(cliAnalyze.stdout, /-25%/);
 
+    // A plan trial whose replayed round has no recorded review is invalid live, matching what rescore accepts.
+    const lostReviewOut = path.join(dir, 'lost-review-out');
+    const lostReview = runReplay({
+      suiteDir,
+      outDir: lostReviewOut,
+      kindFilter: 'plan',
+      baselineSpec: { name: 'baseline', env: {} },
+      variantSpec: { name: 'variant', env: { OMIT_PLAN_REVIEW: '1' } },
+      cliPath: stubCli,
+    });
+    assert.equal(lostReview.results.baseline.plan[0].invalidOutput, false);
+    assert.equal(lostReview.results.variant.plan[0].invalidOutput, true);
+    const lostRescore = spawnSync(process.execPath, [SCRIPT, 'rescore', '--suite', suiteDir, '--results', path.join(lostReviewOut, 'results.json')], { encoding: 'utf8' });
+    assert.equal(lostRescore.status, 0, lostRescore.stderr);
+
     // Reusing a non-empty replay outDir must fail loudly (R1:F13)
     assert.throws(() => runReplay({
       suiteDir,
@@ -481,17 +497,17 @@ test('security and fidelity guards: secret redaction, fixture ID validation, pri
 
     // R1:F5 — 1-to-1 code and plan blocker matching
     assert.equal(matchCodeBlockers(
-      [{ file: 'app.js', line_start: 10 }, { file: 'app.js', line_start: 30 }],
-      [{ severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 20 }],
-    ), 1, 'one replay finding must not satisfy two nearby expected code blockers');
+      [{ id: 'R1:F1', file: 'app.js', line_start: 10, claim: 'calc returns NaN for null input' }, { id: 'R1:F2', file: 'app.js', line_start: 30, claim: 'calc returns NaN for null input' }],
+      [{ severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 20, claim: 'Null input makes calc return NaN' }],
+    ).length, 1, 'one replay finding must not satisfy two nearby expected code blockers');
     assert.equal(matchPlanBlockers(
-      [{ where: 'Step 2 auth', claim: 'Missing token expiration validation on refresh endpoint' }],
+      [{ id: 'F1', round: 1, where: 'Step 2 auth', claim: 'Missing token expiration validation on refresh endpoint' }],
       [{ severity: 'blocking', where: 'Step 9 docs', claim: 'Typo in changelog heading' }],
-    ), 0, 'unrelated plan blocker must not be credited');
-    assert.equal(matchPlanBlockers(
-      [{ where: 'Step 2 auth', claim: 'Missing token expiration validation on refresh endpoint' }],
+    ).length, 0, 'unrelated plan blocker must not be credited');
+    assert.deepEqual(matchPlanBlockers(
+      [{ id: 'F1', round: 1, where: 'Step 2 auth', claim: 'Missing token expiration validation on refresh endpoint' }],
       [{ severity: 'blocking', where: 'Step 2 auth', claim: 'Refresh endpoint lacks token expiration validation' }],
-    ), 1);
+    ), ['R1:F1']);
 
     // R1:F8 — paired-only deltas exclude invalid or unmeasured trials
     const pairedCmp = compareReplayResults({
@@ -572,7 +588,7 @@ test('security and fidelity guards: secret redaction, fixture ID validation, pri
     fs.writeFileSync(path.join(pR2Relay0, 'result.json'), JSON.stringify({ status: 'completed' }));
     fs.writeFileSync(path.join(pR2Relay0, 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 4000, output_tokens: 40 } }) + '\n');
     fs.writeFileSync(path.join(planDir, 'run.json'), JSON.stringify({
-      schema: 'debate.run.v1', kind: 'plan', runId: planId, seat: 'claude', cwd: repo, outcome: 'completed',
+      schema: 'debate.run.v1', kind: 'plan', runId: planId, seat: 'claude', cwd: repo, repoHead: rootSha, outcome: 'completed',
       rounds: [
         {
           round: 1, planPath: 'round-1/plan.md', planDigest: 'd1',
@@ -650,7 +666,7 @@ if (argv[0] === 'plan' && argv[1] === 'review') {
     fs.mkdirSync(path.join(attemptDir, 'relay'), { recursive: true });
     fs.writeFileSync(path.join(attemptDir, 'relay', 'result.json'), JSON.stringify({ status: 'completed' }));
     fs.writeFileSync(path.join(attemptDir, 'relay', 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 2000, output_tokens: 20 } }) + '\\n');
-    seeded.rounds.push({ round: 2, attempts: [{ attempt: 1, agents: [{ stage: 'primary', implementer: 'codex' }] }] });
+    seeded.rounds.push({ round: 2, attempts: [{ attempt: 1, agents: [{ stage: 'primary', implementer: 'codex' }] }], review: { rating: 9, findings: [] } });
     fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify(seeded));
     console.log(JSON.stringify({ ok: true, runId, runStatus: 'awaiting_verdict', rating: 9, findings: [], artifacts: { attemptDir } }));
     process.exit(0);
@@ -660,7 +676,7 @@ if (argv[0] === 'plan' && argv[1] === 'review') {
   fs.mkdirSync(path.join(attemptDir, 'relay'), { recursive: true });
   fs.writeFileSync(path.join(attemptDir, 'relay', 'result.json'), JSON.stringify({ status: 'completed' }));
   fs.writeFileSync(path.join(attemptDir, 'relay', 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1000, output_tokens: 10 } }) + '\\n');
-  fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify({ runId, kind: 'plan', rounds: [{ round: 1, attempts: [{ attempt: 1, agents: [{ stage: 'primary', implementer: 'codex' }] }] }] }));
+  fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify({ runId, kind: 'plan', rounds: [{ round: 1, attempts: [{ attempt: 1, agents: [{ stage: 'primary', implementer: 'codex' }] }], review: { rating: 8, findings: [] } }] }));
   console.log(JSON.stringify({ ok: true, runId, runStatus: 'awaiting_verdict', rating: 8, findings: [], artifacts: { attemptDir } }));
   process.exit(0);
 }
@@ -708,13 +724,13 @@ test('runReplay passes --prev-tree and prior-rounds.json on Round 2+ code replay
         {
           round: 1, candidateCommit: r1Sha,
           attempts: [{ attempt: 1, status: 'completed', seconds: 10, agents: [] }],
-          review: { findings: [{ id: 'R1:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 2, line_end: 2, claim: 'R1 null bug' }] },
+          review: { findings: [{ id: 'R1:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 2, line_end: 2, claim: 'Null input returns NaN' }] },
           verdict: { verdicts: [{ id: 'R1:F1', verdict: 'confirm', fixed: false }] },
         },
         {
           round: 2, candidateCommit: r2Sha,
           attempts: [{ attempt: 1, status: 'completed', seconds: 8, agents: [] }],
-          review: { findings: [{ id: 'R2:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 3, line_end: 3, claim: 'SECRET_R2_FINDING_DO_NOT_LEAK' }] },
+          review: { findings: [{ id: 'R2:F1', backendId: 'F1', severity: 'blocking', status: 'agreed', file: 'app.js', line_start: 3, line_end: 3, claim: 'SECRET_R2_FINDING_DO_NOT_LEAK: null input still returns NaN' }] },
           verdict: { verdicts: [{ id: 'R2:F1', verdict: 'confirm', fixed: true }] },
         },
       ],
@@ -811,9 +827,272 @@ fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify({
     const cliBadMin = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-bad-min'), '--variant', '{"name":"v"}', '--min-round', '0', '--dry-run'], { encoding: 'utf8' });
     assert.equal(cliBadMin.status, 2);
     assert.match(cliBadMin.stderr, /min-round/i);
+    const cliMax1 = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-max1'), '--variant', '{"name":"v"}', '--max-round', '1', '--dry-run'], { encoding: 'utf8' });
+    assert.equal(cliMax1.status, 0, cliMax1.stderr);
+    assert.deepEqual(JSON.parse(cliMax1.stdout).schedule.map(s => s.round), [1]);
+    const cliBadMax = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-bad-max'), '--variant', '{"name":"v"}', '--min-round', '2', '--max-round', '1', '--dry-run'], { encoding: 'utf8' });
+    assert.equal(cliBadMax.status, 2);
+    assert.match(cliBadMax.stderr, /max-round/i);
     const cliBadRep = spawnSync(process.execPath, ['scripts/replay-benchmark.mjs', 'run', '--suite', suiteDir, '--out', path.join(dir, 'cli-bad-rep'), '--variant', '{"name":"v"}', '--repeats', '0', '--dry-run'], { encoding: 'utf8' });
     assert.equal(cliBadRep.status, 2);
     assert.match(cliBadRep.stderr, /repeats/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('curated keywords score known blockers by claim, not by line proximity', () => {
+  const codeMjs = 'skills/cross-debate/scripts/code.mjs';
+  const blocking = (file, line_start, claim) => ({ severity: 'blocking', status: 'agreed', file, line_start, claim });
+  const agentFiles = {
+    id: 'R2:F3', round: 2, file: codeMjs, line_start: 578,
+    claim: 'Agent instruction files without a Markdown extension bypass the mandatory second review.',
+    keywords: [['agent instruction', 'cursor', 'agents.md'], ['extension', 'markdown', 'cursor']],
+  };
+  const secretScan = {
+    id: 'R1:F2', round: 1, file: codeMjs, line_start: 583,
+    claim: 'Code-only advisory amendments can receive a passed receipt containing a newly introduced credential.',
+    keywords: [['secret', 'credential'], ['advisory', 'code-only']],
+  };
+
+  // Eight lines away in the same function, but a different defect.
+  const credentialAt570 = blocking(codeMjs, 570, "A code-only advisory amendment can still receive a passed receipt with a new credential when Git suppresses the file's textual diff.");
+  assert.deepEqual(matchCodeBlockers([agentFiles], [credentialAt570]), []);
+  assert.deepEqual(matchCodeBlockers([agentFiles], [blocking(codeMjs, 578, 'A fixed advisory can let changes to Cursor agent instructions skip another review round.')]), ['R2:F3']);
+
+  // The real defect reported in the scanner's file counts; a nearby unrelated finding in the expected file does not.
+  assert.deepEqual(matchCodeBlockers([secretScan], [
+    blocking(codeMjs, 574, 'Cursor instruction changes can receive an agreed stop through the advisory path.'),
+    blocking('skills/cross-debate/scripts/lib/editorial.mjs', 137, 'The amendment secret scan omits context lines and skips code-only advisory amendments entirely.'),
+  ]), ['R1:F2']);
+
+  // Without keywords, nearness alone no longer counts: the claims must share vocabulary.
+  const { keywords, ...uncurated } = agentFiles;
+  assert.ok(keywords);
+  assert.deepEqual(matchCodeBlockers([uncurated], [credentialAt570]), []);
+
+  // The uncurated fallback needs a named file and numeric lines on both sides, not just shared claim words.
+  const nanClaim = 'Null input makes calc return NaN in the summary';
+  const nearby = blocking('app.js', 12, 'calc returns NaN when the input is null');
+  assert.deepEqual(matchCodeBlockers([{ id: 'R1:F1', file: 'app.js', line_start: 10, claim: nanClaim }], [nearby]), ['R1:F1']);
+  assert.deepEqual(matchCodeBlockers([{ id: 'R1:F1', file: 'app.js', claim: nanClaim }], [nearby]), [], 'expected blocker without a line');
+  assert.deepEqual(matchCodeBlockers([{ id: 'R1:F1', line_start: 10, claim: nanClaim }], [nearby]), [], 'expected blocker without a file');
+  assert.deepEqual(matchCodeBlockers([{ id: 'R1:F1', file: 'app.js', line_start: 10, claim: nanClaim }], [{ ...nearby, line_start: undefined }]), [], 'finding without a line');
+
+  // Plan blockers: shared section and domain words are not enough once keywords are curated.
+  const reindex = {
+    id: 'F1', round: 1, where: 'Step 3, price lookup',
+    claim: 'pandas.Series(prices, index=sku) reindexes prices by SKU instead of pairing values positionally.',
+    keywords: [['pandas.series(', 'series(prices'], ['index=sku', 'reindex']],
+  };
+  assert.deepEqual(matchPlanBlockers([reindex], [{ severity: 'blocking', where: 'Step 3, price lookup', claim: 'Trimming the SKU before the lookup changes which catalog rows the query returns.' }]), []);
+  assert.deepEqual(matchPlanBlockers([reindex], [{ severity: 'blocking', where: 'Step 3', claim: 'Building the lookup with pandas.Series(prices, index=sku) aligns on the index and nulls every price.' }]), ['R1:F1']);
+});
+
+test('rescore re-scores saved code and plan trials and rejects keywords for unknown blockers', () => {
+  const dir = makeTmp('debate-bench-rescore-');
+  try {
+    const suiteDir = path.join(dir, 'suite');
+    const outDir = path.join(dir, 'replay');
+    const writeJson = (file, doc) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(doc)); };
+
+    const codeBlocker = { round: 2, id: 'R2:F3', file: 'code.mjs', line_start: 578, severity: 'blocking', orchestratorVerdict: 'confirm', fixed: true, claim: 'Agent instruction files without a Markdown extension bypass the mandatory second review.' };
+    writeJson(path.join(suiteDir, 'fixtures', 'code-x', 'expected.json'), { id: 'code-x', kind: 'code', knownBlockers: [codeBlocker], findings: [codeBlocker] });
+    writeJson(path.join(suiteDir, 'fixtures', 'code-x', 'blocker-keywords.json'), { 'R2:F3': [['agent instruction', 'cursor'], ['extension', 'markdown', 'cursor']] });
+    const codeTrial = (arm, line_start, claim) => writeJson(path.join(outDir, `code-x-r2-rep1-${arm}`, 'run.json'), {
+      stages: { final: { doc: { findings: [{ severity: 'blocking', status: 'agreed', file: 'code.mjs', line_start, claim }] } } },
+    });
+    codeTrial('baseline', 578, 'A fixed advisory can let changes to Cursor agent instructions skip another review round.');
+    codeTrial('variant', 570, 'An advisory amendment can receive a passed receipt with a new credential when Git treats the file as binary.');
+
+    // The baseline's replayed round 2 found nothing, and its seeded round 1 history holds a matching claim that must
+    // not count; the variant's replayed round 2 holds the match.
+    const planBlocker = { round: 2, id: 'F1', where: 'Step 2', severity: 'blocking', claim: 'Missing token expiration validation on refresh endpoint' };
+    writeJson(path.join(suiteDir, 'fixtures', 'plan-x', 'expected.json'), { id: 'plan-x', kind: 'plan', knownBlockers: [planBlocker], findings: [planBlocker] });
+    for (const arm of ['baseline', 'variant']) {
+      writeJson(path.join(outDir, `plan-x-r2-rep1-${arm}`, 'debate-home', 'runs', 'run-1', 'run.json'), { rounds: [
+        { round: 1, attempts: [], review: { findings: [{ id: 'F1', severity: 'blocking', where: 'Step 2', claim: 'Refresh endpoint lacks token expiration validation' }] } },
+        { round: 2, attempts: [{ attempt: 1 }], review: { findings: arm === 'variant' ? [{ id: 'F1', severity: 'blocking', where: 'Step 2', claim: 'Refresh endpoint lacks token expiration validation' }] : [] } },
+      ] });
+    }
+
+    const row = (fixtureId, arm) => ({ fixtureId, round: 2, repeat: 1, arm, elapsedSec: 10, inputTokens: 1, outputTokens: 1, blockersExpected: 1, blockersMatched: 1, invalidOutput: false });
+    const resultsFile = path.join(outDir, 'results.json');
+    writeJson(resultsFile, { baseline: { name: 'full' }, variant: { name: 'incremental' }, results: {
+      baseline: { code: [row('code-x', 'full')], plan: [row('plan-x', 'full')] },
+      variant: { code: [row('code-x', 'incremental')], plan: [row('plan-x', 'incremental')] },
+    } });
+
+    // A custom output file leaves the permissions of its existing directory alone.
+    const sharedDir = path.join(dir, 'shared');
+    fs.mkdirSync(sharedDir, { mode: 0o755 });
+    fs.chmodSync(sharedDir, 0o755);
+    const res = spawnSync(process.execPath, [SCRIPT, 'rescore', '--suite', suiteDir, '--results', resultsFile, '--out', path.join(sharedDir, 'comparison.json'), '--format', 'markdown'], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755);
+    const rescored = JSON.parse(fs.readFileSync(path.join(sharedDir, 'comparison.json'), 'utf8'));
+    assert.deepEqual(rescored.results.baseline.code[0].matchedBlockerIds, ['R2:F3']);
+    assert.equal(rescored.results.variant.code[0].blockersMatched, 0);
+    assert.equal(rescored.results.baseline.plan[0].blockersMatched, 0, 'seeded history findings must not count for the replayed round');
+    assert.deepEqual(rescored.results.variant.plan[0].matchedBlockerIds, ['R2:F1']);
+    assert.equal(rescored.comparison.plan.blockerRecallBaseline, 0);
+    assert.equal(rescored.comparison.plan.blockerRecallVariant, 1);
+    assert.equal(rescored.comparison.code.blockerRecallBaseline, 1);
+    assert.equal(rescored.comparison.code.blockerRecallVariant, 0);
+    assert.equal(rescored.comparison.code.uncuratedBlockerTrials, 0);
+    assert.equal(rescored.comparison.plan.uncuratedBlockerTrials, 2);
+    assert.match(res.stdout, /Known blocker recall \(keywords-1to1\): 1 -> 0\n/);
+    assert.match(res.stdout, /2 trial\(s\) scored by the uncurated claim-word fallback/);
+    assert.equal(JSON.parse(fs.readFileSync(resultsFile, 'utf8')).results.variant.code[0].blockersMatched, 1, 'the original results stay untouched');
+
+    // A trial recorded as valid whose review is gone fails rescoring instead of scoring zero matches.
+    const rescore = () => spawnSync(process.execPath, [SCRIPT, 'rescore', '--suite', suiteDir, '--results', resultsFile], { encoding: 'utf8' });
+    const variantCodeRun = path.join(outDir, 'code-x-r2-rep1-variant', 'run.json');
+    const savedCodeRun = fs.readFileSync(variantCodeRun, 'utf8');
+    fs.rmSync(variantCodeRun);
+    const lostCode = rescore();
+    assert.equal(lostCode.status, 2);
+    assert.match(lostCode.stderr, /code-x-r2-rep1-variant: no readable final findings/);
+    const savedResults = fs.readFileSync(resultsFile, 'utf8');
+    const withInvalid = JSON.parse(savedResults);
+    withInvalid.results.variant.code[0].invalidOutput = true;
+    writeJson(resultsFile, withInvalid);
+    assert.equal(rescore().status, 0, 'an invalid trial has no review to lose');
+    fs.writeFileSync(resultsFile, savedResults);
+    fs.writeFileSync(variantCodeRun, savedCodeRun);
+    const baselinePlanRun = path.join(outDir, 'plan-x-r2-rep1-baseline', 'debate-home', 'runs', 'run-1', 'run.json');
+    const savedPlanRun = fs.readFileSync(baselinePlanRun, 'utf8');
+    writeJson(baselinePlanRun, { rounds: JSON.parse(savedPlanRun).rounds.filter(r => r.round === 1) });
+    const lostPlan = rescore();
+    assert.equal(lostPlan.status, 2);
+    assert.match(lostPlan.stderr, /plan-x-r2-rep1-baseline: no recorded review for round 2/);
+    fs.writeFileSync(baselinePlanRun, savedPlanRun);
+
+    writeJson(path.join(suiteDir, 'fixtures', 'code-x', 'blocker-keywords.json'), { 'R2:F9': [['agent']] });
+    const unknown = spawnSync(process.execPath, [SCRIPT, 'rescore', '--suite', suiteDir, '--results', resultsFile], { encoding: 'utf8' });
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /unknown blocker R2:F9/);
+    writeJson(path.join(suiteDir, 'fixtures', 'code-x', 'blocker-keywords.json'), { 'R2:F3': [[]] });
+    const empty = spawnSync(process.execPath, [SCRIPT, 'rescore', '--suite', suiteDir, '--results', resultsFile], { encoding: 'utf8' });
+    assert.match(empty.stderr, /non-empty array of non-empty string arrays/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan fixtures freeze the commit their run reviewed, never the repository HEAD at freeze time', () => {
+  const dir = makeTmp('debate-bench-plan-commit-');
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo);
+    const git = (args, date) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: { ...process.env, ...(date ? { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } : {}) } }).trim();
+    git(['init', '-q']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 1;\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'reviewed'], '2026-12-01T10:00:00Z');
+    const reviewedSha = git(['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2; // the planned work, landed later\n');
+    git(['commit', '-q', '-am', 'later'], '2026-12-05T10:00:00Z');
+    const laterSha = git(['rev-parse', 'HEAD']);
+
+    const home = path.join(dir, 'home');
+    const planRun = (runId, extra) => {
+      fs.mkdirSync(path.join(home, 'runs', runId, 'round-1'), { recursive: true });
+      fs.writeFileSync(path.join(home, 'runs', runId, 'round-1', 'plan.md'), '# Plan\n');
+      fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify({
+        schema: 'debate.run.v1', kind: 'plan', runId, seat: 'claude', cwd: repo, createdAt: '2026-12-03T00:00:00.000Z', outcome: 'completed',
+        rounds: [{ round: 1, planPath: 'round-1/plan.md', attempts: [], review: { rating: 8, findings: [] }, verdict: { verdicts: [] } }],
+        ...extra,
+      }));
+    };
+    planRun('77777777-7777-4777-8777-777777777771', {});
+    planRun('77777777-7777-4777-8777-777777777772', { repoHead: laterSha });
+    planRun('77777777-7777-4777-8777-777777777773', { createdAt: '2026-11-01T00:00:00.000Z' });
+
+    const outDir = path.join(dir, 'suite');
+    freezeSuite({ home, outDir, manifest: [
+      { id: 'p-reflog', kind: 'plan', runId: '77777777-7777-4777-8777-777777777771', repoPath: repo },
+      { id: 'p-recorded', kind: 'plan', runId: '77777777-7777-4777-8777-777777777772', repoPath: repo },
+      { id: 'p-pinned', kind: 'plan', runId: '77777777-7777-4777-8777-777777777773', repoPath: repo, repoCommit: reviewedSha.slice(0, 7) },
+    ] });
+    const frozen = id => JSON.parse(fs.readFileSync(path.join(outDir, 'fixtures', id, 'fixture.json'), 'utf8'));
+    assert.deepEqual([frozen('p-reflog').repoCommit, frozen('p-reflog').repoCommitSource], [reviewedSha, 'reflog']);
+    assert.deepEqual([frozen('p-recorded').repoCommit, frozen('p-recorded').repoCommitSource], [laterSha, 'run']);
+    assert.deepEqual([frozen('p-pinned').repoCommit, frozen('p-pinned').repoCommitSource], [reviewedSha, 'manifest']);
+    const checkout = path.join(dir, 'checkout');
+    checkoutPlanRepo(outDir, 'p-reflog', checkout);
+    assert.equal(fs.readFileSync(path.join(checkout, 'app.js'), 'utf8'), 'export const v = 1;\n');
+
+    // A run older than the reflog, with no record and no pin, cannot be frozen at a guessed commit.
+    assert.throws(() => freezeSuite({ home, outDir: path.join(dir, 'suite-2'), manifest: [
+      { id: 'p-unknown', kind: 'plan', runId: '77777777-7777-4777-8777-777777777773', repoPath: repo },
+    ] }), /set repoCommit for p-unknown in the manifest/);
+    assert.throws(() => freezeSuite({ home, outDir: path.join(dir, 'suite-3'), manifest: [
+      { id: 'p-bad-pin', kind: 'plan', runId: '77777777-7777-4777-8777-777777777773', repoPath: repo, repoCommit: 'deadbeef' },
+    ] }), /manifest commit deadbeef is not in/);
+
+    // Git translates its reflog warning; a translated warning must not let the oldest entry stand in.
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/bash
+case "$*" in
+  *'HEAD@{'*) "${realGit}" "$@" 2> >(sed "s/only goes back to/ne remonte qu'à/" >&2); status=$?; wait; exit $status ;;
+esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+    try {
+      assert.throws(() => freezeSuite({ home, outDir: path.join(dir, 'suite-4'), manifest: [
+        { id: 'p-localized', kind: 'plan', runId: '77777777-7777-4777-8777-777777777773', repoPath: repo },
+      ] }), /set repoCommit for p-localized in the manifest/);
+    } finally {
+      process.env.PATH = savedPath;
+    }
+
+    // A recorded commit from a worktree that no longer exists needs a repoPath, not an empty checkout.
+    planRun('77777777-7777-4777-8777-777777777774', { cwd: path.join(dir, 'deleted-worktree'), repoHead: reviewedSha });
+    assert.throws(() => freezeSuite({ home, outDir: path.join(dir, 'suite-5'), manifest: [
+      { id: 'p-gone', kind: 'plan', runId: '77777777-7777-4777-8777-777777777774' },
+    ] }), /no Git repository is available to freeze it from; set repoPath/);
+
+    // Symbolic revisions resolve to the current tip, so pins must be hexadecimal commit IDs.
+    for (const pin of ['HEAD', 'master']) {
+      assert.throws(() => freezeSuite({ home, outDir: path.join(dir, `suite-pin-${pin}`), manifest: [
+        { id: 'p-symbolic', kind: 'plan', runId: '77777777-7777-4777-8777-777777777773', repoPath: repo, repoCommit: pin },
+      ] }), /manifest commit .* must be a hexadecimal commit ID/);
+    }
+    planRun('77777777-7777-4777-8777-777777777777', { repoHead: 'HEAD' });
+    assert.throws(() => freezeSuite({ home, outDir: path.join(dir, 'suite-run-symbolic'), manifest: [
+      { id: 'p-run-symbolic', kind: 'plan', runId: '77777777-7777-4777-8777-777777777777', repoPath: repo },
+    ] }), /run commit HEAD must be a hexadecimal commit ID/);
+
+    // A run reviewed outside Git stays repository-free even after its directory becomes a repository.
+    const laterRepo = path.join(dir, 'later-repo');
+    fs.mkdirSync(laterRepo);
+    planRun('77777777-7777-4777-8777-777777777778', { cwd: laterRepo, repoHead: null });
+    execFileSync('git', ['-C', laterRepo, 'init', '-q']);
+    fs.writeFileSync(path.join(laterRepo, 'notes.md'), 'later\n');
+    execFileSync('git', ['-C', laterRepo, '-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-q', '--allow-empty', '-m', 'later']);
+    freezeSuite({ home, outDir: path.join(dir, 'suite-later-repo'), manifest: [
+      { id: 'p-later-repo', kind: 'plan', runId: '77777777-7777-4777-8777-777777777778' },
+    ] });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'suite-later-repo', 'fixtures', 'p-later-repo', 'fixture.json'), 'utf8')).bundlePath, null);
+
+    // An older run (no repoHead field) whose checkout is gone has unknown provenance and is rejected.
+    planRun('77777777-7777-4777-8777-777777777775', { cwd: path.join(dir, 'deleted-worktree') });
+    assert.throws(() => freezeSuite({ home, outDir: path.join(dir, 'suite-6'), manifest: [
+      { id: 'p-gone-old', kind: 'plan', runId: '77777777-7777-4777-8777-777777777775' },
+    ] }), /checkout .*deleted-worktree no longer exists; set repoPath and repoCommit/);
+    // A run that recorded repoHead: null reviewed outside Git and still freezes without a repository.
+    planRun('77777777-7777-4777-8777-777777777776', { cwd: path.join(dir, 'deleted-worktree'), repoHead: null });
+    freezeSuite({ home, outDir: path.join(dir, 'suite-7'), manifest: [
+      { id: 'p-outside-git', kind: 'plan', runId: '77777777-7777-4777-8777-777777777776' },
+    ] });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'suite-7', 'fixtures', 'p-outside-git', 'fixture.json'), 'utf8')).bundlePath, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
