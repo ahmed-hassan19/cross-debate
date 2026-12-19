@@ -67,6 +67,7 @@ Use `setup doctor --agent <host> --cwd <project>` to see effective bindings and 
 | `<DEBATE_HOME>/settings.json` `opencodeKeepPlugins` | Plugins isolated OpenCode 2.x reviewers keep, such as the plugin that defines a lane's provider; set with `setup lanes --opencode-keep-plugin <path> --write` ([details](../skills/cross-debate/references/operations.md#opencode-isolation)) |
 | `<DEBATE_HOME>/settings.json` `reviewContextIndex` (`DEBATE_REVIEW_CONTEXT_INDEX`) | Precompute `.debate-review/context-index.txt` (touched symbols, bounded direct callers/references, and matching tests) for code reviews (`true` by default; set to `false` or `DEBATE_REVIEW_CONTEXT_INDEX=0` to disable) |
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to re-enable) |
+| `<DEBATE_HOME>/settings.json` `planSessionReuse` (`DEBATE_PLAN_SESSION_REUSE`) | Reuse each plan reviewer's prior CLI session across rounds (`true` by default; set to `false` or `DEBATE_PLAN_SESSION_REUSE=0` to start fresh every round) |
 | `~/.cache/debate-review/` | Standalone PR/local review artifacts |
 
 `npx --yes cross-debate stats --since 30d` shows local review statistics. Its `gates` section counts how often

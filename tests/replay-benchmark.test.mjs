@@ -18,6 +18,7 @@ import {
   validateFixtureId,
   matchCodeBlockers,
   matchPlanBlockers,
+  resolvePlanAgentDirs,
 } from '../scripts/replay-benchmark.mjs';
 
 const SCRIPT = path.resolve('scripts/replay-benchmark.mjs');
@@ -1093,6 +1094,302 @@ exec "${realGit}" "$@"
       { id: 'p-outside-git', kind: 'plan', runId: '77777777-7777-4777-8777-777777777776' },
     ] });
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'suite-7', 'fixtures', 'p-outside-git', 'fixture.json'), 'utf8')).bundlePath, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runReplay --chain-plan-rounds chains R1 -> synthetic verdict -> R2 in one shared DEBATE_HOME and tracks per-agent resume metrics', () => {
+  const dir = makeTmp('debate-bench-chain-');
+  try {
+    const repo = path.join(dir, 'repo');
+    initRepo(repo);
+    const home = path.join(dir, 'home');
+    const planRunId = '88888888-8888-4888-8888-888888888888';
+    const planDir = path.join(home, 'runs', planRunId);
+    fs.mkdirSync(path.join(planDir, 'round-1'), { recursive: true });
+    fs.mkdirSync(path.join(planDir, 'round-2'), { recursive: true });
+    fs.writeFileSync(path.join(planDir, 'round-1', 'plan.md'), '# Plan\n## Retries\nRetry forever.\n');
+    fs.writeFileSync(path.join(planDir, 'round-2', 'plan.md'), '# Plan\n## Retries\nCap retries at 3.\n');
+    fs.writeFileSync(path.join(planDir, 'run.json'), JSON.stringify({
+      schema: 'debate.run.v1', kind: 'plan', runId: planRunId, seat: 'claude', cwd: repo, repoHead: execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), outcome: 'completed',
+      rounds: [
+        {
+          round: 1, planPath: 'round-1/plan.md',
+          attempts: [{ attempt: 1, status: 'completed', seconds: 10, agents: [] }],
+          review: { rating: 6, findings: [{ id: 'F1', severity: 'blocking', where: 'Retries', claim: 'Retry loop unbounded' }] },
+          verdict: { verdicts: [{ id: 'F1', verdict: 'confirm', change: 'Cap retries' }] },
+        },
+        {
+          round: 2, planPath: 'round-2/plan.md',
+          attempts: [{ attempt: 1, status: 'completed', seconds: 8, agents: [] }],
+          review: { rating: 9, findings: [] },
+          verdict: { verdicts: [] },
+        },
+      ],
+    }));
+
+    const suiteDir = path.join(dir, 'suite');
+    freezeSuite({ home, outDir: suiteDir, manifest: [{ id: 'plan-chain-2r', kind: 'plan', runId: planRunId, repoPath: repo }] });
+
+    assert.throws(() => runReplay({
+      suiteDir, outDir: path.join(dir, 'bad-chain'), variantSpec: { name: 'v' },
+      chainPlanRounds: true, minRound: 2, dryRun: true,
+    }), /chain-plan-rounds requires --min-round 1/i);
+
+    const logFile = path.join(dir, 'chain-calls.jsonl');
+    const stubCli = path.join(dir, 'stub-chain.mjs');
+    fs.writeFileSync(stubCli, `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const argv = process.argv.slice(2);
+const home = process.env.DEBATE_HOME;
+const reuse = process.env.DEBATE_PLAN_SESSION_REUSE === '1';
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: argv.slice(0, 3), home, reuse }) + '\\n');
+if (argv[0] === 'plan' && argv[1] === 'review') {
+  const runIdx = argv.indexOf('--run');
+  if (runIdx === -1) {
+    const runId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const attemptDir = path.join(home, 'runs', runId, 'round-1', 'attempt-1');
+    fs.mkdirSync(path.join(attemptDir, 'relay'), { recursive: true });
+    fs.mkdirSync(path.join(attemptDir, 'relay-secondary-1'), { recursive: true });
+    fs.writeFileSync(path.join(attemptDir, 'relay', 'result.json'), JSON.stringify({ status: 'completed' }));
+    fs.writeFileSync(path.join(attemptDir, 'relay', 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10000, cached_input_tokens: 2000, output_tokens: 200 } }) + '\\n');
+    fs.writeFileSync(path.join(attemptDir, 'relay-secondary-1', 'result.json'), JSON.stringify({ status: 'completed', usage: { input_tokens: 1000, cache_read_input_tokens: 4000, cache_creation_input_tokens: 500, output_tokens: 150 }, totalCostUsd: 0.05 }));
+    fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify({
+      runId, kind: 'plan',
+      rounds: [{
+        round: 1,
+        review: { findings: [{ id: 'F1', severity: 'blocking', where: 'Retries', claim: 'Retry loop unbounded', evidence: 'plan.md:2' }] },
+        attempts: [{
+          attempt: 1,
+          agents: [
+            { stage: 'primary', implementer: 'codex', model: 'gpt-5.4', status: 'completed', sessionId: 'codex-r1', seconds: 4 },
+            { stage: 'secondary-1', implementer: 'claude', model: 'claude-sonnet', status: 'completed', sessionId: 'claude-r1', seconds: 3 },
+          ],
+        }],
+      }],
+    }));
+    console.log(JSON.stringify({
+      ok: true, runId, round: 1, runStatus: 'awaiting_verdict', rating: 6,
+      findings: [{ id: 'F1', severity: 'blocking', where: 'Retries', claim: 'Retry loop unbounded', evidence: 'plan.md:2' }],
+      assumptions: [{ id: 'A1', decision: 'Cap?', recommended: '3', options: ['3', '5'] }],
+      contests: [],
+      artifacts: { attemptDir },
+    }));
+    process.exit(0);
+  }
+  const runId = argv[runIdx + 1];
+  const cur = JSON.parse(fs.readFileSync(path.join(home, 'runs', runId, 'run.json'), 'utf8'));
+  const attemptDir = path.join(home, 'runs', runId, 'round-2', 'attempt-1');
+  fs.mkdirSync(path.join(attemptDir, 'relay'), { recursive: true });
+  fs.mkdirSync(path.join(attemptDir, 'relay-secondary-1'), { recursive: true });
+  fs.writeFileSync(path.join(attemptDir, 'relay', 'result.json'), JSON.stringify({ status: 'completed' }));
+  fs.writeFileSync(path.join(attemptDir, 'relay', 'events.jsonl'), JSON.stringify({ type: 'turn.completed', usage: { input_tokens: reuse ? 4000 : 12000, cached_input_tokens: reuse ? 3500 : 2000, output_tokens: 100 } }) + '\\n');
+  fs.writeFileSync(path.join(attemptDir, 'relay-secondary-1', 'result.json'), JSON.stringify({ status: 'completed', usage: { input_tokens: 500, cache_read_input_tokens: reuse ? 3000 : 7000, cache_creation_input_tokens: 200, output_tokens: 80 }, totalCostUsd: 0.02 }));
+  cur.rounds.push({
+    round: 2,
+    review: { findings: [] },
+    attempts: [{
+      attempt: 1,
+      agents: [
+        { stage: 'primary', implementer: 'codex', model: 'gpt-5.4', status: 'completed', sessionId: 'codex-r1', ...(reuse ? { resumedSession: 'codex-r1' } : {}), seconds: 2 },
+        { stage: 'secondary-1', implementer: 'claude', model: 'claude-sonnet', status: 'completed', sessionId: 'claude-r1', ...(reuse ? { resumedSession: 'claude-r1' } : {}), seconds: 2 },
+      ],
+    }],
+  });
+  fs.writeFileSync(path.join(home, 'runs', runId, 'run.json'), JSON.stringify(cur));
+  console.log(JSON.stringify({ ok: true, runId, round: 2, runStatus: 'awaiting_verdict', rating: 9, findings: [], assumptions: [], contests: [], artifacts: { attemptDir } }));
+  process.exit(0);
+}
+if (argv[0] === 'plan' && argv[1] === 'verdict') {
+  const verdictPath = argv[argv.indexOf('--verdicts') + 1];
+  const v = JSON.parse(fs.readFileSync(verdictPath, 'utf8'));
+  if (!v.verdicts.some(x => x.id === 'F1') || !v.assumptions.some(x => x.id === 'A1')) process.exit(4);
+  console.log(JSON.stringify({ ok: true, runStatus: 'continue' }));
+  process.exit(0);
+}
+process.exit(2);
+`, { mode: 0o755 });
+
+    const outDir = path.join(dir, 'chain-out');
+    const payload = runReplay({
+      suiteDir,
+      outDir,
+      kindFilter: 'plan',
+      chainPlanRounds: true,
+      baselineSpec: { name: 'fresh', env: { DEBATE_PLAN_SESSION_REUSE: '0' } },
+      variantSpec: { name: 'session-reuse', env: { DEBATE_PLAN_SESSION_REUSE: '1' } },
+      cliPath: stubCli,
+    });
+
+    assert.equal(payload.results.baseline.plan.length, 2);
+    assert.equal(payload.results.variant.plan.length, 2);
+    const varR2 = payload.results.variant.plan.find(r => r.round === 2);
+    const baseR2 = payload.results.baseline.plan.find(r => r.round === 2);
+    assert.equal(varR2.chained, true);
+    assert.equal(varR2.resumedCount, 2);
+    assert.equal(baseR2.resumedCount, 0);
+    assert.equal(varR2.agents.length, 2);
+    assert.equal(varR2.agents[0].resumedSession, 'codex-r1');
+    assert.equal(varR2.agents[1].resumedSession, 'claude-r1');
+    assert.ok(payload.comparison.plan.inputTokenDeltaPct < 0);
+
+    const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const varCalls = calls.filter(c => c.reuse);
+    assert.equal(varCalls.length, 3, 'review R1 -> verdict R1 -> review R2');
+    assert.equal(new Set(varCalls.map(c => c.home)).size, 1, 'all chained calls in one arm must share DEBATE_HOME');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('replay-benchmark handles session-fallback relay dirs, normalized frozen Claude costs, and later-round preflight failures', () => {
+  const dir = makeTmp('debate-replay-session-edge-');
+  try {
+    // 1. resolvePlanAgentDirs maps session fallback -> relay-fresh and subsequent lane failover -> relay-fallback-1
+    const attemptDir = path.join(dir, 'attempt-1');
+    const resolved = resolvePlanAgentDirs(attemptDir, [
+      { stage: 'primary', implementer: 'codex', supersededBySessionFallback: true },
+      { stage: 'primary', implementer: 'codex', supersededByFailover: true },
+      { stage: 'primary', implementer: 'claude' },
+      { stage: 'secondary-1', implementer: 'claude', supersededBySessionFallback: true },
+      { stage: 'secondary-1', implementer: 'claude' },
+    ]);
+    assert.deepEqual(resolved.map(r => path.basename(r.dir)), [
+      'relay',
+      'relay-fresh',
+      'relay-fallback-1',
+      'relay-secondary-1',
+      'relay-secondary-1-fresh',
+    ]);
+
+    // 2. freezeSuite + analyzeSuite prefers normalized agent.cost over raw cumulative Claude totalCostUsd
+    const debateHome = path.join(dir, 'home');
+    const runId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const runRoot = path.join(debateHome, 'runs', runId);
+    const r1Relay = path.join(runRoot, 'round-1', 'attempt-1', 'relay');
+    const r2Relay = path.join(runRoot, 'round-2', 'attempt-1', 'relay');
+    const r2Fresh = path.join(runRoot, 'round-2', 'attempt-1', 'relay-fresh');
+    fs.mkdirSync(r1Relay, { recursive: true });
+    fs.mkdirSync(r2Relay, { recursive: true });
+    fs.mkdirSync(r2Fresh, { recursive: true });
+    fs.writeFileSync(path.join(runRoot, 'round-1', 'plan.md'), '# Plan\nRound 1.\n');
+    fs.writeFileSync(path.join(runRoot, 'round-2', 'plan.md'), '# Plan\nRound 2.\n');
+    fs.writeFileSync(path.join(r1Relay, 'result.json'), JSON.stringify({ status: 'completed', usage: { input_tokens: 100, output_tokens: 50 }, totalCostUsd: 2.2304334 }));
+    fs.writeFileSync(path.join(r2Relay, 'result.json'), JSON.stringify({ status: 'failed', error: 'No conversation found' }));
+    fs.writeFileSync(path.join(r2Fresh, 'result.json'), JSON.stringify({ status: 'completed', usage: { input_tokens: 200, output_tokens: 75 }, totalCostUsd: 3.0848998 }));
+    fs.writeFileSync(path.join(runRoot, 'run.json'), JSON.stringify({
+      runId,
+      kind: 'plan',
+      seat: 'claude',
+      cwd: dir,
+      repoHead: null,
+      rounds: [
+        {
+          round: 1,
+          planPath: 'round-1/plan.md',
+          review: { rating: 6, findings: [] },
+          attempts: [{
+            attempt: 1,
+            dir: 'round-1/attempt-1',
+            agents: [{ stage: 'primary', implementer: 'claude', model: 'claude-fable-5-2', status: 'completed', seconds: 10, cost: 2.2304334 }],
+          }],
+        },
+        {
+          round: 2,
+          planPath: 'round-2/plan.md',
+          review: { rating: 9, findings: [] },
+          attempts: [{
+            attempt: 1,
+            dir: 'round-2/attempt-1',
+            agents: [
+              { stage: 'primary', implementer: 'claude', model: 'claude-fable-5-2', status: 'failed', supersededBySessionFallback: true, seconds: 1 },
+              { stage: 'primary', implementer: 'claude', model: 'claude-fable-5-2', status: 'completed', seconds: 5, cost: 0.8544664, cumulativeSessionCost: 3.0848998 },
+            ],
+          }],
+        },
+      ],
+    }));
+
+    const suiteDir = path.join(dir, 'suite');
+    freezeSuite({
+      home: debateHome,
+      outDir: suiteDir,
+      manifest: [{ id: 'plan-resumed-cost', kind: 'plan', runId }],
+    });
+    const analyzed = analyzeSuite(suiteDir);
+    assert.equal(Number(analyzed.plan.reviewerTokens.costUsd.total.toFixed(7)), 3.0848998, 'frozen Claude cost must not double-count Round 1');
+    const r2Fixture = JSON.parse(fs.readFileSync(path.join(suiteDir, 'fixtures', 'plan-resumed-cost', 'fixture.json'), 'utf8'));
+    const r2Agents = r2Fixture.rounds.find(r => r.round === 2).agents;
+    assert.equal(r2Agents[1].usage.input, 200, 'fresh relay usage must be read from relay-fresh');
+
+    // 3. Later-round preflight failure in chained plan replay must NOT attribute Round 1 activity to Round 2
+    const preflightStub = path.join(dir, 'stub-preflight-fail.mjs');
+    fs.writeFileSync(preflightStub, `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const argv = process.argv.slice(2);
+const home = process.env.DEBATE_HOME;
+if (argv[0] === 'plan' && argv[1] === 'review') {
+  const runIdx = argv.indexOf('--run');
+  if (runIdx === -1) {
+    const rid = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const ad = path.join(home, 'runs', rid, 'round-1', 'attempt-1');
+    fs.mkdirSync(path.join(ad, 'relay'), { recursive: true });
+    fs.writeFileSync(path.join(ad, 'relay', 'result.json'), JSON.stringify({ status: 'completed', usage: { input_tokens: 9000, output_tokens: 300 }, totalCostUsd: 1.5 }));
+    fs.writeFileSync(path.join(home, 'runs', rid, 'run.json'), JSON.stringify({
+      runId: rid, kind: 'plan',
+      rounds: [{ round: 1, review: { findings: [] }, attempts: [{ attempt: 1, dir: 'round-1/attempt-1', agents: [{ stage: 'primary', implementer: 'claude', status: 'completed', seconds: 8, cost: 1.5 }] }] }],
+    }));
+    console.log(JSON.stringify({ ok: true, runId: rid, round: 1, runStatus: 'awaiting_verdict', rating: 6, findings: [], assumptions: [], contests: [], artifacts: { attemptDir: ad } }));
+    process.exit(0);
+  }
+  const rid = argv[runIdx + 1];
+  const r1Ad = path.join(home, 'runs', rid, 'round-1', 'attempt-1');
+  // Simulate planPreflight failure returning Round 1's reviewDoc before Round 2 exists
+  console.log(JSON.stringify({ ok: true, runId: rid, round: 1, runStatus: 'awaiting_verdict', rating: 6, findings: [{ id: 'F1' }], artifacts: { attemptDir: r1Ad } }));
+  process.exit(1);
+}
+if (argv[0] === 'plan' && argv[1] === 'verdict') {
+  console.log(JSON.stringify({ ok: true, runStatus: 'continue' }));
+  process.exit(0);
+}
+process.exit(2);
+`, { mode: 0o755 });
+
+    const outDir = path.join(dir, 'preflight-out');
+    const replay = runReplay({
+      suiteDir,
+      outDir,
+      kindFilter: 'plan',
+      chainPlanRounds: true,
+      baselineSpec: { name: 'base' },
+      variantSpec: { name: 'var' },
+      cliPath: preflightStub,
+    });
+    const r2Row = replay.results.baseline.plan.find(r => r.round === 2);
+    assert.equal(r2Row.invalidOutput, true);
+    assert.equal(r2Row.inputTokens, null, 'failed R2 preflight must not inherit R1 tokens');
+    assert.equal(r2Row.rating, null, 'failed R2 preflight must not inherit R1 rating');
+    assert.deepEqual(r2Row.agents, [], 'failed R2 preflight must not inherit R1 agents');
+
+    // 4. Crafted non-integer / traversal round values in fixture.json must be rejected before scheduling or writing
+    const evilFixturePath = path.join(suiteDir, 'fixtures', 'plan-resumed-cost', 'fixture.json');
+    const evilDoc = JSON.parse(fs.readFileSync(evilFixturePath, 'utf8'));
+    const escapedTarget = path.join(dir, 'escaped-outside.md');
+    evilDoc.rounds[0].round = `x/../../${path.basename(dir)}/escaped-outside`;
+    fs.writeFileSync(evilFixturePath, JSON.stringify(evilDoc));
+    assert.throws(() => runReplay({
+      suiteDir,
+      outDir: path.join(dir, 'traversal-out'),
+      kindFilter: 'plan',
+      chainPlanRounds: true,
+      baselineSpec: { name: 'base' },
+      variantSpec: { name: 'var' },
+      cliPath: preflightStub,
+    }), /round must be a positive integer/);
+    assert.equal(fs.existsSync(escapedTarget), false, 'traversal round must never write outside workDir');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
