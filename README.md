@@ -92,6 +92,18 @@ npx --yes cross-debate review https://github.com/OWNER/REPO/pull/123 --dry-run
 Both commands use models. Your agent hasn’t verified these findings. Remove `--dry-run` to post
 one comment review on GitHub.
 
+### No reviewer CLI?
+
+If your coding agent can start subagents on other models, it can run the same plan and code reviews
+itself. [Link the skill](docs/setup.md#native-mode-without-the-installer), skip the installer and ask:
+
+```text
+Use cross-debate in native mode to review this plan.
+```
+
+You pick the two reviewer models. Native mode sends the same prompts but has no automatic reviews,
+commit or push gates, or secrets scan. Your agent applies the rules on its own and says so in its report.
+
 ## When a reviewer hits a usage limit
 
 Give the reviewer a backup model. Cross Debate tries your backups in order when the provider

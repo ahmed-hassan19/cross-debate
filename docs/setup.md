@@ -77,3 +77,10 @@ The manual wizard also offers optional [ponytail](https://github.com/DietrichGeb
 checks and babysit-pr from [review-skills](https://github.com/amElnagdy/review-skills) for posted-review follow-up.
 The main installer adds neither. Bundled relays are pinned; other installed copies are ignored unless
 `DELEGATE_SKILLS_DIR` selects an override. Maintainers: [source update procedure](https://github.com/ahmed-hassan19/cross-debate/blob/main/CONTRIBUTING.md#updating-the-bundled-delegate-skills).
+
+## Native mode without the installer
+
+To use only [native mode](../skills/cross-debate/references/native.md), link the skill as in
+[manual installation](#manual-installation-on-node-18) and stop before `setup init`. No hooks or lanes are
+installed, so reviews run only when you ask, through your host's own subagents. Node is not required.
+If you later install hooks for that host, the agent uses CLI mode there.
