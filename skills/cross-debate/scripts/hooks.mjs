@@ -489,8 +489,11 @@ function onStop(ctx) {
   return codeStopGate({ ...ctx, identity: scope.identity });
 }
 
-/** Dispatch one hook event for a host. Returns { output, note }; output null means pass-through with no stdout. */
-export function handleHook(agent, event, payload, { home = debateHome(), env = process.env, now = Date.now() } = {}) {
+/**
+ * Dispatch one hook event for a host. Returns { output, note }; output null means pass-through with no stdout.
+ * `emit` receives the rendered output before the gate decision is recorded, so a slow stats write cannot hold it back.
+ */
+export function handleHook(agent, event, payload, { home = debateHome(), env = process.env, now = Date.now(), emit = null } = {}) {
   const host = Object.hasOwn(HOSTS, agent) ? HOSTS[agent] : null;
   if (!host) throw usage(`agent must be one of ${Object.keys(HOSTS).join('|')}`);
   const internal = Object.hasOwn(host.events, event) ? host.events[event] : null;
@@ -509,14 +512,16 @@ export function handleHook(agent, event, payload, { home = debateHome(), env = p
   const ctx = { host, seat: agent, event: internal, sessionId, cwd, input, home, now, deadline, gitOpts };
   const handlers = { SessionStart: onSessionStart, UserPromptSubmit: onUserPromptSubmit, PreToolUse: onPreToolUse, Stop: onStop };
   const { output, note } = handlers[internal](ctx);
+  const rendered = output ? host.render(event, output) : null;
+  if (rendered && emit) emit(rendered);
   if (output && output.kind !== 'context') recordGate(ctx, output, note);
-  return { output: output ? host.render(event, output) : null, note };
+  return { output: rendered, note };
 }
 /**
  * Count deny/block decisions in stats. The rendered text is not stored: it can echo a push remote with credentials.
- * Recording only spends what is left of the hook deadline (at most 500ms of lock wait), so a slow decision or a
- * contended stats file cannot delay it past the host's hook timeout; a failed or skipped write is logged, never
- * allowed to turn a deny into a pass.
+ * Runs after the decision is emitted and spends only what is left of the hook deadline (at most 500ms of lock wait);
+ * a failed or skipped write is logged. A host that kills the hook on timeout still has the decision on stdout, but
+ * whether it honours output from a killed hook is up to the host (the OpenCode plugin does).
  */
 function recordGate({ seat, sessionId, event, cwd, home, deadline }, { kind, text }, note) {
   const budgetMs = deadline - Date.now();
@@ -538,9 +543,9 @@ export function main(argv) {
   let payload;
   try { payload = JSON.parse(readStdin() || '{}'); } catch (e) { log(`invalid payload JSON: ${e.message}; passing`); return 0; }
   try {
-    const { output, note } = handleHook(agent, event, payload);
+    // Synchronous write: stdout to a pipe is asynchronous on macOS, and recording may block right after.
+    const { note } = handleHook(agent, event, payload, { emit: output => fs.writeSync(1, `${JSON.stringify(output)}\n`) });
     if (note) log(`${agent} ${event}: ${note}`);
-    if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch (e) {
     log(`${agent} ${event}: hook error, passing: ${e && e.message ? e.message : e}`);
   }

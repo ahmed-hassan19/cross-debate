@@ -87,6 +87,14 @@ test('gate denials are recorded as audit rows and summarized by stats; a failed 
   assert.equal(gate('git push origin main', lockedHome).output.deny, true);
   assert.ok(Date.now() - started < 3000, 'a held stats lock does not delay the denial toward the host hook timeout');
 
+  const orderHome = path.join(SCRATCH, 'order-stats-home');
+  common.ensureHome(orderHome);
+  let recordedAtEmit = null;
+  const emitted = hooks.handleHook('opencode', 'tool.execute.before', { sessionID, directory: repo, tool: 'bash', args: { command: 'git push origin main' } }, { home: orderHome, emit: output => { recordedAtEmit = fs.existsSync(common.statsPath(orderHome)); assert.equal(output.deny, true); } });
+  assert.equal(recordedAtEmit, false, 'the decision is emitted before the gate row is written');
+  assert.equal(emitted.output.deny, true);
+  assert.equal(common.readStats(orderHome).filter(r => r.type === 'gate').length, 1);
+
   const lateHome = path.join(SCRATCH, 'late-stats-home');
   common.ensureHome(lateHome);
   const late = hooks.handleHook('opencode', 'tool.execute.before', { sessionID, directory: repo, tool: 'bash', args: { command: 'git push origin main' } }, { home: lateHome, now: Date.now() - 9_000 });
