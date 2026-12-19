@@ -1439,11 +1439,11 @@ export function upsertStatsRow(home, row) {
     appendJsonLine(statsPath(home), row);
   });
 }
-export function appendAuditRow(home, row) {
+export function appendAuditRow(home, row, lockOptions) {
   withLock(path.join(home, 'stats.lock'), () => {
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
     appendJsonLine(statsPath(home), { schema: STATS_SCHEMA, recordType: 'audit', ...row });
-  });
+  }, lockOptions);
 }
 function tally(run) {
   const claims = { total: 0, confirmed: 0, modified: 0, discarded: 0, contested: 0, reversed: 0, missed: 0 };
@@ -1534,8 +1534,11 @@ export function computeStats(rows, filters = {}) {
   const planMovement = runs.map(r => { const valid = r.ratings.plan.filter(p => p.valid); return valid.length ? { runId: r.runId, first: r.ratings.plan[0].value, lastValid: valid[valid.length - 1].value } : null; }).filter(Boolean);
   const reviewRatings = runs.flatMap(r => r.ratings.review);
   const durations = runs.map(r => r.durationSec).filter(d => typeof d === 'number');
+  const gates = audits.filter(r => r.type === 'gate');
+  const countBy = (rows, key) => rows.reduce((o, r) => ({ ...o, [r[key]]: (o[r[key]] || 0) + 1 }), {});
   return {
     runs: runs.length, audits: audits.length, outcomes,
+    gates: { total: gates.length, byKind: countBy(gates, 'kind'), byEvent: countBy(gates, 'event'), byNote: countBy(gates, 'note') },
     rounds: { total: sum(r => r.rounds), averagePerRun: ratio(sum(r => r.rounds), runs.length) },
     elapsed: { totalSec: durations.reduce((a, b) => a + b, 0), averageSec: ratio(durations.reduce((a, b) => a + b, 0), durations.length) },
     claims: { ...claims, validatedCorrect, validatedWrong: claims.discarded, precision: ratio(validatedCorrect, claims.total), discardRate: ratio(claims.discarded, claims.total), contestReversalRate: ratio(claims.reversed, claims.contested) },
