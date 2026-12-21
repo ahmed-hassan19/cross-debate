@@ -1012,6 +1012,11 @@ export function extractJson(message) {
     for (const close of fences.filter(f => f >= start).reverse()) {
       try { return JSON.parse(text.slice(start, close)); } catch { /* shorter span */ }
     }
+    // Recover complete JSON when a reviewer omits only the trailing closing ``` fence.
+    const rest = text.slice(start).trim();
+    if (rest.startsWith('{') && rest.endsWith('}')) {
+      try { return JSON.parse(rest); } catch { /* malformed or truncated */ }
+    }
   }
   if (openings.length) return null;
   try { return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch { return null; }
@@ -1052,6 +1057,14 @@ export function relaySupportsReadOnly(relayPath) {
     readOnlyProbe.set(relayPath, /--read-only/.test(`${help.stdout || ''}${help.stderr || ''}`));
   }
   return readOnlyProbe.get(relayPath);
+}
+const sessionProbe = new Map();
+export function relaySupportsSession(relayPath) {
+  if (!sessionProbe.has(relayPath)) {
+    const help = spawnSync(process.execPath, [relayPath, '--help'], { encoding: 'utf8', env: childEnv() });
+    sessionProbe.set(relayPath, /--session\b/.test(`${help.stdout || ''}${help.stderr || ''}`));
+  }
+  return sessionProbe.get(relayPath);
 }
 /** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
 export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant', provider: '--provider' };
@@ -1107,6 +1120,9 @@ export function readSettings(home = debateHome()) {
   if (doc.reviewContextIndex !== undefined && typeof doc.reviewContextIndex !== 'boolean') {
     throw new Error(`${file}: reviewContextIndex must be a boolean`);
   }
+  if (doc.planSessionReuse !== undefined && typeof doc.planSessionReuse !== 'boolean') {
+    throw new Error(`${file}: planSessionReuse must be a boolean`);
+  }
   return doc;
 }
 /** Resolve incremental Round 2-3 code review toggle: DEBATE_INCREMENTAL_CODE_REVIEW env overrides settings.json (default false). */
@@ -1128,6 +1144,16 @@ export function reviewContextIndexEnabled(home = debateHome(), env = process.env
     throw new Error(`DEBATE_REVIEW_CONTEXT_INDEX must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
   }
   return readSettings(home).reviewContextIndex !== false;
+}
+/** Resolve per-role plan reviewer session reuse toggle: DEBATE_PLAN_SESSION_REUSE env overrides settings.json (default true). */
+export function planSessionReuseEnabled(home = debateHome(), env = process.env) {
+  const raw = env?.DEBATE_PLAN_SESSION_REUSE;
+  if (raw !== undefined && raw !== '') {
+    if (raw === '1' || raw === 'true') return true;
+    if (raw === '0' || raw === 'false') return false;
+    throw new Error(`DEBATE_PLAN_SESSION_REUSE must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
+  }
+  return readSettings(home).planSessionReuse !== false;
 }
 /**
  * OpenCode 2.x reviewers run isolated: a private server with no user or project config, plugins or instructions,
@@ -1162,13 +1188,22 @@ export function codexIsolationEnabled(env = process.env) {
 }
 const CODEX_AUTH_ALLOWLIST = ['auth.json', 'auth.json.lock', 'auth.lock'];
 const CODEX_RESUME_ALLOWLIST = ['sessions', 'session_index.jsonl'];
-function linkCodexEntry(src, dest) {
+function linkCodexEntry(src, dest, { replaceSymlink = false } = {}) {
   let st;
   try { st = fs.statSync(src); } catch (err) {
     if (err?.code === 'ENOENT') return;
     throw err;
   }
   const isDir = st.isDirectory();
+  if (replaceSymlink) {
+    try {
+      const existing = fs.lstatSync(dest);
+      if (existing.isSymbolicLink()) fs.unlinkSync(dest);
+      else return;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
   try {
     fs.symlinkSync(src, dest, isDir ? 'junction' : 'file');
   } catch (err) {
@@ -1185,9 +1220,10 @@ function linkCodexEntry(src, dest) {
 /**
  * Isolate Codex from ~/.codex/AGENTS.md, skills/, plugins/, hooks.json, and ~/.agents/skills/* using a private
  * mode-0700 fake HOME + CODEX_HOME that links only allowlisted auth files (and session files when resuming).
+ * When codexHomeDir is supplied, CODEX_HOME persists there across rounds while fake HOME stays ephemeral.
  * Never mutates caller env or real user config; callers must invoke cleanup() after the child exits.
  */
-export function prepareCodexIsolation({ implementer, extraArgs = [], env = process.env } = {}) {
+export function prepareCodexIsolation({ implementer, extraArgs = [], env = process.env, codexHomeDir = null } = {}) {
   const baseEnv = { ...env };
   const noop = () => {};
   if (implementer !== 'codex' || !codexIsolationEnabled(baseEnv)) {
@@ -1207,15 +1243,40 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
   try {
     fs.chmodSync(isoRoot, 0o700);
     const fakeHome = path.join(isoRoot, 'home');
-    const codexHome = path.join(isoRoot, 'codex');
     fs.mkdirSync(fakeHome, { mode: 0o700 });
     fs.chmodSync(fakeHome, 0o700);
-    fs.mkdirSync(codexHome, { mode: 0o700 });
+    const persistent = typeof codexHomeDir === 'string' && codexHomeDir.length > 0;
+    const codexHome = persistent ? path.resolve(codexHomeDir) : path.join(isoRoot, 'codex');
+    if (persistent) {
+      const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+      for (const candidatePath of [path.dirname(codexHome), codexHome]) {
+        try {
+          const st = fs.lstatSync(candidatePath);
+          if (st.isSymbolicLink() || !st.isDirectory() || (candidatePath === codexHome && myUid !== null && st.uid !== myUid)) {
+            throw new Error(`refusing to use unsafe codexHomeDir path: ${candidatePath}`);
+          }
+        } catch (err) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+      }
+    }
+    fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     fs.chmodSync(codexHome, 0o700);
+    if (persistent) {
+      for (const name of CODEX_AUTH_ALLOWLIST) {
+        const dest = path.join(codexHome, name);
+        try {
+          const st = fs.lstatSync(dest);
+          if (st.isSymbolicLink() || st.isFile()) fs.unlinkSync(dest);
+        } catch (err) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+      }
+    }
     if (realCodexHome && fs.existsSync(realCodexHome)) {
-      const resuming = Array.isArray(extraArgs) && extraArgs.some(a => a === '--session' || a === '--resume-last' || (typeof a === 'string' && a.startsWith('--session=')));
+      const resuming = !persistent && Array.isArray(extraArgs) && extraArgs.some(a => a === '--session' || a === '--resume-last' || (typeof a === 'string' && a.startsWith('--session=')));
       const names = resuming ? [...CODEX_AUTH_ALLOWLIST, ...CODEX_RESUME_ALLOWLIST] : CODEX_AUTH_ALLOWLIST;
-      for (const name of names) linkCodexEntry(path.join(realCodexHome, name), path.join(codexHome, name));
+      for (const name of names) linkCodexEntry(path.join(realCodexHome, name), path.join(codexHome, name), { replaceSymlink: persistent });
     }
     const isolatedEnv = { ...baseEnv, HOME: fakeHome, CODEX_HOME: codexHome };
     if (process.platform === 'win32' || baseEnv.USERPROFILE !== undefined) isolatedEnv.USERPROFILE = fakeHome;
@@ -1234,7 +1295,7 @@ export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout,
 export function runRelay(options) {
   const started = Date.now();
   const args = relayArgs(options);
-  const iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env) });
+  const iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env), codexHomeDir: options.codexHomeDir });
   let proc;
   try {
     proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: iso.env });
@@ -1251,7 +1312,7 @@ export function runRelayAsync(options) {
     let iso = null;
     try {
       const args = relayArgs(options);
-      iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env) });
+      iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env), codexHomeDir: options.codexHomeDir });
       const child = execFile(process.execPath, args, { maxBuffer: 64 * 1024 * 1024, env: iso.env }, (error, stdout, stderr) => {
         iso.cleanup();
         resolve({ exitCode: error ? (Number.isInteger(error.code) ? error.code : 1) : 0,

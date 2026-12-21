@@ -22,7 +22,7 @@ Subcommands:
   analyze  --suite <dir> [--results <file>] [--format json|markdown]
            Report code and plan baseline (or baseline vs variant replay) metrics separately.
   run      --suite <dir> --out <dir> --variant <json|file> [--baseline <json|file>]
-           [--repeats 1] [--min-round 1] [--max-round <n>] [--alternate] [--only <id,...>] [--kind code|plan] [--timeout 30m] [--dry-run]
+           [--repeats 1] [--min-round 1] [--max-round <n>] [--alternate] [--chain-plan-rounds] [--only <id,...>] [--kind code|plan] [--timeout 30m] [--dry-run]
            Run paired baseline vs variant replays on identical frozen inputs.
   rescore  --suite <dir> --results <file> [--out <file>] [--format json|markdown]
            Re-score saved trials against the suite's current expected blockers without rerunning
@@ -261,7 +261,28 @@ function createOfflineBundle(repoPath, refsMap, bundlePath) {
 function loadFixtureDoc(suiteDir, fixtureId) {
   validateFixtureId(fixtureId);
   const file = assertInside(suiteDir, path.join(suiteDir, 'fixtures', fixtureId, 'fixture.json'));
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!Array.isArray(doc?.rounds)) {
+    throw new Error(`invalid fixture ${fixtureId}: rounds must be an array`);
+  }
+  const seenRounds = new Set();
+  for (const rd of doc.rounds) {
+    if (!Number.isInteger(rd?.round) || rd.round < 1) {
+      throw new Error(`invalid fixture ${fixtureId}: round must be a positive integer (got ${JSON.stringify(rd?.round)})`);
+    }
+    if (seenRounds.has(rd.round)) {
+      throw new Error(`invalid fixture ${fixtureId}: duplicate round ${rd.round}`);
+    }
+    seenRounds.add(rd.round);
+    if (Array.isArray(rd.priorRounds)) {
+      for (const pr of rd.priorRounds) {
+        if (!Number.isInteger(pr?.round) || pr.round < 1) {
+          throw new Error(`invalid fixture ${fixtureId}: priorRound must be a positive integer (got ${JSON.stringify(pr?.round)})`);
+        }
+      }
+    }
+  }
+  return doc;
 }
 
 /** Check out a frozen code fixture round from its offline bundle into a clean directory (no expected.json). */
@@ -313,14 +334,25 @@ export function checkoutPlanRepo(suiteDir, fixtureId, destDir) {
 
 // ---------- relay directory resolution ----------
 
-function resolvePlanAgentDirs(attemptDir, agents) {
-  const roleCount = new Map();
+export function resolvePlanAgentDirs(attemptDir, agents) {
+  const roleState = new Map();
   return (agents || []).map((ag) => {
     const role = ag.stage || 'primary';
-    const k = roleCount.get(role) || 0;
-    roleCount.set(role, k + 1);
+    const state = roleState.get(role) || { seenInitial: false, prevWasSessionFallback: false, failoverCount: 0 };
     const suffix = role === 'primary' ? '' : `-${role}`;
-    const name = k === 0 ? `relay${suffix}` : `relay${suffix}-fallback-${k}`;
+    let name;
+    if (!state.seenInitial) {
+      state.seenInitial = true;
+      name = `relay${suffix}`;
+    } else if (state.prevWasSessionFallback) {
+      state.prevWasSessionFallback = false;
+      name = `relay${suffix}-fresh`;
+    } else {
+      state.failoverCount += 1;
+      name = `relay${suffix}-fallback-${state.failoverCount}`;
+    }
+    state.prevWasSessionFallback = Boolean(ag.supersededBySessionFallback);
+    roleState.set(role, state);
     return { agent: ag, dir: attemptDir ? path.join(attemptDir, name) : null };
   });
 }
@@ -548,7 +580,11 @@ function freezePlanFixture({ home, outDir, entry }) {
           attempt: at.attempt ?? null, stage: ag.stage, implementer: ag.implementer ?? null,
           model: ag.servedModel ?? ag.model ?? null, seconds: num(ag.seconds) ? ag.seconds : null,
           supersededByFailover: Boolean(ag.supersededByFailover),
-          usage: parsed.usage, costUsd: parsed.costUsd, partial: parsed.partial,
+          ...(ag.supersededBySessionFallback ? { supersededBySessionFallback: true } : {}),
+          usage: parsed.usage,
+          costUsd: num(ag.cost) ? ag.cost : parsed.costUsd,
+          ...(num(ag.cumulativeSessionCost) ? { cumulativeCostUsd: ag.cumulativeSessionCost } : {}),
+          partial: parsed.partial,
           stepsStarted: parsed.stepsStarted, stepsFinished: parsed.stepsFinished,
         });
       }
@@ -1125,6 +1161,80 @@ function planTrialFindings(trialOut, round) {
   return Array.isArray(findings) ? findings : null;
 }
 
+function collectPlanAgentMetrics(attemptDir, attempt) {
+  const resolved = resolvePlanAgentDirs(attemptDir, attempt?.agents);
+  const agents = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let hasInput = false;
+  let hasOutput = false;
+  let partialSteps = 0;
+  for (const { agent, dir } of resolved) {
+    const exists = Boolean(agent.implementer && dir && fs.existsSync(dir));
+    const parsed = exists ? parseRelayUsage(agent.implementer, dir) : { usage: null, costUsd: null, partial: false };
+    if (exists) {
+      if (num(parsed.usage?.input)) { inputTokens += parsed.usage.input; hasInput = true; }
+      if (num(parsed.usage?.output)) { outputTokens += parsed.usage.output; hasOutput = true; }
+      if (parsed.partial) partialSteps += 1;
+    }
+    agents.push({
+      role: agent.stage || 'primary',
+      implementer: agent.implementer,
+      model: agent.model ?? null,
+      status: agent.status ?? null,
+      resumedSession: agent.resumedSession ?? null,
+      sessionId: agent.sessionId ?? null,
+      supersededBySessionFallback: Boolean(agent.supersededBySessionFallback),
+      supersededByFailover: Boolean(agent.supersededByFailover),
+      seconds: agent.seconds ?? null,
+      inputTokens: parsed.usage?.input ?? null,
+      cacheReadTokens: parsed.usage?.cacheRead ?? null,
+      cacheWriteTokens: parsed.usage?.cacheWrite ?? null,
+      outputTokens: parsed.usage?.output ?? null,
+      costUsd: typeof agent.cost === 'number' ? agent.cost : (parsed.costUsd ?? null),
+      ...(typeof agent.cumulativeSessionCost === 'number' ? { cumulativeCostUsd: agent.cumulativeSessionCost } : {}),
+    });
+  }
+  const totals = {
+    inputTokens: hasInput ? inputTokens : null,
+    outputTokens: hasOutput ? outputTokens : null,
+    partialSteps,
+  };
+  const resumedCount = agents.filter(a => !a.supersededByFailover && !a.supersededBySessionFallback && a.resumedSession).length;
+  const sessionFallbacks = attempt?.sessionFallbacks?.length || 0;
+  return { totals, agents, resumedCount, sessionFallbacks };
+}
+
+export function synthesizeChainVerdict(doc, { planChanged = true } = {}) {
+  return {
+    review_rating: 8,
+    verdicts: (doc?.findings || []).map(f => ({
+      id: f.id,
+      verdict: 'confirm',
+      reason: 'Addressed in the revised plan for the next round.',
+      evidence: typeof f.evidence === 'string' && f.evidence.trim() ? f.evidence : 'plan.md:1',
+      ...(planChanged ? { change: 'Updated plan section for next round.' } : {}),
+    })),
+    assumptions: (doc?.assumptions || []).map(a => ({
+      id: a.id,
+      resolution: 'kept_default',
+      answer: (typeof a.recommended === 'string' && a.recommended.trim())
+        || (Array.isArray(a.options) && typeof a.options[0] === 'string' && a.options[0].trim())
+        || 'default',
+      changed_plan: false,
+    })),
+    contest_rulings: (doc?.contests || [])
+      .filter(c => c.stance === 'contest')
+      .map(c => ({
+        id: c.id,
+        ruling: 'uphold',
+        reason: 'Updated plan addresses the concern.',
+        evidence: typeof c.evidence === 'string' && c.evidence.trim() ? c.evidence : 'plan.md:1',
+      })),
+    missed: [],
+  };
+}
+
 function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-replay-plan-'));
   const homeDir = path.join(trialOut, 'debate-home');
@@ -1161,10 +1271,7 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
     const attemptDir = doc?.artifacts?.attemptDir;
     const runJson = doc?.runId ? readJsonIfExists(path.join(homeDir, 'runs', doc.runId, 'run.json')) : null;
     const attempt = runJson?.rounds?.at(-1)?.attempts?.at(-1);
-    const relayDirs = resolvePlanAgentDirs(attemptDir, attempt?.agents)
-      .filter(({ dir }) => dir && fs.existsSync(dir))
-      .map(({ agent, dir }) => ({ implementer: agent.implementer, dir }));
-    const totals = sumRelayDirs(relayDirs);
+    const { totals, agents, resumedCount, sessionFallbacks } = collectPlanAgentMetrics(attemptDir, attempt);
     const findings = planTrialFindings(trialOut, item.round);
     return {
       fixtureId: item.fixtureId, round: item.round, repeat: item.repeat, arm: spec.name,
@@ -1174,6 +1281,7 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
       // Valid only when the replayed round's review was recorded, so live scoring and rescore agree.
       invalidOutput: proc.status !== 0 || doc?.runStatus !== 'awaiting_verdict' || !findings,
       retries: 0, failovers: doc?.failovers?.length || 0, partialSteps: totals.partialSteps,
+      resumedCount, sessionFallbacks, agents,
     };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -1181,7 +1289,10 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
 }
 
 function trialDirName(trial, arm) {
-  return `${validateFixtureId(trial.fixtureId)}-r${trial.round}-rep${trial.repeat ?? 1}-${arm}`;
+  const id = validateFixtureId(trial.fixtureId);
+  return trial.chained
+    ? `${id}-chain-rep${trial.repeat ?? 1}-${arm}`
+    : `${id}-r${trial.round}-rep${trial.repeat ?? 1}-${arm}`;
 }
 
 /** Re-score a saved replay's trials from their recorded outputs against the suite's current expected blockers. */
@@ -1209,7 +1320,109 @@ export function rescoreReplay({ suiteDir, resultsFile }) {
   return { ...saved, results, comparison: compareReplayResults(results), rescoredAt: nowIso() };
 }
 
-export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats = 1, minRound = 1, maxRound = Infinity, alternate = true, only = null, kindFilter = null, timeout = '30m', dryRun = false, cliPath = CLI }) {
+function runChainedPlanTrajectory({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-replay-plan-chain-'));
+  const homeDir = path.join(trialOut, 'debate-home');
+  const checkoutDir = path.join(workDir, 'checkout');
+  const rows = [];
+  try {
+    ensurePrivateDir(homeDir);
+    if (spec.settings && Object.keys(spec.settings).length) {
+      writePrivateJson(path.join(homeDir, 'settings.json'), spec.settings);
+    }
+    const fixture = loadFixtureDoc(suiteDir, item.fixtureId);
+    const allowedRounds = Array.isArray(item.rounds) ? new Set(item.rounds) : null;
+    const sortedRounds = [...fixture.rounds]
+      .filter(r => !allowedRounds || allowedRounds.has(r.round))
+      .sort((a, b) => a.round - b.round);
+    const expected = loadExpected(suiteDir, item.fixtureId);
+    const cwd = checkoutPlanRepo(suiteDir, item.fixtureId, checkoutDir) || (ensurePrivateDir(checkoutDir), checkoutDir);
+    if (fs.existsSync(path.join(cwd, 'expected.json'))) throw new Error('expected.json leaked into reviewer checkout');
+    const seat = spec.seat || fixture.seat || 'claude';
+    const armSlug = String(spec.name || 'arm').replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '') || 'arm';
+    const session = `replay-chain-${item.fixtureId}-rep${item.repeat}-${armSlug}`.slice(0, 128);
+    const env = { ...process.env, DEBATE_HOME: homeDir, ...(spec.env || {}) };
+    let runId = null;
+
+    const pushSkipped = (fromIdx, reason) => {
+      for (let j = fromIdx; j < sortedRounds.length; j++) {
+        const rd = sortedRounds[j];
+        rows.push({
+          fixtureId: item.fixtureId, round: rd.round, repeat: item.repeat, arm: spec.name, chained: true,
+          exitCode: null, elapsedSec: null, rating: null, inputTokens: null, outputTokens: null,
+          ...scorePlanTrial(expected, rd.round, []),
+          invalidOutput: true,
+          retries: 0, failovers: 0, partialSteps: 0, resumedCount: 0, sessionFallbacks: 0, agents: [],
+          skippedReason: reason,
+        });
+      }
+    };
+
+    for (let i = 0; i < sortedRounds.length; i++) {
+      const roundInfo = sortedRounds[i];
+      const planText = fs.readFileSync(assertInside(suiteDir, path.join(suiteDir, 'fixtures', item.fixtureId, roundInfo.planPath)), 'utf8');
+      const planFile = assertInside(workDir, path.join(workDir, `plan-r${roundInfo.round}.md`));
+      writePrivateFile(planFile, planText);
+      const args = i === 0
+        ? [cliPath, 'plan', 'review', '--new', '--seat', seat, '--session', session, '--cwd', cwd, '--plan', planFile, '--timeout', timeout, ...(spec.extraArgs || [])]
+        : [cliPath, 'plan', 'review', '--run', runId, '--plan', planFile, ...(spec.extraArgs || [])];
+      const started = Date.now();
+      const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env });
+      const elapsedSec = round2((Date.now() - started) / 1000);
+      let doc = null;
+      try { doc = JSON.parse(proc.stdout || ''); } catch { doc = null; }
+      if (i === 0 && doc?.runId) runId = doc.runId;
+      const runJson = runId ? readJsonIfExists(path.join(homeDir, 'runs', runId, 'run.json')) : null;
+      const roundEntry = runJson?.rounds?.find(r => r.round === roundInfo.round) || null;
+      const attempt = roundEntry?.attempts?.at(-1) || null;
+      const docMatchesRound = doc?.round === undefined ? Boolean(roundEntry) : doc.round === roundInfo.round;
+      const attemptDir = docMatchesRound && doc?.artifacts?.attemptDir
+        ? doc.artifacts.attemptDir
+        : (attempt?.dir && runId ? path.join(homeDir, 'runs', runId, attempt.dir) : null);
+      const { totals, agents, resumedCount, sessionFallbacks } = attempt
+        ? collectPlanAgentMetrics(attemptDir, attempt)
+        : { totals: { inputTokens: null, outputTokens: null, partialSteps: 0 }, agents: [], resumedCount: 0, sessionFallbacks: 0 };
+      const findings = docMatchesRound ? planTrialFindings(trialOut, roundInfo.round) : null;
+      const invalidOutput = proc.status !== 0 || !docMatchesRound || doc?.runStatus !== 'awaiting_verdict' || !findings;
+      rows.push({
+        fixtureId: item.fixtureId, round: roundInfo.round, repeat: item.repeat, arm: spec.name, chained: true,
+        exitCode: proc.status, elapsedSec, rating: docMatchesRound ? (doc?.rating ?? null) : null,
+        inputTokens: totals.inputTokens, outputTokens: totals.outputTokens,
+        ...scorePlanTrial(expected, roundInfo.round, findings ?? []),
+        invalidOutput, retries: 0, failovers: docMatchesRound ? (doc?.failovers?.length || 0) : 0, partialSteps: totals.partialSteps,
+        resumedCount, sessionFallbacks, agents,
+      });
+
+      if (i + 1 >= sortedRounds.length) break;
+      if (invalidOutput || !runId) {
+        pushSkipped(i + 1, `round ${roundInfo.round} review failed`);
+        break;
+      }
+      const nextRound = sortedRounds[i + 1];
+      const nextPlanText = fs.readFileSync(assertInside(suiteDir, path.join(suiteDir, 'fixtures', item.fixtureId, nextRound.planPath)), 'utf8');
+      const nextPlanFile = assertInside(workDir, path.join(workDir, `plan-r${nextRound.round}.md`));
+      writePrivateFile(nextPlanFile, nextPlanText);
+      const verdictFile = assertInside(workDir, path.join(workDir, `verdict-r${roundInfo.round}.json`));
+      const planChanged = planText.replace(/\r\n/g, '\n').trim() !== nextPlanText.replace(/\r\n/g, '\n').trim();
+      writePrivateJson(verdictFile, synthesizeChainVerdict(doc, { planChanged }));
+      const vProc = spawnSync(process.execPath, [
+        cliPath, 'plan', 'verdict', '--run', runId, '--round', String(roundInfo.round),
+        '--verdicts', verdictFile, '--plan', nextPlanFile,
+      ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env });
+      let vDoc = null;
+      try { vDoc = JSON.parse(vProc.stdout || ''); } catch { vDoc = null; }
+      if (vProc.status !== 0 || vDoc?.runStatus !== 'continue') {
+        pushSkipped(i + 1, `round ${roundInfo.round} verdict stopped (${vDoc?.runStatus || `exit ${vProc.status}`})`);
+        break;
+      }
+    }
+    return rows;
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats = 1, minRound = 1, maxRound = Infinity, alternate = true, chainPlanRounds = false, only = null, kindFilter = null, timeout = '30m', dryRun = false, cliPath = CLI }) {
   if (!Number.isInteger(repeats) || repeats < 1) {
     throw new Error(`repeats must be a positive integer (got ${JSON.stringify(repeats)})`);
   }
@@ -1218,6 +1431,9 @@ export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats
   }
   if (maxRound !== Infinity && (!Number.isInteger(maxRound) || maxRound < minRound)) {
     throw new Error(`--max-round must be an integer no lower than --min-round (got ${JSON.stringify(maxRound)})`);
+  }
+  if (chainPlanRounds && minRound > 1) {
+    throw new Error('--chain-plan-rounds requires --min-round 1');
   }
   const suite = JSON.parse(fs.readFileSync(path.join(suiteDir, 'suite.json'), 'utf8'));
   const seen = new Set();
@@ -1229,6 +1445,11 @@ export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats
     if (kindFilter && f.kind !== kindFilter) continue;
     if (only && !only.includes(id)) continue;
     const doc = loadFixtureDoc(suiteDir, id);
+    if (f.kind === 'plan' && chainPlanRounds) {
+      const rounds = doc.rounds.map(r => r.round).filter(r => r <= maxRound).sort((a, b) => a - b);
+      if (rounds.length) items.push({ fixtureId: id, kind: 'plan', round: rounds[0], rounds, chained: true });
+      continue;
+    }
     for (const rd of doc.rounds) {
       if (rd.round < minRound || rd.round > maxRound) continue;
       items.push({ fixtureId: id, kind: f.kind, round: rd.round });
@@ -1263,6 +1484,8 @@ export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats
       ensurePrivateDir(trialOut);
       if (trial.kind === 'code') {
         results[arm].code.push(runCodeTrial({ suiteDir, item: trial, spec, trialOut, timeout, cliPath }));
+      } else if (trial.chained) {
+        results[arm].plan.push(...runChainedPlanTrajectory({ suiteDir, item: trial, spec, trialOut, timeout, cliPath }));
       } else {
         results[arm].plan.push(runPlanTrial({ suiteDir, item: trial, spec, trialOut, timeout, cliPath }));
       }
@@ -1280,7 +1503,7 @@ function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
-    booleans: ['alternate', 'dryRun', 'help'],
+    booleans: ['alternate', 'chainPlanRounds', 'dryRun', 'help'],
     values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'repeats', 'minRound', 'maxRound', 'only', 'kind', 'timeout'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
@@ -1326,6 +1549,7 @@ function main(argv) {
       minRound: flags.minRound !== undefined ? Number(flags.minRound) : 1,
       maxRound: flags.maxRound !== undefined ? Number(flags.maxRound) : Infinity,
       alternate: Boolean(flags.alternate),
+      chainPlanRounds: Boolean(flags.chainPlanRounds),
       only: flags.only ? flags.only.split(',').map(s => s.trim()).filter(Boolean) : null,
       kindFilter: flags.kind || null,
       timeout: flags.timeout || '30m',

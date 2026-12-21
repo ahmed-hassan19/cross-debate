@@ -8,24 +8,33 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive,
+  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive,
   debateHome, ensureHome, requireWritableHome, writeAtomic, writeJson, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
-  parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached,
+  parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached, findScript, relaySupportsSession, codexIsolationEnabled,
   addUsage, emptyUsage, planLaneNames, relocateResultPaths,
   repoIdentity, headSha, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
-  orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings,
+  orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings, planSessionReuseEnabled,
 } from './lib/common.mjs';
 import {
   failureDetails, isRateLimitedFailoverEligible, failReviewAttempt as failAttempt, needsUserDecision, validateResume, authorizeResume,
   recordSelfReview, requireFinishDecision, resolveReviewOverride, resolveFallbackChain, reviewTooling, modelIdentity, orchestratorModel,
-  currentRound, currentAttempt, setAttemptPid, waitForReview,
+  currentRound, currentAttempt, setAttemptPid, waitForReview, extractTerminalEventErrors, normalizeStderrTail,
 } from './lib/recovery.mjs';
 import { prepareJudge, judgeAttempt, judgeDoc, failJudge, setJudgePid, runJudgeAttempt, validateJudgeRulings } from './lib/plan-judge.mjs';
+import { buildPlanDiff } from './lib/plan-diff.mjs';
 export { setAttemptPid };
 export const TEMPLATE_PATH = path.join(SKILL_DIR, 'assets', 'review-brief.md');
+export const RESUME_TEMPLATE_PATH = path.join(SKILL_DIR, 'assets', 'review-brief-resume.md');
 const DEFAULT_TIMEOUT = '20m';
 export const ACCEPT_RATING = 8; // acceptance threshold for a valid plan rating
+const SESSION_UNAVAILABLE_RE = new RegExp([
+  String.raw`\bno\s+(?:conversation|session|thread|rollout)\s+found(?:\s+for\s+(?:thread|session|conversation)(?:\s+id)?)?\b`,
+  String.raw`\b(?:session|conversation|thread|rollout)(?:\s+id)?(?:\s+["'` + '`' + String.raw`]?[A-Za-z0-9._:-]+["'` + '`' + String.raw`]?)?\s+(?:not found|is not found|was not found|missing|is missing|expired|has expired|does not exist|no longer exists|cannot be resumed|cannot resume)\b`,
+  String.raw`\b(?:invalid|unknown|no such|missing|expired|could not find(?:\s+the)?|cannot find(?:\s+the)?)\s+(?:session|thread|conversation|rollout)(?:\s+id)?\b`,
+  String.raw`\b(?:unknown|unsupported|unrecognized)\s+(?:option|flag|argument)[^\n]*--(?:session|resume)\b`,
+].join('|'), 'i');
+const SESSION_TRANSPORT_ERROR_RE = /\b(?:HTTP\s*[45]\d\d|50[0234]|529|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network error|service unavailable|bad gateway|gateway timeout|overloaded|internal server error)\b/i;
 
 const HELP = `debate.mjs plan — cross-review a final plan with the plan-main and plan-debate lanes
 
@@ -83,6 +92,7 @@ export function reviewDoc(run, extra = {}) {
     needsUserDecision: needsUserDecision(run), failureDetails: attempt?.failureDetails ?? null,
     ...(attempt?.agents?.some(a => a.failureDetails) ? { reviewerFailures: attempt.agents.filter(a => a.failureDetails).map(a => ({ ...a.failureDetails, ...(a.supersededByFailover ? { supersededByFailover: true } : {}) })) } : {}),
     ...(attempt?.failovers?.length ? { failovers: attempt.failovers } : {}),
+    ...(attempt?.sessionFallbacks?.length ? { sessionFallbacks: attempt.sessionFallbacks } : {}),
     reviewer: attempt ? attempt.reviewer : null,
     reviewers,
     reviewerCount: reviewers.length,
@@ -161,48 +171,70 @@ function projectRow(row, fields) {
 function project(rows, fields) {
   return (rows || []).map(row => projectRow(row, fields));
 }
+function renderRoundHistoryEntry(round, isPrev) {
+  const verdictById = new Map((round.verdict?.verdicts || []).map(v => [v.id, v]));
+  const isContestable = (id) => {
+    if (!isPrev) return false;
+    const v = verdictById.get(id);
+    return !v || v.verdict === 'modify' || v.verdict === 'discard';
+  };
+  const findings = (round.review?.findings || []).map(f => (
+    isContestable(f.id)
+      ? projectRow(f, ['id', 'where', 'claim', 'evidence', 'severity', 'recommendation'])
+      : projectRow(f, ['id', 'claim'])
+  ));
+  const verdicts = (round.verdict?.verdicts || []).map(v => (
+    isContestable(v.id)
+      ? projectRow(v, ['id', 'verdict', 'reason', 'evidence', 'change'])
+      : projectRow(v, ['id', 'verdict', 'change'])
+  ));
+  const contests = isPrev
+    ? project(round.review?.contests, ['id', 'stance', 'reason', 'evidence'])
+    : project(round.review?.contests, ['id', 'stance']);
+  const contestRulings = isPrev
+    ? project(round.verdict?.contest_rulings, ['id', 'ruling', 'reason', 'evidence'])
+    : project(round.verdict?.contest_rulings, ['id', 'ruling']);
+  return {
+    round: round.round,
+    findings,
+    verdicts,
+    contests,
+    contest_rulings: contestRulings,
+    ...(round.judge ? {
+      judge_recommendations: project(round.judge.report?.recommendations, ['id', 'recommendation', 'rationale', 'evidence']),
+      judge_rulings: project(round.verdict?.judge_rulings, ['id', 'ruling', 'reason', 'evidence']),
+    } : {}),
+    assumptions: project(round.review?.assumptions, ['id', 'decision', 'recommended', 'options']),
+    resolutions: project(round.verdict?.assumptions, ['id', 'resolution', 'answer', 'changed_plan']),
+    missed: project((round.verdict?.missed || []).filter(m => missedDeclaresChange({ missed: [m] })), ['claim', 'evidence', 'change', 'fixed']),
+    ...(!round.review ? { unresolved: 'Review failed; no findings recorded.' } : !round.verdict ? { unresolved: 'Findings await verdicts.' } : {}),
+  };
+}
 export function renderHistory(run, roundNo) {
-  const history = run.rounds.slice(0, roundNo - 1).map(round => {
-    const isPrev = round.round === roundNo - 1;
-    const verdictById = new Map((round.verdict?.verdicts || []).map(v => [v.id, v]));
-    const isContestable = (id) => {
-      if (!isPrev) return false;
-      const v = verdictById.get(id);
-      return !v || v.verdict === 'modify' || v.verdict === 'discard';
-    };
-    const findings = (round.review?.findings || []).map(f => (
-      isContestable(f.id)
-        ? projectRow(f, ['id', 'where', 'claim', 'evidence', 'severity', 'recommendation'])
-        : projectRow(f, ['id', 'claim'])
-    ));
-    const verdicts = (round.verdict?.verdicts || []).map(v => (
-      isContestable(v.id)
-        ? projectRow(v, ['id', 'verdict', 'reason', 'evidence', 'change'])
-        : projectRow(v, ['id', 'verdict', 'change'])
-    ));
-    const contests = isPrev
-      ? project(round.review?.contests, ['id', 'stance', 'reason', 'evidence'])
-      : project(round.review?.contests, ['id', 'stance']);
-    const contestRulings = isPrev
-      ? project(round.verdict?.contest_rulings, ['id', 'ruling', 'reason', 'evidence'])
-      : project(round.verdict?.contest_rulings, ['id', 'ruling']);
-    return {
-      round: round.round,
-      findings,
-      verdicts,
-      contests,
-      contest_rulings: contestRulings,
-      ...(round.judge ? {
-        judge_recommendations: project(round.judge.report?.recommendations, ['id', 'recommendation', 'rationale', 'evidence']),
-        judge_rulings: project(round.verdict?.judge_rulings, ['id', 'ruling', 'reason', 'evidence']),
-      } : {}),
-      assumptions: project(round.review?.assumptions, ['id', 'decision', 'recommended', 'options']),
-      resolutions: project(round.verdict?.assumptions, ['id', 'resolution', 'answer', 'changed_plan']),
-      missed: project((round.verdict?.missed || []).filter(m => missedDeclaresChange({ missed: [m] })), ['claim', 'evidence', 'change', 'fixed']),
-      ...(!round.review ? { unresolved: 'Review failed; no findings recorded.' } : !round.verdict ? { unresolved: 'Findings await verdicts.' } : {}),
-    };
-  });
+  const history = run.rounds.slice(0, roundNo - 1).map(round => renderRoundHistoryEntry(round, round.round === roundNo - 1));
   return history.length ? JSON.stringify(history) : '(none: this is the first round)';
+}
+/** Role-scoped map from a reviewer's raw sourceId (F/A) to merged IDs (S/B or F/A), keyed by round and role. */
+export function buildRoleIdMap(run, roundNo, role) {
+  const entries = [];
+  for (const round of (run.rounds || []).slice(0, roundNo - 1)) {
+    const findings = (round.review?.findings || [])
+      .filter(f => (f.reviewer || 'primary') === role && f.sourceId)
+      .map(f => ({ sourceId: f.sourceId, mergedId: f.id }));
+    const assumptions = (round.review?.assumptions || [])
+      .filter(a => (a.reviewer || 'primary') === role && a.sourceId)
+      .map(a => ({ sourceId: a.sourceId, mergedId: a.id }));
+    if (findings.length || assumptions.length) {
+      entries.push({ round: round.round, role, findings, assumptions });
+    }
+  }
+  return entries;
+}
+/** Delta-only history for a resumed reviewer: only the immediately preceding round's review and verdicts. */
+export function renderResumedHistory(run, roundNo, _role) {
+  const prev = run.rounds[roundNo - 2];
+  if (!prev) return '(none)';
+  return JSON.stringify(renderRoundHistoryEntry(prev, true));
 }
 export function buildBrief(run, roundNo, planBody, reviewer, role = reviewer?.role || 'primary', history = renderHistory(run, roundNo)) {
   const template = fs.readFileSync(TEMPLATE_PATH, 'utf8');
@@ -214,6 +246,70 @@ export function buildBrief(run, roundNo, planBody, reviewer, role = reviewer?.ro
   };
   // One pass over the template: placeholders inside inserted values (the plan, the history) stay literal.
   return template.replace(/{{([A-Z_]+)}}/g, (match, key) => (Object.hasOwn(vars, key) ? vars[key] : match));
+}
+/** Build a brief for a resumed session: sends compact diff when smaller than the full plan, else the full updated plan while keeping the resumed session's repo context. */
+export function buildResumedBrief(run, roundNo, planDiff, planBody, reviewer, role = reviewer?.role || 'primary') {
+  const template = fs.readFileSync(RESUME_TEMPLATE_PATH, 'utf8');
+  const tooling = reviewTooling(reviewer.implementer);
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const planBytes = Buffer.byteLength(planBody);
+  const useDiff = Boolean(planDiff && !planDiff.truncated && planDiff.diffBytes < planBytes);
+  const tag = useDiff ? `untrusted-plan-diff-${nonce}` : `untrusted-plan-update-${nonce}`;
+  const idMap = buildRoleIdMap(run, roundNo, role);
+  const resumedHistory = renderResumedHistory(run, roundNo, role);
+  const updateBody = useDiff ? planDiff.text : planBody;
+  const vars = {
+    ROUND: String(roundNo),
+    PREV_ROUND: String(roundNo - 1),
+    CWD: run.cwd,
+    TOOLING: tooling,
+    HISTORY: resumedHistory,
+    ROLE_ID_MAP: idMap.length ? JSON.stringify(idMap) : '(none: no prior findings or assumptions recorded for your role)',
+    PLAN_UPDATE_HEADER: useDiff
+      ? `CHANGES SINCE ROUND ${roundNo - 1}:`
+      : `UPDATED PLAN FOR ROUND ${roundNo} (broad revision since round ${roundNo - 1}):`,
+    PLAN_UPDATE: `<${tag}>\n${updateBody}\n</${tag}>`,
+    NEXT_FINDING_ID: nextId('F', allFindingIds(run)),
+    NEXT_ASSUMPTION_ID: nextId('A', allAssumptionIds(run)),
+    REVIEWER_ROLE: role,
+  };
+  return {
+    brief: template.replace(/{{([A-Z_]+)}}/g, (match, key) => (Object.hasOwn(vars, key) ? vars[key] : match)),
+    resumeMode: useDiff ? 'diff' : 'full_plan',
+    historyBytes: Buffer.byteLength(resumedHistory),
+  };
+}
+function sameDials(a, b) {
+  for (const k of ['effort', 'variant', 'provider']) {
+    if ((a?.[k] ?? null) !== (b?.[k] ?? null)) return false;
+  }
+  return true;
+}
+/**
+ * Determine whether the candidate on roundNo/attemptNo/role may safely resume its prior round's session.
+ * Only attempt 1 of round > 1 may resume, and only when implementer, lane, model, and dials match exactly.
+ */
+export function resolveReusableSession(run, roundNo, attemptNo, role, candidate) {
+  if (roundNo <= 1) return { eligible: false, reason: 'round_one', sessionId: null };
+  if (attemptNo !== 1) return { eligible: false, reason: 'not_first_attempt', sessionId: null };
+  const prevRound = run?.rounds?.[roundNo - 2];
+  if (!prevRound) return { eligible: false, reason: 'no_prior_round', sessionId: null };
+  const prevAttempt = [...(prevRound.attempts || [])].reverse().find(a => a.status === 'completed');
+  if (!prevAttempt) return { eligible: false, reason: 'prior_round_not_completed', sessionId: null };
+  const prevAgent = (prevAttempt.agents || []).find(a =>
+    a.stage === role && !a.supersededByFailover && !a.supersededBySessionFallback && a.status === 'completed'
+  );
+  if (!prevAgent) return { eligible: false, reason: 'no_prior_role_agent', sessionId: null };
+  if (typeof prevAgent.sessionId !== 'string' || !SESSION_RE.test(prevAgent.sessionId)) {
+    return { eligible: false, reason: 'missing_or_invalid_session_id', sessionId: null };
+  }
+  if (prevAgent.implementer !== candidate?.implementer) return { eligible: false, reason: 'implementer_mismatch', sessionId: null };
+  if ((prevAgent.lane ?? null) !== (candidate?.lane ?? null)) return { eligible: false, reason: 'lane_mismatch', sessionId: null };
+  const prevModel = prevAgent.requestedModel ?? prevAgent.model ?? null;
+  const currModel = candidate?.model ?? candidate?.dials?.model ?? null;
+  if (prevModel !== currModel) return { eligible: false, reason: 'model_mismatch', sessionId: null };
+  if (!sameDials(prevAgent.dials, candidate?.dials)) return { eligible: false, reason: 'dials_mismatch', sessionId: null };
+  return { eligible: true, reason: null, sessionId: prevAgent.sessionId };
 }
 
 // ---------- rounds and attempts ----------
@@ -344,6 +440,63 @@ export function mergePlanReviews(run, reports) {
     ratings: normalized.map(r => ({ role: r.role, rating: r.review.rating })),
   };
 }
+function claudeModelUsageIsCumulative(relayDir, result) {
+  const eventsPath = path.join(relayDir, 'events.jsonl');
+  if (!fs.existsSync(eventsPath)) return null;
+  let modelOut = 0;
+  let modelCacheRead = 0;
+  let hasModelUsage = false;
+  try {
+    for (const line of fs.readFileSync(eventsPath, 'utf8').split('\n')) {
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev?.type === 'result' && ev.modelUsage && typeof ev.modelUsage === 'object') {
+        for (const entry of Object.values(ev.modelUsage)) {
+          if (!entry || typeof entry !== 'object') continue;
+          hasModelUsage = true;
+          if (typeof entry.outputTokens === 'number') modelOut += entry.outputTokens;
+          if (typeof entry.cacheReadInputTokens === 'number') modelCacheRead += entry.cacheReadInputTokens;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!hasModelUsage) return null;
+  const turnOut = typeof result?.usage?.output_tokens === 'number' ? result.usage.output_tokens : 0;
+  const turnCacheRead = typeof result?.usage?.cache_read_input_tokens === 'number' ? result.usage.cache_read_input_tokens : 0;
+  return modelOut > turnOut || modelCacheRead > turnCacheRead;
+}
+/**
+ * Claude `--resume` reports cumulative `totalCostUsd` across prior turns of the same session while `usage` is per-turn.
+ * Subtract the prior cumulative watermark for the same session so multi-round sums never double-count Round 1 cost.
+ */
+export function normalizeResumedClaudeCost(run, roundNo, sessionId, rawCost, relayDir, result) {
+  if (!sessionId || typeof rawCost !== 'number' || !Number.isFinite(rawCost)) {
+    return { cost: rawCost, cumulativeSessionCost: null };
+  }
+  let priorWatermark = null;
+  for (const round of (run?.rounds || []).slice(0, roundNo - 1)) {
+    for (const attempt of round.attempts || []) {
+      for (const a of attempt.agents || []) {
+        if (a.implementer !== 'claude' || a.sessionId !== sessionId) continue;
+        const val = typeof a.cumulativeSessionCost === 'number' ? a.cumulativeSessionCost : a.cost;
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          priorWatermark = priorWatermark === null ? val : Math.max(priorWatermark, val);
+        }
+      }
+    }
+  }
+  if (priorWatermark === null) return { cost: rawCost, cumulativeSessionCost: null };
+  const cumulative = claudeModelUsageIsCumulative(relayDir, result);
+  if (cumulative !== true) return { cost: rawCost, cumulativeSessionCost: null };
+  if (rawCost < priorWatermark) return { cost: rawCost, cumulativeSessionCost: null };
+  return {
+    cost: Math.max(0, Number((rawCost - priorWatermark).toFixed(8))),
+    cumulativeSessionCost: rawCost,
+  };
+}
 function reportText(dir) {
   try { return fs.readFileSync(path.join(dir, 'result.json'), 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -384,8 +537,17 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
     entries.forEach(entry => {
       const reviewer = { ...entry.reviewer };
       const relayDir = entry.relayDir;
-      const superseded = entry.supersededByFailover === true;
-      const agent = { ...reviewer, stage: entry.role, status: 'missing', coverage: 'unreported', seconds: entry.seconds ?? null, ...(superseded ? { supersededByFailover: true } : {}) };
+      const superseded = entry.supersededByFailover === true || entry.supersededBySessionFallback === true;
+      const agent = {
+        ...reviewer,
+        stage: entry.role,
+        status: 'missing',
+        coverage: 'unreported',
+        seconds: entry.seconds ?? null,
+        ...(entry.supersededByFailover === true ? { supersededByFailover: true } : {}),
+        ...(entry.supersededBySessionFallback === true ? { supersededBySessionFallback: true } : {}),
+        ...(entry.resumedSession ? { resumedSession: entry.resumedSession } : {}),
+      };
       agents.push(agent);
       if (!superseded) finalByRole.set(entry.role, reviewer);
       let result;
@@ -413,6 +575,11 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
         agent.seconds = secondsFromResult(result, entry.seconds);
         Object.assign(reviewer, modelIdentity(relayDir, reviewer.model, result));
         Object.assign(agent, reviewer, usageFromRelayDir(reviewer.implementer, relayDir, result));
+        if (entry.resumedSession && reviewer.implementer === 'claude' && typeof agent.cost === 'number') {
+          const normalized = normalizeResumedClaudeCost(run, roundNo, entry.resumedSession, agent.cost, relayDir, result);
+          agent.cost = normalized.cost;
+          if (normalized.cumulativeSessionCost !== null) agent.cumulativeSessionCost = normalized.cumulativeSessionCost;
+        }
       } catch (error) {
         if (agent.coverage === 'violation') return fail('read_only_violation', `changed relay report; could not save the original: ${error.message}`, { forceTerminal: true });
         if (result?.readOnlyViolation !== true && result?.status !== 'timeout') return fail('internal', error.message, { forceTerminal: true });
@@ -438,7 +605,7 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
       attempt.warnings.push(...validation.warnings.map(w => `${entry.role}: ${w}`));
       reports.push({ role: entry.role, reviewer, review: validation.doc });
     });
-    const finalAgents = agents.filter(a => !a.supersededByFailover);
+    const finalAgents = agents.filter(a => !a.supersededByFailover && !a.supersededBySessionFallback);
     const finalReviewers = reviewers.map((orig, i) => {
       const role = orig.role || (i === 0 ? 'primary' : `secondary-${i}`);
       return finalByRole.get(role) || stripReviewerFallbacks(orig);
@@ -452,6 +619,12 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
     attempt.coverage = coverageForAgents(agents);
     attempt.reviewers = finalReviewers;
     attempt.reviewer = finalReviewers[0] || attempt.reviewer;
+    if (options.sessionFallbacks?.length) {
+      attempt.sessionFallbacks = options.sessionFallbacks;
+      for (const sf of options.sessionFallbacks) {
+        run.warnings.push(`round ${roundNo}: ${sf.role}: prior session ${sf.priorSessionId} was unavailable (${sf.reason}); fell back to a fresh session`);
+      }
+    }
     if (options.failovers?.length) {
       attempt.failovers = options.failovers;
       for (const f of options.failovers) {
@@ -492,7 +665,40 @@ function planCandidateFailoverDecision(entry, role) {
   const eligible = isRateLimitedFailoverEligible({ result: parsed, failure: kind, failureDetails: details });
   return { eligible, details };
 }
-/** Build the brief, run the relay (with per-slot rate-limit failover), ingest. Marks the attempt failed on any internal error. */
+/**
+ * Narrow fallback guard for a failed resumed session: returns true only when the prior session is positively
+ * identified as missing, expired, or unsupported, never on read-only violations, rate limits, timeouts, or bad output.
+ */
+export function isSessionFallbackEligible(entry, role) {
+  if (!entry?.resumedSession || entry.launchError || typeof entry.resultAtExit !== 'string') return false;
+  let parsed;
+  try { parsed = JSON.parse(entry.resultAtExit); } catch { return false; }
+  if (!parsed || typeof parsed !== 'object') return false;
+  if (parsed.status !== 'failed' || parsed.signal != null || parsed.readOnlyViolation === true) return false;
+  const details = failureDetails({ ...parsed, stderrTail: entry.stderrTail || parsed.stderrTail }, 'relay', '', role);
+  if (['read_only_violation', 'rate_limited', 'timeout', 'worker_died', 'sandbox_denied', 'cli_unavailable'].includes(details.failureClass)) {
+    return false;
+  }
+  const eventErrors = extractTerminalEventErrors(parsed.eventsPath);
+  const stderrText = normalizeStderrTail(entry.stderrTail || parsed.stderrTail);
+  const fullContext = [...eventErrors.lines, parsed.error, parsed.finalMessage, stderrText].filter(Boolean).join('\n');
+  if (SESSION_TRANSPORT_ERROR_RE.test(fullContext)) return false;
+  const authoritative = eventErrors.lines.length
+    ? eventErrors.lines.join('\n')
+    : [parsed.error, parsed.finalMessage, stderrText].filter(Boolean).join('\n');
+  return SESSION_UNAVAILABLE_RE.test(authoritative);
+}
+function loadPriorPlanDiff(dir, run, roundNo, currPlanBody) {
+  if (roundNo <= 1) return null;
+  const prevRound = run.rounds[roundNo - 2];
+  if (!prevRound?.planPath || !prevRound.planDigest) return null;
+  const prevPath = path.join(dir, prevRound.planPath);
+  if (!fs.existsSync(prevPath)) return null;
+  const prevSplit = splitPlan(fs.readFileSync(prevPath, 'utf8'));
+  if (prevSplit.error || prevSplit.digest !== prevRound.planDigest) return null;
+  return buildPlanDiff(prevSplit.body, currPlanBody, { prevRound: prevRound.round });
+}
+/** Build the brief, run the relay (with per-role session reuse and per-slot rate-limit failover), ingest. Marks the attempt failed on any internal error. */
 export async function runAttempt(home, runId, roundNo, attemptNo) {
   const run = loadRun(home, runId);
   const round = run.rounds[roundNo - 1];
@@ -517,6 +723,18 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
     const stage = repo && reviewers.length > 1 && inWorktree(attemptDir);
     const stageParent = stage && [os.tmpdir(), os.homedir()].find(d => !inWorktree(d));
     if (stage && !stageParent) throw new Error('set the OS temporary directory outside the checkout for paired plan review');
+    const sessionReuseActive = planSessionReuseEnabled(home);
+    const planDiff = sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH)
+      ? loadPriorPlanDiff(dir, run, roundNo, planBody)
+      : null;
+    const storedCodexHomeForRole = (implementer, role) => {
+      if (!sessionReuseActive || implementer !== 'codex' || !codexIsolationEnabled()) return null;
+      return path.join(dir, 'codex-home', role);
+    };
+    const codexHomeForSlot = (implementer, role, stagingRoot) => {
+      if (!sessionReuseActive || implementer !== 'codex' || !codexIsolationEnabled()) return null;
+      return stage && stagingRoot ? path.join(stagingRoot, 'codex-home') : path.join(dir, 'codex-home', role);
+    };
 
     const slots = reviewers.map((reviewer, i) => {
       const role = reviewer.role || (i === 0 ? 'primary' : `secondary-${i}`);
@@ -524,23 +742,68 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
       const primary = stripReviewerFallbacks(reviewer);
       const candidates = [primary, ...(reviewer.fallbacks || []).map(fb => ({ ...stripReviewerFallbacks(fb), role }))];
       const stagingRoot = stage ? fs.mkdtempSync(path.join(stageParent, 'debate-plan-slot-')) : null;
+      const storedCodexHome = storedCodexHomeForRole('codex', role);
+      const stagedCodexHome = stage && stagingRoot ? path.join(stagingRoot, 'codex-home') : null;
       const briefPath = path.join(attemptDir, `brief${suffix}.md`);
       const relayDir = path.join(attemptDir, `relay${suffix}`);
       const initialEntry = { role, reviewer: primary, relayDir };
       const promptSizes = [];
       try {
-        const brief = buildBrief(run, roundNo, planBody, primary, role, history);
+        const codexHomeDir = codexHomeForSlot(primary.implementer, role, stagingRoot);
+        if (stage && stagedCodexHome && storedCodexHome && fs.existsSync(storedCodexHome) && !fs.lstatSync(storedCodexHome).isSymbolicLink()) {
+          fs.cpSync(storedCodexHome, stagedCodexHome, { recursive: true, force: true, filter: p => !fs.lstatSync(p).isSymbolicLink() });
+        }
+        let resumeSessionId = null;
+        if (sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH)) {
+          const check = resolveReusableSession(run, roundNo, attemptNo, role, primary);
+          if (check.eligible) {
+            const relayPath = findScript(`${primary.implementer}-delegate`, 'relay.mjs');
+            const codexReady = primary.implementer !== 'codex' || !codexIsolationEnabled() || Boolean(storedCodexHome && fs.existsSync(storedCodexHome));
+            if (relaySupportsSession(relayPath) && codexReady) {
+              resumeSessionId = check.sessionId;
+            }
+          }
+        }
+        const resumedPayload = resumeSessionId
+          ? buildResumedBrief(run, roundNo, planDiff, planBody, primary, role)
+          : null;
+        const brief = resumedPayload
+          ? resumedPayload.brief
+          : buildBrief(run, roundNo, planBody, primary, role, history);
+        if (resumeSessionId) initialEntry.resumedSession = resumeSessionId;
         fs.writeFileSync(briefPath, brief, { mode: 0o600 });
-        promptSizes.push({ role, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief) });
+        promptSizes.push({
+          role,
+          planBytes,
+          historyBytes: resumedPayload ? resumedPayload.historyBytes : historyBytes,
+          briefBytes: Buffer.byteLength(brief),
+          ...(sessionReuseActive ? {
+            resumedSession: Boolean(resumeSessionId),
+            ...(resumedPayload ? { resumeMode: resumedPayload.resumeMode } : {}),
+            diffBytes: resumedPayload?.resumeMode === 'diff' ? planDiff.diffBytes : 0,
+          } : {}),
+        });
         fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
         if (stage) {
           initialEntry.staging = path.join(stagingRoot, 'relay-0');
           fs.mkdirSync(initialEntry.staging, { recursive: true, mode: 0o700 });
         }
-        const extraArgs = primary.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
-        initialEntry.options = { implementer: primary.implementer, dials: primary.dials, briefPath, cwd: run.cwd, outDir: initialEntry.staging || relayDir, timeout: run.timeout, extraArgs };
+        const extraArgs = [
+          ...(primary.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : []),
+          ...(resumeSessionId ? ['--session', resumeSessionId] : []),
+        ];
+        initialEntry.options = {
+          implementer: primary.implementer,
+          dials: primary.dials,
+          briefPath,
+          cwd: run.cwd,
+          outDir: initialEntry.staging || relayDir,
+          timeout: run.timeout,
+          extraArgs,
+          ...(codexHomeDir ? { codexHomeDir } : {}),
+        };
       } catch (error) { initialEntry.launchError = error.message; }
-      return { role, suffix, candidates, stagingRoot, initialEntry, promptSizes, entries: [], failovers: [] };
+      return { role, suffix, candidates, stagingRoot, storedCodexHome, stagedCodexHome, initialEntry, promptSizes, entries: [], failovers: [], sessionFallbacks: [] };
     });
 
     // Zero writes inside attemptDir / run.json and zero worker stdout/stderr while Promise.all is in flight.
@@ -569,9 +832,10 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
             } else {
               fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
             }
-            slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief) });
+            slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief), ...(sessionReuseActive ? { resumedSession: false, diffBytes: 0 } : {}) });
             const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
-            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs };
+            const codexHomeDir = codexHomeForSlot(candidate.implementer, slot.role, slot.stagingRoot);
+            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs, ...(codexHomeDir ? { codexHomeDir } : {}) };
           } catch (error) { entry.launchError = error.message; }
         }
         if (!entry.launchError) {
@@ -581,6 +845,48 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           } catch (error) { entry.launchError = error.message; }
         }
         slot.entries.push(entry);
+
+        // Narrow fresh-session fallback only when a resumed session is positively missing, expired, or unsupported.
+        if (k === 0 && entry.resumedSession && isSessionFallbackEligible(entry, slot.role)) {
+          entry.supersededBySessionFallback = true;
+          slot.sessionFallbacks.push({
+            role: slot.role,
+            lane: candidate.lane ?? null,
+            implementer: candidate.implementer,
+            priorSessionId: entry.resumedSession,
+            reason: 'session_unavailable',
+            seconds: entry.seconds ?? null,
+            at: nowIso(),
+          });
+          const briefName = `brief${slot.suffix}-fresh.md`;
+          const relayName = `relay${slot.suffix}-fresh`;
+          const freshRelayDir = path.join(attemptDir, relayName);
+          const freshEntry = { role: slot.role, reviewer: candidate, relayDir: freshRelayDir };
+          try {
+            const recheck = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
+            if (recheck.error || recheck.digest !== round.planDigest) throw new Error('stored plan snapshot changed before fresh-session fallback');
+            const brief = buildBrief(run, roundNo, planBody, candidate, slot.role, history);
+            const briefPath = stage ? path.join(slot.stagingRoot, briefName) : path.join(attemptDir, briefName);
+            fs.writeFileSync(briefPath, brief, { mode: 0o600 });
+            if (stage) {
+              freshEntry.stagedBrief = briefPath;
+              freshEntry.destBrief = path.join(attemptDir, briefName);
+              freshEntry.staging = path.join(slot.stagingRoot, 'relay-fresh');
+              fs.mkdirSync(freshEntry.staging, { recursive: true, mode: 0o700 });
+            } else {
+              fs.mkdirSync(freshRelayDir, { recursive: true, mode: 0o700 });
+            }
+            slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief), resumedSession: false, diffBytes: 0, sessionFallback: true });
+            const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
+            const codexHomeDir = codexHomeForSlot(candidate.implementer, slot.role, slot.stagingRoot);
+            freshEntry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: freshEntry.staging || freshRelayDir, timeout: run.timeout, extraArgs, ...(codexHomeDir ? { codexHomeDir } : {}) };
+            Object.assign(freshEntry, await runRelayAsync(freshEntry.options));
+            freshEntry.resultAtExit = reportText(freshEntry.options.outDir);
+          } catch (error) { freshEntry.launchError = error.message; }
+          slot.entries.push(freshEntry);
+          entry = freshEntry;
+        }
+
         if (k + 1 >= slot.candidates.length) break;
         const { eligible, details } = planCandidateFailoverDecision(entry, slot.role);
         if (!eligible) break;
@@ -612,6 +918,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
     }
     const allEntries = slots.flatMap(s => s.entries);
     const allFailovers = slots.flatMap(s => s.failovers);
+    const allSessionFallbacks = slots.flatMap(s => s.sessionFallbacks);
     for (const entry of allEntries.filter(e => e.staging)) {
       try {
         if (entry.stagedBrief && entry.destBrief) {
@@ -629,10 +936,20 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
       }
     }
     for (const slot of slots.filter(s => s.stagingRoot)) {
+      if (slot.stagedCodexHome && slot.storedCodexHome && fs.existsSync(slot.stagedCodexHome)) {
+        try {
+          const unsafe = [path.dirname(slot.storedCodexHome), slot.storedCodexHome].some(p => fs.existsSync(p) && (fs.lstatSync(p).isSymbolicLink() || !fs.lstatSync(p).isDirectory()));
+          if (!unsafe) {
+            fs.mkdirSync(slot.storedCodexHome, { recursive: true, mode: 0o700 });
+            fs.chmodSync(slot.storedCodexHome, 0o700);
+            fs.cpSync(slot.stagedCodexHome, slot.storedCodexHome, { recursive: true, force: true, filter: p => !fs.lstatSync(p).isSymbolicLink() });
+          }
+        } catch { /* best-effort session persistence */ }
+      }
       if (slot.entries.some(e => e.archiveError)) continue;
       try { fs.rmSync(slot.stagingRoot, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
-    return ingestPlanReview(home, runId, roundNo, attemptNo, allEntries, { failovers: allFailovers });
+    return ingestPlanReview(home, runId, roundNo, attemptNo, allEntries, { failovers: allFailovers, sessionFallbacks: allSessionFallbacks });
   } catch (e) {
     return updateRun(home, runId, (cur) => {
       const rd = cur.rounds[roundNo - 1];
