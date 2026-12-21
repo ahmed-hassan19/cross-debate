@@ -15,7 +15,7 @@ import {
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
   commitsInRange as listCommits, startFingerprint, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
-  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, childEnv, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
+  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
   scopeWarning, withRepositoryScopeLock,
 } from './lib/common.mjs';
@@ -644,7 +644,17 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const backendDir = path.join(attemptDir, 'backend');
   try {
     const finalLane = effectiveFinalLane(run, loadLaneConfig(run.code.worktreeRoot));
-    const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', ...(finalLane ? ['--final-lane', finalLane] : []), '--global-lanes-only', '--out-dir', backendDir, '--timeout', run.timeout];
+    const reviewOpts = {
+      local: true,
+      repoDir: run.code.worktreeRoot,
+      base: run.code.baseSha,
+      mainLane: run.laneOverrides?.main || 'review-main',
+      debateLane: run.laneOverrides?.debate || 'review-debate',
+      ...(finalLane ? { finalLane } : {}),
+      globalLanesOnly: true,
+      outDir: backendDir,
+      timeout: run.timeout,
+    };
     if (roundNo >= 2) {
       const incEnabled = incrementalCodeReviewEnabled(home);
       const carried = carriedBlockersForRound(run, roundNo);
@@ -652,18 +662,30 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
         const priorDoc = buildPriorRoundsDoc(run, roundNo);
         const priorPath = path.join(attemptDir, 'prior-rounds.json');
         fs.writeFileSync(priorPath, JSON.stringify(priorDoc, null, 2), { mode: 0o600 });
-        args.push('--prior-rounds', priorPath);
+        reviewOpts.priorRounds = priorPath;
         if (incEnabled && priorDoc.prevTree && priorDoc.prevCoverageComplete) {
-          args.push('--prev-tree', priorDoc.prevTree);
+          reviewOpts.prevTree = priorDoc.prevTree;
         }
       }
     }
+    const { runReview } = await import('./review.mjs');
     const started = Date.now();
-    const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
+    let exitCode = 0;
+    let stdout = '';
+    let stderr = '';
+    try {
+      const res = await runReview(reviewOpts, { quiet: true });
+      exitCode = res?.exitCode ?? 0;
+      stdout = res?.stdout || '';
+      stderr = res?.stderr || '';
+    } catch (err) {
+      exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 1;
+      stderr = `${err?.capturedStderr || ''}debate-review: ${err?.message || String(err)}\n`;
+    }
     const seconds = Math.round((Date.now() - started) / 1000);
-    fs.writeFileSync(path.join(attemptDir, 'backend-stdout.txt'), proc.stdout || '', { mode: 0o600 });
-    fs.writeFileSync(path.join(attemptDir, 'backend-stderr.txt'), proc.stderr || '', { mode: 0o600 });
-    return ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { exitCode: proc.status, seconds, stderrTail: String(proc.stderr || '').split('\n').slice(-20).join('\n') });
+    fs.writeFileSync(path.join(attemptDir, 'backend-stdout.txt'), stdout, { mode: 0o600 });
+    fs.writeFileSync(path.join(attemptDir, 'backend-stderr.txt'), stderr, { mode: 0o600 });
+    return ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { exitCode, seconds, stderrTail: stderr.split('\n').slice(-20).join('\n') });
   } catch (e) {
     return updateRun(home, runId, (cur) => {
       const rd = cur.rounds[roundNo - 1];

@@ -2479,14 +2479,18 @@ function fakeBackendCli() {
   fs.writeFileSync(path.join(copy, 'scripts', 'review.mjs'), `
     import fs from 'node:fs';
     import path from 'node:path';
-    export async function main(argv) {
+    export async function runReview(opts) {
       const run = JSON.parse(fs.readFileSync(process.env.TEST_RUN_FILE, 'utf8'));
       const doc = JSON.parse(fs.readFileSync(process.env.TEST_BACKEND_FIXTURE, 'utf8'));
       doc.base.sha = run.code.baseSha;
       doc.snapshotCommit = run.rounds.at(-1).candidateCommit;
-      const out = argv[argv.indexOf('--out-dir') + 1];
+      const out = opts.outDir;
       fs.mkdirSync(out, { recursive: true });
       fs.writeFileSync(path.join(out, 'run.json'), JSON.stringify(doc));
+      return { exitCode: 0, outDir: out, runLog: doc, stdout: '', stderr: '' };
+    }
+    export async function main(argv) {
+      await runReview({ outDir: argv[argv.indexOf('--out-dir') + 1] });
     }
   `);
   fakeCli = path.join(copy, 'scripts', 'debate.mjs');
