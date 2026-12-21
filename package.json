@@ -1,6 +1,6 @@
 {
   "name": "cross-debate",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Cross-agent review for plans, code, and pull requests.",
   "type": "module",
   "license": "MIT",
