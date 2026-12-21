@@ -44,8 +44,8 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s --compac
 
    When using a manual workflow token, bind it once to this same originating session's native hook ID:
    node "<cross-debate-dir>/scripts/debate.mjs" code bind-session --run "<run>" --seat "<seat>" --session "<workflow-id>" --hook-session "<native-id>" --reason "<basis these are the same originating session>"
-   This works on all four seats. Native-ID workflows need no binding. If OpenCode/Cursor's native ID is
-   unknown, the first denied commit supplies it and the exact command. Never bind an unrelated session.
+   This works on all four seats. Native-ID workflows need no binding. If the native ID is unknown (Cursor,
+   OpenCode 1.x, or no reminder was sent), the first denied commit supplies it and the exact command. Never bind an unrelated session.
    Binding preserves the original workflow IDs for review/resume and is removed when the candidate closes.
 
 3. Active owners must continue their existing candidate. After its commit, use review --run <run>;

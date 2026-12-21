@@ -65,12 +65,14 @@ export const HOSTS = {
     parse: p => ({ sessionId: p.conversation_id, cwd: str(p.cwd) || str(p.workspace_roots?.[0]), permissionMode: null, tool: 'shell', command: str(p.command), toolCwd: str(p.cwd), transcriptPath: null, subagent: false, stopHookActive: false, lastMessage: null }),
     render: denyOnly(text => ({ permission: 'deny', user_message: text, agent_message: text })),
   },
-  // Experimental: the Git commit/push gate only. The generated plugin forwards { sessionID, directory, tool, args } and throws on deny.
-  // OpenCode 1.x names its shell tool bash; 2.x names it shell. cwdUnknown: the 2.x plugin could not resolve the shell's directory.
+  // The generated plugin throws on deny, admits a block reason as a synthetic message and appends context to the system
+  // prompt. OpenCode 1.x and 2.x builds without session hooks send tool.execute.before only: the Git commit/push gate.
+  // 1.x names its shell tool bash; 2.x names it shell. cwdUnknown: the 2.x plugin could not resolve the shell's directory.
   opencode: {
-    events: { 'tool.execute.before': 'PreToolUse' }, planGate: null, remindAlways: false,
-    parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: false, stopHookActive: false, lastMessage: null }),
-    render: denyOnly(text => ({ deny: true, reason: text })),
+    events: { 'session.start': 'SessionStart', 'session.prompt': 'UserPromptSubmit', 'tool.execute.before': 'PreToolUse', 'session.idle': 'Stop' },
+    planGate: 'stop', remindAlways: true,
+    parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: p.agent === 'plan' ? 'plan' : null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: Boolean(p.parentID), stopHookActive: p.stopHookActive === true, lastMessage: str(p.lastMessage) }),
+    render: (_event, { kind, text }) => (kind === 'deny' ? { deny: true, reason: text } : kind === 'block' ? { block: true, reason: text } : { context: text }),
   },
 };
 const deny = (text) => ({ kind: 'deny', text });
@@ -97,7 +99,7 @@ function onSessionStart({ seat, sessionId, cwd, input, home, gitOpts }) {
   return { output: null, note: recorded ? 'baseline recorded' : 'baseline already present' };
 }
 function planReminder(host, seat, sessionId, cwd) {
-  return `debate-plan: this session is in plan mode. Before presenting the final plan${host.planGate === 'tool' ? ' (ExitPlanMode is gated)' : ' (the final proposed_plan is gated at Stop)'}, cross-review it with two reviewer lanes by following ${PLAN_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}. Command: ${plan('<subcommand>')}.`;
+  return `debate-plan: this session is in plan mode. Before presenting the final plan${host.planGate === 'tool' ? ' (ExitPlanMode is gated)' : ' (put the finished plan inside <proposed_plan> tags in your final message; it is gated at Stop)'}, cross-review it with two reviewer lanes by following ${PLAN_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}. Command: ${plan('<subcommand>')}.`;
 }
 function codeReminder(seat, sessionId, cwd, active) {
   return `debate-code: before reporting implementation complete, review the local candidate commit by following ${CODE_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}.${active ? ` This session owns active candidate run ${active.runId} (base ${active.baseSha.slice(0, 12)}); corrections must amend that candidate.` : ''} Command: ${code('<subcommand>')}. Never push without explicit user approval.`;

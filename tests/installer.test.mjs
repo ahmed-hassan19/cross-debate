@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse } from '@rainbowatcher/toml-edit-js';
 import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-debate.mjs';
-import { shellQuote } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { shellQuote, resetOpencodeMajor } from '../skills/cross-debate/scripts/lib/common.mjs';
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
@@ -285,7 +285,8 @@ for (const host of ['claude', 'codex', 'cursor', 'opencode']) test(`${host} wiza
   assert.match(next, /First review prompt: Use cross-debate/);
   assert.match(next, /Restart your agent/);
   if (host === 'codex') assert.match(next, /In Codex, run \/hooks and trust the cross-debate hooks/, 'the stub codex has no app-server, so trust falls back');
-  if (host === 'cursor' || host === 'opencode') assert.match(next, /request reviews explicitly; experimental hooks gate Git only/);
+  if (host === 'cursor') assert.match(next, /Cursor \(experimental\): request reviews explicitly; hooks gate Git only\./);
+  else assert.match(next, /enter plan mode and describe your task\. Plan and code reviews run automatically/);
   const hostHome = host === 'opencode' ? path.join(home, '.config/opencode') : path.join(home, `.${host}`);
   const installed = path.join(hostHome, 'skills/cross-debate/scripts/debate.mjs');
   assert.ok(next.includes(`node ${shellQuote(installed)} setup doctor --agent ${host}`));
@@ -293,6 +294,25 @@ for (const host of ['claude', 'codex', 'cursor', 'opencode']) test(`${host} wiza
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, new RegExp(`✓ hooks ${host}: definition marker found`));
   if (host === 'codex') assert.match(result.stdout, /! codex hook trust: unverified: Codex app-server unavailable/);
+});
+
+test('the OpenCode wizard promises automatic reviews on 2.x builds with session hooks and the Git gate only on older ones', async () => {
+  assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
+  for (const [version, gitGateOnly] of [['1.17.13', true], ['2.2.0', true], ['2.2.1', false]]) {
+    write(path.join(home, 'bin/opencode'), `#!/bin/sh\necho '${version}'\n`);
+    fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
+    resetOpencodeMajor();
+    const notes = {};
+    const ui = {
+      intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; },
+      multiselect: async () => ['opencode'], select: async () => 'default', confirm: async () => true, cancel: message => assert.fail(message),
+    };
+    assert.equal(await install(ui, home), 0);
+    assert.match(notes['Ready to install'], /Hosts: OpenCode\n/);
+    assert.equal(/OpenCode: request reviews explicitly; hooks gate Git only\. Plan and code gates need OpenCode 2\.2\.1 or later\./.test(notes.Next), gitGateOnly, version);
+    assert.equal(/In OpenCode, enter plan mode/.test(notes.Next), !gitGateOnly, version);
+  }
+  resetOpencodeMajor();
 });
 
 test('fresh-home Codex install copies config.toml into a new backup root before trusting hooks', async () => {

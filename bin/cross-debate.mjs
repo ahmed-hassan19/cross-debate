@@ -10,7 +10,7 @@ import {
   HOST_LABELS as labels, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes,
   hookEntries, mergeHooks, opencodePlugin, chooseReviewers, reviewerReadiness,
 } from '../skills/cross-debate/scripts/setup.mjs';
-import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, parseConfigDocument } from '../skills/cross-debate/scripts/lib/config.mjs';
 import { trustCodexHooks } from '../skills/cross-debate/scripts/lib/codex-hooks.mjs';
 import { createPrompt } from '../skills/cross-debate/scripts/lib/prompt.mjs';
@@ -246,7 +246,8 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       } catch (error) { ui.log.warn(`Could not trust Codex hooks: ${error.message}`); }
     }
     if (backup) ui.log.info(`Backups: ${backup}`);
-    const automaticHosts = hosts.filter(host => host === 'claude' || host === 'codex');
+    const gitGateOnly = hosts.filter(host => host === 'cursor' || (host === 'opencode' && opencodeHasSessionHooks() === false));
+    const automaticHosts = hosts.filter(host => !gitGateOnly.includes(host));
     const effective = repositoryScope(cwd).effective;
     const scopeCommand = action => `  ${installCommand} scope ${action} --cwd ${shellQuote(scope.identity.worktreeRoot)}`;
     const disableHint = () => ['To turn them off for one project:', scopeCommand('disable')];
@@ -266,7 +267,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       ...(effective && automaticHosts.length ? [`In ${automaticHosts.map(host => labels[host]).join(' and ')}, enter plan mode and describe your task. Plan and code reviews run automatically.`] : []),
       ...optOut,
       'First review prompt: Use cross-debate to review a plan for adding a small regression test in this project.',
-      ...(hosts.some(host => host === 'cursor' || host === 'opencode') ? ['Cursor/OpenCode: request reviews explicitly; experimental hooks gate Git only.'] : []),
+      ...gitGateOnly.map(host => `${labels[host]}: request reviews explicitly; hooks gate Git only${host === 'opencode' ? `. Plan and code gates need OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later` : ''}.`),
       'Expect reviewer findings, the agent\'s verified decisions, and a review outcome. Sign-in and native hook execution still need an interactive check.',
     ].join('\n'), 'Next');
     ui.outro('Installed. Your next agent session can use cross-debate.');

@@ -169,6 +169,22 @@ test('doctor warns when the OpenCode plugin shape does not match the installed O
   }
 });
 
+test('doctor warns when the OpenCode plugin predates the session hooks, and when OpenCode itself does', () => {
+  const plugin = path.join(home, '.config/opencode/plugins/debate.js');
+  const current = opencodePlugin(cli, 2), old = current.replaceAll('session.idle', 'removed');
+  for (const [version, text, row] of [
+    ['opencode v2.2.1', current, null], ['opencode v2.10.0', current, null],
+    ['opencode v2.6.6', old, /! opencode plugin: .*predates the plan and code gates; .*setup hooks --agent opencode --write/],
+    ['opencode v2.2.0', current, /! opencode version: 2\.2\.0: Git commit\/push gate only on this version; plan and code gates need OpenCode 2\.2\.1 or later/],
+    ['1.17.13', opencodePlugin(cli, 1), /! opencode version: 1\.17\.13: Git commit\/push gate only/],
+  ]) {
+    write(path.join(home, 'bin/opencode'), `#!/bin/sh\necho '${version}'\n`); fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
+    write(plugin, text);
+    const { stdout } = doctor('--agent', 'opencode');
+    if (row) assert.match(stdout, row); else assert.doesNotMatch(stdout, /! opencode (plugin|version)/, version);
+  }
+});
+
 test('doctor checks that each OpenCode lane model reaches an isolated reviewer keeping the configured plugins', () => {
   const provider = path.join(home, '.config/opencode/plugins/provider.js');
   write(provider, 'export default { id: "provider" };\n');
