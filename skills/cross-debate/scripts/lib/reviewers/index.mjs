@@ -1,5 +1,5 @@
 // reviewers/index.mjs — role resolution, read-only dispatch, and rate-limit failover across
-// cross-debate's three native reviewers (claude, codex, opencode).
+// cross-debate's four native reviewers (claude, codex, opencode, agy).
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from '../shell.mjs';

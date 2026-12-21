@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CONFIG_VERSION = 'cross-debate.config.v1';
-export const REVIEWER_CLIS = ['claude', 'codex', 'opencode'];
+export const REVIEWER_CLIS = ['claude', 'codex', 'opencode', 'agy'];
 export const CLAUDE_EFFORT = ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'];
 export const LANE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const MAX_FALLBACK_LANES = 5;
@@ -14,11 +14,14 @@ const SAFE_CLAUDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@/[\]-]*$/;
 const SAFE_SHELL_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const SAFE_OPENCODE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@~/#-]*$/;
 const BARE_TOKEN = /^[a-z][a-z0-9-]*$/i;
+/** Antigravity lists each model once per effort (gemini-4-carbon-high); the name without the suffix takes `effort`. */
+export const AGY_MODEL_EFFORT = /-(low|medium|high|xhigh)$/;
 
 export const CLI_REGISTRY = Object.freeze({
   claude: Object.freeze({ key: 'claude', binary: 'claude', supports: ['model', 'effort'] }),
   codex: Object.freeze({ key: 'codex', binary: 'codex', supports: ['model', 'effort'] }),
   opencode: Object.freeze({ key: 'opencode', binary: 'opencode', supports: ['model', 'variant'] }),
+  agy: Object.freeze({ key: 'agy', binary: 'agy', supports: ['model', 'effort'] }),
 });
 
 const TOP_LEVEL_KEYS = new Set([
@@ -94,8 +97,12 @@ export function validateReviewerSpec(spec, where, label = 'config', { allowFallb
     if (cli === 'claude' && !CLAUDE_EFFORT.includes(spec.effort)) {
       return `${label}: ${where}.effort must be one of: ${CLAUDE_EFFORT.join(', ')}`;
     }
-    if (cli === 'codex' && !BARE_TOKEN.test(spec.effort)) {
+    if ((cli === 'codex' || cli === 'agy') && !BARE_TOKEN.test(spec.effort)) {
       return `${label}: ${where}.effort must be a bare token`;
+    }
+    const named = cli === 'agy' && spec.model?.match(AGY_MODEL_EFFORT);
+    if (named && named[1] !== spec.effort) {
+      return `${label}: ${where}.model already sets effort ${named[1]}; use ${spec.model.replace(AGY_MODEL_EFFORT, '')} with effort ${spec.effort}, or drop effort`;
     }
   }
   if (spec.variant !== undefined) {

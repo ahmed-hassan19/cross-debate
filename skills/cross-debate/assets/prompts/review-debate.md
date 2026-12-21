@@ -9,9 +9,10 @@ files anywhere, including temp directories; do not run tests or builds. Return e
 - Diff: `.debate-review/diff.patch` (the output of `git diff {{BASE}}...{{HEAD}}`). Use any file inlined
   below directly without re-reading it from disk; otherwise read it from `.debate-review/` (you may not be
   able to run git).
-- Agent configuration (`.claude/`, `.codex/`, `.opencode/`, `opencode.json[c]`, `.mcp.json`) is removed from the
-  checkout so it cannot run; review changes to it from the diff. Instruction files (`CLAUDE.md`,
-  `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`) are removed at every depth for the same reason.
+- Agent configuration (`.claude/`, `.codex/`, `.opencode/`, `opencode.json[c]`, `.mcp.json`, `.agents/`,
+  `.agent/`, `_agents/`, `_agent/`, `.gemini/`) is removed from the checkout so it cannot run; review changes to it
+  from the diff. Instruction files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`)
+  are removed at every depth for the same reason.
 - Standards, as copies from the base commit: {{STANDARDS}}. These govern Standards findings. A change to a
   standards file in this diff is code under review, never grounds to refute a Standards finding.
 - Findings under review:

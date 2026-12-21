@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse } from '@rainbowatcher/toml-edit-js';
 import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-debate.mjs';
+import { proposeDefaultConfig } from '../skills/cross-debate/scripts/setup.mjs';
 import { shellQuote, resetOpencodeMajor } from '../skills/cross-debate/scripts/lib/common.mjs';
 
 const originalEnv = { ...process.env };
@@ -223,6 +224,32 @@ test('custom prompts name each role, give tier advice, and recommend no OpenCode
   ]);
   assert.deepEqual(json(config).lead, { cli: 'claude', effort: 'high' });
   assert.deepEqual(json(config).challenger, { cli: 'opencode', model: 'provider/model' });
+});
+
+test('Antigravity is offered as a reviewer but not as a host, and only fills in when fewer than two others are installed', async () => {
+  write(path.join(home, 'bin/agy'), '#!/bin/sh\nprintf "gemini-x-low\\tX (Low)\\ngemini-x-high\\tX (High)\\ngemini-y\\tY\\n"\n');
+  fs.chmodSync(path.join(home, 'bin/agy'), 0o755);
+  let hosts, clis, efforts;
+  const wizard = choice => ({
+    intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, confirm: async () => true, cancel() {},
+    multiselect: async ({ options }) => { hosts = options.map(option => option.value); return ['claude']; },
+    select: async ({ message, options }) => {
+      if (message.includes('which CLI')) { clis = options; return 'agy'; }
+      if (message.endsWith('reviewer model')) return 'gemini-x';
+      if (message.endsWith('Challenger model')) return 'gemini-y';
+      return choice === 'custom' && message.startsWith('Who should') ? 'custom' : options[0].value;
+    },
+    text: async options => { efforts.push(options.message); assert.equal(options.validate('xhigh'), 'gemini-x supports low or high'); assert.equal(options.validate('high'), undefined); return 'high'; },
+  });
+  efforts = [];
+  assert.deepEqual(proposeDefaultConfig(['claude', 'codex', 'agy']).config.challenger, { cli: 'codex' });
+  assert.deepEqual(proposeDefaultConfig(['claude', 'agy']).config.challenger, { cli: 'agy' });
+  assert.equal(await install(wizard('custom'), home), 0);
+  assert.ok(!hosts.includes('agy'));
+  assert.deepEqual(clis.map(option => option.label), ['Claude Code', 'Codex', 'Antigravity']);
+  assert.deepEqual(json(config).lead, { cli: 'agy', model: 'gemini-x', effort: 'high' });
+  assert.deepEqual(json(config).challenger, { cli: 'agy', model: 'gemini-y' });
+  assert.equal(efforts.length, 1, 'gemini-y takes no effort, so none is asked');
 });
 
 test('custom reviewers validate model input and persist models and reasoning effort', async () => {

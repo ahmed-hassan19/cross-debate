@@ -247,3 +247,15 @@ if (fs.existsSync(path.join(process.env.OPENCODE_CONFIG_DIR, 'plugins', 'provide
   write(globalFile, '{ not json');
   assert.match(run('opencode v2.4.4'), /✗ lane configuration: .*config\.json: invalid JSON/);
 });
+
+test('doctor accepts an agy reviewer and warns where the repository would make agy refuse plan reviews', () => {
+  write(path.join(home, 'bin/agy'), '#!/bin/sh\nprintf called > "$HOME/reviewer-called"\nexit 99\n');
+  fs.chmodSync(path.join(home, 'bin/agy'), 0o755);
+  write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'agy', effort: 'high' } }));
+  let out = doctor('--agent', 'claude').stdout;
+  assert.match(out, /✓ lane review-debate: agy \(CLI default model\) effort=high/);
+  assert.match(out, /✓ agy isolation: reviewers use their own config/);
+  write(path.join(repo, '.agents/hooks.json'), '{}');
+  out = doctor('--agent', 'claude').stdout;
+  assert.match(out, /! agy isolation: agy refuses plan and judge reviews here: it would run .*\.agents\/hooks\.json/);
+});

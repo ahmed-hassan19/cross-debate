@@ -2,7 +2,7 @@
 name: cross-debate
 description: Cross-agent debate review for coding plans and code. Cross-review final plans before they are presented, review a local candidate commit before completion with an explicit-approval push gate, and run two-model reviews of GitHub PRs or working trees. Automatic in Git repositories by default; anywhere on explicit request.
 license: MIT
-compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex or opencode); gh for PR review and branch-delete approval. Claude Code, Codex and OpenCode 2.2.1+ are fully gated; OpenCode 1.x, 2.x builds without session hooks, and Cursor (experimental) get the Git gate only.
+compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex, opencode or agy); gh for PR review and branch-delete approval. Claude Code, Codex and OpenCode 2.2.1+ are fully gated; OpenCode 1.x, 2.x builds without session hooks, and Cursor (experimental) get the Git gate only.
 ---
 # cross-debate
 

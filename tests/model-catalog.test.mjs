@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { claudeModels, codexModels, modelMenu } from '../skills/cross-debate/scripts/lib/model-catalog.mjs';
+import { agyEfforts, agyModels, claudeModels, codexModels, modelMenu } from '../skills/cross-debate/scripts/lib/model-catalog.mjs';
 
 test('model menus put CLI default first, one current choice per family, existing choice next, and custom last', () => {
   const claude = modelMenu('claude', ['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'], 'my-claude');
@@ -82,4 +82,14 @@ test('Codex catalog timeout falls back without exposing child diagnostics', asyn
   child.kill = () => { killed = true; };
   assert.deepEqual(await codexModels({ spawnImpl: () => child, timeout: 5 }), ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-luna']);
   assert.equal(killed, true);
+});
+
+test('Antigravity menus list each model once, with the efforts agy accepts for it, and nothing when the CLI fails', async () => {
+  const listing = 'Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n';
+  const models = await agyModels({ execImpl: (_cli, _args, _options, done) => done(null, listing) });
+  assert.deepEqual(modelMenu('agy', models).map(option => option.value), ['default', 'gemini-4-neon', 'claude-opus-5-5', 'gemini-pro-orchestrator', 'other']);
+  assert.deepEqual(agyEfforts(models, 'gemini-4-neon'), ['high', 'low']);
+  assert.deepEqual(agyEfforts(models, 'gemini-pro-orchestrator'), [], 'takes no effort');
+  assert.equal(agyEfforts(models, 'default'), null);
+  assert.deepEqual(await agyModels({ execImpl: (_cli, _args, _options, done) => done(new Error('ENOENT'), '') }), []);
 });

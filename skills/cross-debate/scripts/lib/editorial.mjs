@@ -91,7 +91,7 @@ function changedProse(root, oid, ranges, changelog, link) {
   return pieces;
 }
 
-const AGENT_INSTRUCTION_BASENAMES = new Set(['claude.md', 'claude.local.md', 'agents.md', 'agents.override.md', '.cursorrules', 'copilot-instructions.md']);
+const AGENT_INSTRUCTION_BASENAMES = new Set(['claude.md', 'claude.local.md', 'agents.md', 'agents.override.md', 'gemini.md', '.cursorrules', 'copilot-instructions.md']);
 
 export function isAgentInstructionPath(filePath) {
   const norm = filePath.normalize('NFKC').toLowerCase();

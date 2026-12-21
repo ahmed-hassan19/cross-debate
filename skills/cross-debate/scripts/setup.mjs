@@ -15,8 +15,9 @@ import {
   globalConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
 } from './lib/config.mjs';
 import { resolveReviewOverride, diagnostic } from './lib/recovery.mjs';
-import { discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
+import { agyEfforts, discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
 import { codexHookStatus } from './lib/codex-hooks.mjs';
+import { agyWorkspaceLaunchers } from './lib/reviewers/agy.mjs';
 import { judgeReadiness } from './lib/plan-judge.mjs';
 import { createPrompt, terminalAsk, confirmSync, CANCEL } from './lib/prompt.mjs';
 
@@ -43,9 +44,10 @@ export const HOST_LABELS = {
   cursor: 'Cursor (experimental)',
   opencode: 'OpenCode',
 };
+/** Reviewer names, kept apart from the hosts the installer offers. */
+const REVIEWER_LABELS = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity' };
 const HOOK_TIMEOUT = 15;
 const anyOf = (values) => new Intl.ListFormat('en', { type: 'disjunction' }).format(values);
-const shortLabel = (cli) => HOST_LABELS[cli].replace(' (experimental)', '');
 
 export const ROLES = [
   {
@@ -149,9 +151,9 @@ function specError(spec) {
   return validateReviewerSpec(spec, 'reviewer', 'config') ?? undefined;
 }
 
-function dialMessage(role, cli) {
+function dialMessage(role, cli, efforts) {
   if (cli === 'opencode') return `${role.name} variant: a provider-specific name from your OpenCode config (Enter for the default)`;
-  const levels = cli === 'claude' ? anyOf(CLAUDE_EFFORT) : `for example ${anyOf(['low', 'medium', 'high', 'xhigh'])}`;
+  const levels = efforts ? anyOf(efforts) : cli === 'claude' ? anyOf(CLAUDE_EFFORT) : `for example ${anyOf(['low', 'medium', 'high', 'xhigh'])}`;
   return `${role.name} effort: ${levels} (${role.effort} recommended; Enter for the CLI default)`;
 }
 
@@ -160,7 +162,7 @@ function defaultLabel(complete, available) {
   const askModel = available.slice(0, 2).includes('opencode') ? ' OpenCode will ask for a model.' : '';
   if (available.length === 1) return `Use ${available[0]} for both roles (works, but two model families catch more).${askModel}`;
   const [lead, challenger] = available;
-  return `Use ${lead} + ${challenger} with their default models. ${shortLabel(lead)} leads, ${shortLabel(challenger)} challenges.${askModel}`;
+  return `Use ${lead} + ${challenger} with their default models. ${REVIEWER_LABELS[lead]} leads, ${REVIEWER_LABELS[challenger]} challenges.${askModel}`;
 }
 
 function sameReviewerSpec(a, b) {
@@ -230,7 +232,7 @@ export async function chooseReviewers(ui, { available, current }) {
       const name = choice === 'custom' ? `${stage === 'plan' ? 'Plan' : 'Code'} review · ${role.name}` : role.name;
       const cli = choice === 'custom' ? await ask('select', {
         message: `${name}: which CLI? ${role.cli}`,
-        options: available.map(value => ({ value, label: HOST_LABELS[value] })),
+        options: available.map(value => ({ value, label: REVIEWER_LABELS[value] })),
         initialValue: initial[i]?.cli ?? available[i % available.length],
       }) : available[i % Math.min(2, available.length)];
       let model = 'default';
@@ -255,10 +257,11 @@ export async function chooseReviewers(ui, { available, current }) {
         }) : selection;
       }
       const dial = cli === 'opencode' ? 'variant' : 'effort';
-      const value = choice === 'custom' ? await ask('text', {
-        message: dialMessage({ ...role, name }, cli),
+      const efforts = cli === 'agy' ? agyEfforts(catalogs.get(cli) ?? [], model) : null;
+      const value = choice === 'custom' && efforts?.length !== 0 ? await ask('text', {
+        message: dialMessage({ ...role, name }, cli, efforts),
         defaultValue: 'none',
-        validate: v => specError(buildReviewer({ cli, model: model || 'default', dial, value: v || 'none' })),
+        validate: v => (efforts && v && v !== 'none' && !efforts.includes(v) ? `${model} supports ${anyOf(efforts)}` : undefined) ?? specError(buildReviewer({ cli, model: model || 'default', dial, value: v || 'none' })),
       }) : 'none';
       const base = stage === 'code' ? (i === 0 ? current?.lead : current?.challenger) : {};
       pair.push(buildReviewer({ base, cli, model: model || 'default', dial, value: value || 'none' }));
@@ -338,7 +341,7 @@ export async function reviewersCommand(flags, ask = null) {
   const mergedLanes = materializeConfig(parsed.document).lanes;
   if (!proposal.added) out.write('lead and challenger reviewers are already configured; nothing to add\n');
   else out.write(`\nreviewers to configure:\n${JSON.stringify(parsed.document, null, 2)}\n`);
-  for (const line of seatPairs(mergedLanes, available)) out.write(`${line}\n`);
+  for (const line of seatPairs(mergedLanes, available.filter(cli => AGENTS.includes(cli)))) out.write(`${line}\n`);
   if (flags.write && proposal.added) {
     const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
     confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => writeConfigAtomic(f, parsed.document), ask);
@@ -405,6 +408,14 @@ function opencodeIsolationRows(checks, optionalChecks = []) {
     for (const model of missing) rows.push([required.has(model) ? 'fail' : 'warn', `isolated ${model}`, `not available to an isolated reviewer.${hint}`]);
   }
   return rows;
+}
+
+/** Antigravity reviewers skip ~/.gemini, but agy always runs the repository's own hooks and MCP servers. */
+function agyIsolationRows(cwd, checks) {
+  if (!checks.some(check => check.ok && check.entry?.implementer === 'agy')) return [];
+  const launchers = agyWorkspaceLaunchers(cwd);
+  if (launchers.length) return [['warn', 'agy isolation', `agy refuses plan and judge reviews here: it would run ${launchers.join(', ')}`]];
+  return [['ok', 'agy isolation', `reviewers use their own config in ${path.join(debateHome(), 'agy-home')}`]];
 }
 
 // ---------- hooks ----------
@@ -779,6 +790,7 @@ export async function doctorCommand(flags) {
     else add('ok', label, binding);
   }
   for (const row of opencodeIsolationRows(checks, [...optionalChecks, ...fallbackChecks])) add(...row);
+  for (const row of agyIsolationRows(cwd, [...checks, ...optionalChecks, ...fallbackChecks])) add(...row);
   if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', `run npx --yes cross-debate in your own terminal, or edit ${globalConfigPath()}`);
   if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', `fix or remove invalid fallback entries in ${globalConfigPath()}`);
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);

@@ -50,7 +50,7 @@ function initRepo(dir) {
   return { baseSha, r1Sha, r2Sha };
 }
 
-test('parseRelayUsage parses Claude, Codex, and OpenCode complete and partial-step lower bounds uniformly', () => {
+test('parseRelayUsage parses Claude, Antigravity, Codex, and OpenCode complete and partial-step lower bounds uniformly', () => {
   const dir = makeTmp('debate-bench-usage-');
   try {
     // 1. Claude result.json
@@ -65,6 +65,12 @@ test('parseRelayUsage parses Claude, Codex, and OpenCode complete and partial-st
     assert.deepEqual(claude.usage, { input: 1200, cacheRead: 900, cacheWrite: 200, output: 55 });
     assert.equal(claude.costUsd, 0.42);
     assert.equal(claude.partial, false);
+
+    // Antigravity result.json: cached tokens are not part of input_tokens
+    const agyDir = path.join(dir, 'agy');
+    fs.mkdirSync(agyDir, { recursive: true });
+    fs.writeFileSync(path.join(agyDir, 'result.json'), JSON.stringify({ status: 'completed', usage: { input_tokens: 100, cache_read_tokens: 900, output_tokens: 55 } }));
+    assert.deepEqual(parseRelayUsage('agy', agyDir).usage, { input: 1000, cacheRead: 900, output: 55 });
 
     // 2. Codex events.jsonl
     const codexDir = path.join(dir, 'codex');

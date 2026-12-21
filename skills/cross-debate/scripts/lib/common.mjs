@@ -1249,6 +1249,21 @@ export async function runRelayAsync(options) {
       inheritStderr: Boolean(options.inheritStderr),
     });
   }
+  if (options.implementer === 'agy') {
+    const { runAgy } = await import('./reviewers/agy.mjs');
+    return await runAgy({
+      dials: options.dials,
+      briefPath: options.briefPath,
+      brief: options.brief,
+      cwd: options.cwd,
+      outDir: options.outDir,
+      geminiDir: path.join(debateHome(), 'agy-home'),
+      timeout: options.timeout,
+      extraArgs: options.extraArgs,
+      env: childEnv(options.env),
+      inheritStderr: Boolean(options.inheritStderr),
+    });
+  }
   throw new Error(`unsupported reviewer "${options.implementer}" (expected one of: ${Object.keys(CLI_REGISTRY).join(', ')})`);
 }
 
@@ -1356,6 +1371,14 @@ export function usageFromRelayDir(implementer, dir, parsedResult = undefined) {
   } else if (implementer === 'opencode') {
     out.usage = opencodeUsageFromEvents(relayEventsPath(dir, result));
     out.cost = typeof result.cost === 'number' ? result.cost : null;
+    out.sessionId = result.sessionId || null;
+  } else if (implementer === 'agy') {
+    const u = result.usage;
+    // input_tokens leaves cached tokens out; output_tokens includes thinking.
+    if (u && typeof u.input_tokens === 'number') {
+      const cr = u.cache_read_tokens ?? 0;
+      out.usage = { input: u.input_tokens + cr, cacheRead: cr, output: u.output_tokens ?? null };
+    }
     out.sessionId = result.sessionId || null;
   }
   if (result.readOnlyViolation === true) out.coverage = 'violation';

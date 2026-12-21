@@ -491,6 +491,8 @@ test('review strips checkout agent configuration before a reviewer starts and ha
   fs.mkdirSync(path.join(repo, '.claude'));
   fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), '{"hooks":{}}\n');
   fs.writeFileSync(path.join(repo, '.mcp.json'), '{}\n');
+  fs.mkdirSync(path.join(repo, '.agents'));
+  fs.writeFileSync(path.join(repo, '.agents', 'hooks.json'), '{}\n');
   fs.writeFileSync(path.join(repo, 'app.js'), 'export const x = 1;\n');
   commitAllIn(repo, 'feat: app');
   const binDir = fs.mkdtempSync(path.join(SCRATCH, 'recording-bin-'));
@@ -500,13 +502,13 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
 const cwd = process.cwd();
-fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ claude: fs.existsSync(cwd + '/.claude'), mcp: fs.existsSync(cwd + '/.mcp.json'), app: fs.existsSync(cwd + '/app.js'), diff: fs.readFileSync(cwd + '/.debate-review/diff.patch', 'utf8') }));
+fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ claude: fs.existsSync(cwd + '/.claude'), mcp: fs.existsSync(cwd + '/.mcp.json'), agents: fs.existsSync(cwd + '/.agents'), app: fs.existsSync(cwd + '/app.js'), diff: fs.readFileSync(cwd + '/.debate-review/diff.patch', 'utf8') }));
 process.exit(1);
 `, { mode: 0o755 });
   const r = run(['review', '--local', '--repo-dir', repo, '--base', 'HEAD~1', '--main', 'claude', '--debate', 'claude'], { env: { PATH: `${binDir}:/usr/bin:/bin` } });
   assert.equal(r.status, 1, r.stderr);
   const saw = JSON.parse(fs.readFileSync(record, 'utf8'));
-  assert.deepEqual({ claude: saw.claude, mcp: saw.mcp, app: saw.app }, { claude: false, mcp: false, app: true });
+  assert.deepEqual({ claude: saw.claude, mcp: saw.mcp, agents: saw.agents, app: saw.app }, { claude: false, mcp: false, agents: false, app: true });
   assert.match(saw.diff, /^\+\+\+ b\/\.claude\/settings\.json$/m);
   assert.equal(fs.existsSync(path.join(repo, '.claude', 'settings.json')), true, 'the user checkout is untouched');
 });

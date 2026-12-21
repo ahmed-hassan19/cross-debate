@@ -25,7 +25,8 @@ import { validateFindings, validateDebate, validateFinal } from './lib/validate.
 import { renderInline, renderBody } from './lib/render.mjs';
 
 /** Project-level agent settings that can launch commands (hooks, plugins, MCP servers) when a reviewer session starts. */
-export const AGENT_CONFIG = ['.claude', '.codex', '.opencode', 'opencode.json', 'opencode.jsonc', '.mcp.json'];
+export const AGENT_CONFIG = ['.claude', '.codex', '.opencode', 'opencode.json', 'opencode.jsonc', '.mcp.json',
+  '.agents', '.agent', '_agents', '_agent', '.gemini'];
 
 import { buildBrief } from './lib/briefs.mjs';
 import { reviewContextIndexEnabled, buildContextIndex } from './lib/context-index.mjs';
@@ -44,7 +45,7 @@ Options:
   --local                   Review the working tree. No forge access. Prints the review.
   --prev-tree <sha>         Previous reviewed tree SHA for incremental local re-review (internal).
   --prior-rounds <file>     Prior-round summary JSON for multi-round local re-review (internal).
-  --main <implementer>      Main reviewer (claude|codex|cursor|grok|pi…; opencode only via a lane). Default: the lane.
+  --main <implementer>      Main reviewer (claude|codex|agy; opencode only via a lane). Default: the lane.
   --debate <implementer>    Debate reviewer. Default: the lane.
   --main-lane <name>        Fleet lane for main (default: review-main).
   --debate-lane <name>      Fleet lane for debate (default: review-debate).
@@ -198,11 +199,12 @@ function removeWorktree(clone, dir) {
 // ============================================================ briefs
 
 /**
- * Instruction files reviewer CLIs load on their own (Claude: CLAUDE.md; Codex and OpenCode: AGENTS.md), at any depth.
+ * Instruction files reviewer CLIs load on their own (Claude: CLAUDE.md; Codex and OpenCode: AGENTS.md;
+ * Antigravity: GEMINI.md and AGENTS.md), at any depth.
  * Lowercase: matching ignores case, because on a case-insensitive filesystem `claude.md` answers an open of `CLAUDE.md`.
  * NFKC first: APFS also folds lookalikes such as `ſ` (U+017F), so `AGENTſ.md` answers an open of `AGENTS.md`.
  */
-export const INSTRUCTION_FILES = new Set(['claude.md', 'claude.local.md', 'agents.md', 'agents.override.md']);
+export const INSTRUCTION_FILES = new Set(['claude.md', 'claude.local.md', 'agents.md', 'agents.override.md', 'gemini.md']);
 
 /**
  * Delete tracked instruction files from the checkout, so a reviewed change cannot instruct its own reviewers.
@@ -218,9 +220,9 @@ export function quarantineInstructions(worktree, opts = {}) {
 }
 
 /** Files that document how code should be written in this repo (the Standards axis), in listing order. */
-const ROOT_STANDARDS = ['CONTRIBUTING.md', 'CODING_STANDARDS.md', 'CLAUDE.md', 'AGENTS.md', '.github/PULL_REQUEST_TEMPLATE.md',
+const ROOT_STANDARDS = ['CONTRIBUTING.md', 'CODING_STANDARDS.md', 'CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.github/PULL_REQUEST_TEMPLATE.md',
   '.github/copilot-instructions.md', '.cursorrules'];
-const NESTED_STANDARDS = ['CLAUDE.md', 'AGENTS.md'];
+const NESTED_STANDARDS = ['CLAUDE.md', 'AGENTS.md', 'GEMINI.md'];
 const STANDARDS_DIRS = ['docs/agents', '.cursor/rules'];
 const STANDARDS_MAX_BYTES = 100 * 1024;
 const STANDARDS_MAX_FILES = 20;
@@ -228,7 +230,7 @@ const PATHSPEC_CHUNK = 500;
 
 /**
  * Standards as of the base commit, never the head: a change must not rewrite the rules it is judged by.
- * Nested CLAUDE.md/AGENTS.md come from each ancestor directory of a changed path and apply at or below it.
+ * Nested CLAUDE.md/AGENTS.md/GEMINI.md come from each ancestor directory of a changed path and apply at or below it.
  * Regular-file blobs only, so symlinks (mode 120000) and submodules are never followed.
  * Ordered root files, then nested deepest-first, then directory entries, so the cap drops the least specific.
  */

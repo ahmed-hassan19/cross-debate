@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { AGY_MODEL_EFFORT } from './config.mjs';
 
 const TIMEOUT_MS = 2500;
 // ponytail: newest model per family as of 2026-11-23, used only when the CLI cannot list its models.
@@ -15,7 +16,8 @@ const family = (cli, id) => cli === 'claude'
 export function modelMenu(cli, catalog, existing = null) {
   const options = [{ value: 'default', label: 'CLI default', hint: 'recommended' }];
   const seen = new Set();
-  for (const id of catalog?.length ? catalog : fallback[cli] || []) {
+  const listed = cli === 'agy' ? catalog?.map(id => id.replace(AGY_MODEL_EFFORT, '')) : catalog;
+  for (const id of listed?.length ? listed : fallback[cli] || []) {
     if (typeof id !== 'string' || !id || /\s/.test(id)) continue;
     const group = family(cli, id);
     if (seen.has(group)) continue;
@@ -102,8 +104,24 @@ export function codexModels(options) {
     }, [], options).then(catalog('codex'));
 }
 
+/** `agy models` prints `slug<TAB>label`, one line per model and effort. */
+export function agyModels({ execImpl = execFile } = {}) {
+  return new Promise(resolve => {
+    execImpl('agy', ['models'], { encoding: 'utf8', timeout: 15_000 }, (error, stdout) => {
+      resolve(error ? [] : stdout.split('\n').filter(line => /^[A-Za-z0-9][\w.:/-]*\t/.test(line)).map(line => line.split('\t')[0]));
+    });
+  });
+}
+
+/** The efforts `agy models` lists for a model: agy rejects any other. Null when the model is not listed. */
+export function agyEfforts(catalog, model) {
+  const slugs = catalog.filter(id => id.replace(AGY_MODEL_EFFORT, '') === model);
+  return slugs.length ? slugs.flatMap(id => id.match(AGY_MODEL_EFFORT)?.[1] ?? []) : null;
+}
+
 export async function discoverModelCatalog(cli) {
   if (cli === 'claude') return claudeModels();
   if (cli === 'codex') return codexModels();
+  if (cli === 'agy') return agyModels();
   return [];
 }
