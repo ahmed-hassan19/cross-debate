@@ -1,7 +1,10 @@
-{"version":"delegate-fleet.v1","lanes":{
-  "plan-main-claude":{"implementer":"codex","model":"model-a","effort":"high"},
-  "plan-main":{"implementer":"claude","model":"model-b","effort":"medium"},
-  "plan-debate":{"implementer":"claude","model":"model-c","effort":"high"},
-  "review-main":{"implementer":"codex","model":"model-a","effort":"medium"},
-  "review-debate":{"implementer":"claude","model":"model-c","effort":"high"}
-}}
+{
+  "version": "cross-debate.config.v1",
+  "lead": { "cli": "codex", "model": "model-a", "effort": "medium" },
+  "challenger": { "cli": "claude", "model": "model-c", "effort": "high" },
+  "lanes": {
+    "plan-main-claude": { "cli": "codex", "model": "model-a", "effort": "high" },
+    "plan-main": { "cli": "claude", "model": "model-b", "effort": "medium" },
+    "plan-debate": { "cli": "claude", "model": "model-c", "effort": "high" }
+  }
+}

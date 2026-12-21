@@ -8,10 +8,10 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive,
+  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, usage, nowIso, printJson, isPidAlive,
   debateHome, ensureHome, requireWritableHome, writeAtomic, writeJson, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
-  parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached, findScript, relaySupportsSession, codexIsolationEnabled,
+  parseDuration, splitPlan, checkReceipt, renderWithBlock, runRelayAsync, spawnDetached, codexIsolationEnabled,
   addUsage, emptyUsage, planLaneNames, relocateResultPaths,
   repoIdentity, headSha, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings, planSessionReuseEnabled,
@@ -757,9 +757,8 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
         if (sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH)) {
           const check = resolveReusableSession(run, roundNo, attemptNo, role, primary);
           if (check.eligible) {
-            const relayPath = findScript(`${primary.implementer}-delegate`, 'relay.mjs');
             const codexReady = primary.implementer !== 'codex' || !codexIsolationEnabled() || Boolean(storedCodexHome && fs.existsSync(storedCodexHome));
-            if (relaySupportsSession(relayPath) && codexReady) {
+            if (codexReady) {
               resumeSessionId = check.sessionId;
             }
           }
@@ -1116,22 +1115,7 @@ export function finishPlan(home, runId, { body, sourcePath, selfReview, reason }
   upsertStatsRow(home, statsRowFromRun(finished));
   return { ok: true, runId, outcome: finished.outcome, stopReason: finished.stopReason, restamp, receipt, unratedChanges, reviewSection: section, finishedBody, writtenTo: writeTarget, warnings: finished.warnings };
 }
-/** Receipt check used by the Claude ExitPlanMode gate and the Codex Stop gate. Returns { ok, reason }. */
-export function checkReceipt(run, { seat, sessionId, generation, planText, now = Date.now() }) {
-  if (run.kind !== 'plan') return { ok: false, reason: `run ${run.runId} is not a plan run` };
-  if (run.seat !== seat || run.sessionId !== sessionId) return { ok: false, reason: `run ${run.runId} belongs to ${run.seat} session ${run.sessionId}` };
-  if (run.status !== 'finished' || !run.plan.receipt) return { ok: false, reason: `run ${run.runId} is ${run.status}; finish it first` };
-  if (run.outcome === 'failed' && !run.selfReview) return { ok: false, reason: 'failed review requires user-authorized self-review before finishing' };
-  const receipt = run.plan.receipt;
-  if (receipt.generation !== generation) return { ok: false, reason: `receipt is for prompt generation ${receipt.generation}, current is ${generation}` };
-  if (now - Date.parse(receipt.firstFinishedAt) > RECEIPT_TTL_MS) return { ok: false, reason: 'receipt is older than 24 hours' };
-  const split = splitPlan(planText);
-  if (split.error) return { ok: false, reason: split.error };
-  if (!split.block) return { ok: false, reason: 'finished plans require exactly one debate-plan block outside fences' };
-  if (split.block.runId !== run.runId || split.block.sha !== receipt.shortSha) return { ok: false, reason: `debate-plan block names run ${split.block.runId} sha ${split.block.sha}, receipt is ${run.runId} ${receipt.shortSha}` };
-  if (split.digest !== receipt.digest) return { ok: false, reason: 'plan content differs from the finished receipt' };
-  return { ok: true, reason: null, warning: run.outcome !== 'completed' ? `run ${run.runId} finished with outcome ${run.outcome}` : null };
-}
+export { checkReceipt };
 
 // ---------- commands ----------
 
@@ -1213,7 +1197,7 @@ function waitCommand(flags) {
   printJson(doc, flags.compact);
   return 0;
 }
-function judgeCommand(flags) {
+async function judgeCommand(flags) {
   const home = debateHome(); requireWritableHome(home);
   let payload;
   if (flags.disputes) {
@@ -1234,7 +1218,7 @@ function judgeCommand(flags) {
     printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 180s --compact`) }));
   } else {
     setJudgePid(home, run.runId, roundNo, attempt.attempt, process.pid);
-    printJson(reviewDoc(runJudgeAttempt(home, run.runId, roundNo, attempt.attempt)));
+    printJson(reviewDoc(await runJudgeAttempt(home, run.runId, roundNo, attempt.attempt)));
   }
   return 0;
 }
@@ -1274,7 +1258,7 @@ async function workerCommand(flags) {
   return 0;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
@@ -1293,7 +1277,7 @@ export function main(argv) {
     case 'finish': return finishCommand(flags);
     case 'stats': return statsCommand(flags, debateHome());
     case '_worker': return workerCommand(flags);
-    case '_judge-worker': runJudgeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt)); return 0;
+    case '_judge-worker': await runJudgeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt)); return 0;
     default: throw usage(`unknown command ${cmd}`);
   }
 }

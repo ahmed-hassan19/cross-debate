@@ -24,7 +24,7 @@ Codex hook trust against a real app-server.
 
 Keep each pull request focused. Describe the user-visible change and the checks you ran. Add a regression
 case for behavior changes. Do not include local `AGENTS.md`, `CLAUDE.md`, review transcripts, credentials,
-or generated archives. Follow the [pinned-source procedure](#updating-the-bundled-delegate-skills) when updating bundled relays.
+or generated archives.
 
 ## Reporting a problem
 
@@ -80,24 +80,3 @@ limitations intact. Review public output for private identifiers, paths, hashes,
 publish only the allowlisted aggregates. Run both `tests/history-report*.test.mjs` suites and the package check.
 Readers can reproduce the computation with their own local records, but cannot independently audit the private
 records behind the published snapshot. This is one maintainer's recorded history, not a comparative benchmark.
-
-## Updating the bundled delegate-skills
-
-The seven files under `skills/cross-debate/vendor/delegate-skills/` come from one pinned upstream commit.
-To update them, replace `FULL_COMMIT_SHA` below with the commit you have reviewed:
-
-```sh
-DELEGATE_COMMIT="FULL_COMMIT_SHA"
-DELEGATE_SOURCE=$(mktemp -d)
-git clone https://github.com/amElnagdy/delegate-skills.git "$DELEGATE_SOURCE" &&
-git -C "$DELEGATE_SOURCE" checkout "$DELEGATE_COMMIT" &&
-for f in claude-delegate/scripts/relay.mjs codex-delegate/scripts/relay.mjs opencode-delegate/scripts/relay.mjs \
-         delegate-setup/scripts/config.mjs delegate-setup/scripts/lane.mjs delegate-setup/scripts/implementers.mjs \
-         delegate-setup/scripts/discover.mjs; do
-  cp "$DELEGATE_SOURCE/skills/$f" "skills/cross-debate/vendor/delegate-skills/$f"
-done
-npm test
-```
-
-Update the pinned commit in [THIRD_PARTY_NOTICES.md](skills/cross-debate/THIRD_PARTY_NOTICES.md) and inspect the
-relay diff before committing. Each relay must retain its `--read-only` behavior and advertise it in `--help`.

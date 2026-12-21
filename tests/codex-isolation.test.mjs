@@ -10,7 +10,7 @@ import {
   runRelay,
   runRelayAsync,
 } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { dispatch } from '../skills/cross-debate/scripts/lib/dispatch.mjs';
+import { dispatch } from '../skills/cross-debate/scripts/lib/reviewers/index.mjs';
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -153,17 +153,17 @@ console.log(JSON.stringify({ type: 'thread.started', thread_id: 't1' }));
     const briefPath = path.join(dir, 'brief.md');
     fs.writeFileSync(briefPath, 'Review.');
 
-    const syncRes = runRelay({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-sync'), timeout: '10s' });
+    const syncRes = await runRelay({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-sync'), timeout: '10s' });
     assert.equal(syncRes.exitCode, 0, syncRes.stderrTail);
 
     const asyncRes = await runRelayAsync({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-async'), timeout: '10s' });
     assert.equal(asyncRes.exitCode, 0, asyncRes.stderrTail);
 
-    const dispRes = dispatch({ role: 'main', who: { implementer: 'codex', dials: { model: 'm1' } }, brief: 'Review.', cwd: repo, outDir: path.join(dir, 'out-disp'), timeout: '10s' });
+    const dispRes = await dispatch({ role: 'main', who: { implementer: 'codex', dials: { model: 'm1' } }, brief: 'Review.', cwd: repo, outDir: path.join(dir, 'out-disp'), timeout: '10s' });
     assert.equal(dispRes.text, 'ok');
 
     // Explicit opt-out via DEBATE_CODEX_ISOLATE=0 keeps real HOME and CODEX_HOME
-    const optOutRes = runRelay({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-optout'), timeout: '10s', env: { DEBATE_CODEX_ISOLATE: '0' } });
+    const optOutRes = await runRelay({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-optout'), timeout: '10s', env: { DEBATE_CODEX_ISOLATE: '0' } });
     assert.equal(optOutRes.exitCode, 0, optOutRes.stderrTail);
 
     // runRelayAsync rejects its returned Promise on invalid isolation config instead of throwing synchronously

@@ -25,7 +25,22 @@ export function json(cmd, args, opts) {
   return JSON.parse(text(cmd, args, opts));
 }
 
+let activeLogSink = null;
+
 /** Progress line on stderr (stdout is reserved for the result). */
 export function log(message) {
-  process.stderr.write(`[debate-review] ${message}\n`);
+  const line = `[debate-review] ${message}\n`;
+  if (activeLogSink) activeLogSink(line);
+  else process.stderr.write(line);
+}
+
+/** Run `fn` while capturing `log()` output into `lines` instead of writing to stderr. */
+export async function withLogCapture(lines, fn) {
+  const prev = activeLogSink;
+  activeLogSink = (line) => lines.push(line);
+  try {
+    return await fn();
+  } finally {
+    activeLogSink = prev;
+  }
 }

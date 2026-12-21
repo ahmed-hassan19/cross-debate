@@ -1,10 +1,9 @@
 {
-  "version": "delegate-fleet.v1",
+  "version": "cross-debate.config.v1",
+  "lead": { "cli": "claude" },
+  "challenger": { "cli": "codex" },
   "lanes": {
-    "plan-main": { "implementer": "codex" },
-    "plan-main-claude": { "implementer": "claude", "model": "sonnet", "effort": "medium" },
-    "plan-debate": { "implementer": "codex" },
-    "review-main": { "implementer": "claude" },
-    "review-debate": { "implementer": "codex" }
+    "plan-main-claude": { "cli": "claude", "model": "sonnet", "effort": "medium" },
+    "plan-debate": { "cli": "codex" }
   }
 }

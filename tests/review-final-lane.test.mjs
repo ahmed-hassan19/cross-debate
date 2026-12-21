@@ -43,77 +43,73 @@ function initRepo(dir) {
 function makeStubBin(root) {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin, { recursive: true });
-  for (const name of ['codex', 'claude', 'opencode']) {
-    const p = path.join(bin, name);
-    fs.writeFileSync(p, `#!/bin/sh\necho '${name} 1.0.0'\n`, { mode: 0o755 });
-  }
+  fs.symlinkSync(process.execPath, path.join(bin, 'node'));
+
+  fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const get = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const outFile = get('-o');
+const model = get('-m');
+const effArg = args.find(a => a.startsWith('model_reasoning_effort='));
+const effort = effArg ? effArg.split('=')[1].replace(/^"|"$/g, '') : null;
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+if (process.env.CALL_LOG) fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ stage, implementer: 'codex', model, effort, variant: null }) + '\\n');
+const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
+if ((rules.rateLimitModels || []).includes(model)) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+if ((rules.failStages || []).includes(stage)) { process.stderr.write('service outage\\n'); process.exit(1); }
+fs.writeFileSync(outFile, '\`\`\`json\\n' + JSON.stringify(rules.payloads[stage]) + '\\n\`\`\`\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-' + stage }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+const get = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const model = get('--model');
+const effort = get('--effort');
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+if (process.env.CALL_LOG) fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ stage, implementer: 'claude', model, effort, variant: null }) + '\\n');
+const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
+if ((rules.rateLimitModels || []).includes(model)) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+if ((rules.failStages || []).includes(stage)) { process.stderr.write('service outage\\n'); process.exit(1); }
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-' + stage, result: '\`\`\`json\\n' + JSON.stringify(rules.payloads[stage]) + '\\n\`\`\`' }));
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(bin, 'opencode'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
+const get = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const model = get('--model');
+const variant = get('--variant');
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+if (process.env.CALL_LOG) fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ stage, implementer: 'opencode', model, effort: null, variant }) + '\\n');
+const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
+if ((rules.rateLimitModels || []).includes(model)) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+if ((rules.failStages || []).includes(stage)) { process.stderr.write('service outage\\n'); process.exit(1); }
+console.log(JSON.stringify({ type: 'text', sessionID: 'ses-' + stage, part: { id: 'p1', type: 'text', text: '\`\`\`json\\n' + JSON.stringify(rules.payloads[stage]) + '\\n\`\`\`' } }));
+console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-' + stage, part: {} }));
+console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-' + stage, part: { cost: 0.01 } }));
+`, { mode: 0o755 });
+
   return bin;
 }
 
-function makeFakeSkills(root) {
-  const fakeSkills = path.join(root, 'skills');
-  const makeRelay = (impl) => `#!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
-if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const get = (flag) => {
-  const i = process.argv.indexOf(flag);
-  return i >= 0 ? process.argv[i + 1] : null;
-};
-const outDir = get('--out-dir');
-const model = get('--model');
-const effort = get('--effort');
-const variant = get('--variant');
-const stage = path.basename(outDir);
-fs.mkdirSync(outDir, { recursive: true });
-const callLog = process.env.CALL_LOG;
-if (callLog) {
-  fs.appendFileSync(callLog, JSON.stringify({ stage, implementer: ${JSON.stringify(impl)}, model, effort, variant }) + '\\n');
-}
-const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
-const rateLimitModels = new Set(rules.rateLimitModels || []);
-if (rateLimitModels.has(model)) {
-  fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-    status: 'failed',
-    error: 'HTTP 429 Too Many Requests; retry-after 30s',
-    model,
-    effort,
-    variant,
+function writeNativeConfig(root, doc) {
+  const xdg = path.join(root, 'xdg');
+  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
+  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
+    version: 'cross-debate.config.v1',
+    ...doc,
   }));
-  process.exit(1);
-}
-if (rules.failStages && rules.failStages.includes(stage)) {
-  fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-    status: 'failed',
-    error: 'service outage',
-    model,
-    effort,
-    variant,
-  }));
-  process.exit(1);
-}
-const payload = rules.payloads[stage];
-fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-  status: 'completed',
-  readOnlyViolation: false,
-  model,
-  effort,
-  variant,
-  finalMessage: '\`\`\`json\\n' + JSON.stringify(payload) + '\\n\`\`\`',
-}));
-`;
-  for (const impl of ['codex', 'claude', 'opencode']) {
-    const p = path.join(fakeSkills, `${impl}-delegate`, 'scripts', 'relay.mjs');
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, makeRelay(impl), { mode: 0o755 });
-  }
-  const cfgScript = path.join(fakeSkills, 'delegate-setup', 'scripts', 'config.mjs');
-  fs.mkdirSync(path.dirname(cfgScript), { recursive: true });
-  fs.writeFileSync(cfgScript, `#!/usr/bin/env node
-import fs from 'node:fs';
-console.log(fs.readFileSync(process.env.LANES_FILE, 'utf8'));
-`, { mode: 0o755 });
-  return fakeSkills;
+  return xdg;
 }
 
 function payloadsWithBlocker(head = '0'.repeat(40)) {
@@ -155,20 +151,15 @@ test('unconfigured review-final reuses chains.main after Stage 1 Lead failover w
     const repo = path.join(root, 'repo');
     const { base } = initRepo(repo);
     const bin = makeStubBin(root);
-    const skills = makeFakeSkills(root);
     const home = path.join(root, 'home');
     fs.mkdirSync(home, { recursive: true });
-    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
-      fallbackLanes: { 'review-main': ['fallback-main'] },
-    }));
-    const lanesFile = path.join(root, 'lanes.json');
-    fs.writeFileSync(lanesFile, JSON.stringify({
+    const xdg = writeNativeConfig(root, {
+      lead: { cli: 'codex', model: 'm-main-rl', effort: 'xhigh', fallbacks: ['fallback-main'] },
+      challenger: { cli: 'opencode', model: 'p/m-debate', variant: 'high' },
       lanes: {
-        'review-main': { implementer: 'codex', model: 'm-main-rl', effort: 'xhigh', source: 'global' },
-        'review-debate': { implementer: 'opencode', model: 'p/m-debate', variant: 'high', source: 'global' },
-        'fallback-main': { implementer: 'claude', model: 'm-fallback', source: 'global' },
+        'fallback-main': { cli: 'claude', model: 'm-fallback' },
       },
-    }));
+    });
     const rulesFile = path.join(root, 'rules.json');
     fs.writeFileSync(rulesFile, JSON.stringify({
       rateLimitModels: ['m-main-rl'],
@@ -178,10 +169,10 @@ test('unconfigured review-final reuses chains.main after Stage 1 Lead failover w
     const outDir = path.join(root, 'out');
     const env = {
       ...process.env,
-      PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: `${bin}:/usr/bin:/bin`,
       DEBATE_HOME: home,
-      DELEGATE_SKILLS_DIR: skills,
-      LANES_FILE: lanesFile,
+      XDG_CONFIG_HOME: xdg,
+      DEBATE_CODEX_ISOLATE: '0',
       RULES_FILE: rulesFile,
       CALL_LOG: callLog,
     };
@@ -208,34 +199,26 @@ test('configured global review-final resolves its own global-only chain, honors 
     const repo = path.join(root, 'repo');
     const { base } = initRepo(repo);
     const bin = makeStubBin(root);
-    const skills = makeFakeSkills(root);
     const home = path.join(root, 'home');
     fs.mkdirSync(home, { recursive: true });
-    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
-      fallbackLanes: {
-        'review-main': ['fallback-main'],
-        'review-final': ['fallback-final'],
-      },
-    }));
-    const lanesFile = path.join(root, 'lanes.json');
-    fs.writeFileSync(lanesFile, JSON.stringify({
+    const xdg = writeNativeConfig(root, {
+      lead: { cli: 'codex', model: 'm-main', effort: 'xhigh', fallbacks: ['fallback-main'] },
+      challenger: { cli: 'opencode', model: 'p/m-debate', variant: 'high' },
       lanes: {
-        'review-main': { implementer: 'codex', model: 'm-main', effort: 'xhigh', source: 'global' },
-        'review-debate': { implementer: 'opencode', model: 'p/m-debate', variant: 'high', source: 'global' },
-        'review-final': { implementer: 'codex', model: 'm-final', effort: 'high', source: 'global' },
-        'alt-main': { implementer: 'claude', model: 'm-alt-main', source: 'global' },
-        'alt-final': { implementer: 'opencode', model: 'p/m-alt-final', variant: 'medium', source: 'global' },
-        'fallback-main': { implementer: 'claude', model: 'm-fb-main', source: 'global' },
-        'fallback-final': { implementer: 'claude', model: 'm-fb-final', source: 'global' },
+        'review-final': { cli: 'codex', model: 'm-final', effort: 'high', fallbacks: ['fallback-final'] },
+        'alt-main': { cli: 'claude', model: 'm-alt-main' },
+        'alt-final': { cli: 'opencode', model: 'p/m-alt-final', variant: 'medium' },
+        'fallback-main': { cli: 'claude', model: 'm-fb-main' },
+        'fallback-final': { cli: 'claude', model: 'm-fb-final' },
       },
-    }));
+    });
     const rulesFile = path.join(root, 'rules.json');
     const baseEnv = {
       ...process.env,
-      PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: `${bin}:/usr/bin:/bin`,
       DEBATE_HOME: home,
-      DELEGATE_SKILLS_DIR: skills,
-      LANES_FILE: lanesFile,
+      XDG_CONFIG_HOME: xdg,
+      DEBATE_CODEX_ISOLATE: '0',
       RULES_FILE: rulesFile,
     };
 
@@ -320,21 +303,19 @@ test('configured global review-final resolves its own global-only chain, honors 
       ]);
     }
 
-    // 6) Project-bound review-final fails closed (must use a global binding)
+    // 6) Malformed review-final (opencode missing model) fails closed
     {
-      const projLanes = path.join(root, 'lanes-proj.json');
-      fs.writeFileSync(projLanes, JSON.stringify({
-        projectTrusted: true,
-        lanes: {
-          'review-main': { implementer: 'codex', model: 'm-main', source: 'global' },
-          'review-debate': { implementer: 'opencode', model: 'p/m-debate', source: 'global' },
-          'review-final': { implementer: 'codex', model: 'm-proj-final', source: 'project' },
-          'fallback-main': { implementer: 'claude', model: 'm-fb-main', source: 'global' },
-        },
+      const badXdg = path.join(root, 'xdg-bad-final');
+      fs.mkdirSync(path.join(badXdg, 'cross-debate'), { recursive: true });
+      fs.writeFileSync(path.join(badXdg, 'cross-debate', 'config.json'), JSON.stringify({
+        version: 'cross-debate.config.v1',
+        lead: { cli: 'codex', model: 'm-main' },
+        challenger: { cli: 'opencode', model: 'p/m-debate' },
+        lanes: { 'review-final': { cli: 'opencode' } },
       }));
-      const r = runCli(['review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', path.join(root, 'out-proj')], { ...baseEnv, LANES_FILE: projLanes });
+      const r = runCli(['review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', path.join(root, 'out-bad-final')], { ...baseEnv, XDG_CONFIG_HOME: badXdg });
       assert.notEqual(r.status, 0);
-      assert.match(r.stderr, /review-final.*global binding/i);
+      assert.match(r.stderr, /opencode requires model/i);
     }
 
     // 7) Unconfigured --final-lane fails without suggesting nonexistent --final flag
@@ -354,34 +335,32 @@ test('code workflow wires review-final through codePreflight, agentsFromBackend 
   const prev = {
     PATH: process.env.PATH,
     DEBATE_HOME: process.env.DEBATE_HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     DELEGATE_SKILLS_DIR: process.env.DELEGATE_SKILLS_DIR,
-    LANES_FILE: process.env.LANES_FILE,
     RULES_FILE: process.env.RULES_FILE,
   };
   try {
     const repo = path.join(root, 'repo');
     const { base } = initRepo(repo);
     const bin = makeStubBin(root);
-    const skills = makeFakeSkills(root);
     const home = path.join(root, 'home');
     fs.mkdirSync(home, { recursive: true });
-    const lanesFile = path.join(root, 'lanes.json');
-    const rulesFile = path.join(root, 'rules.json');
-    fs.writeFileSync(lanesFile, JSON.stringify({
-      projectTrusted: true,
+    const xdg = writeNativeConfig(root, {
+      lead: { cli: 'codex', model: 'm-main', effort: 'xhigh' },
+      challenger: { cli: 'opencode', model: 'p/m-debate', variant: 'high' },
       lanes: {
-        'review-main': { implementer: 'codex', model: 'm-main', effort: 'xhigh', source: 'global' },
-        'review-debate': { implementer: 'opencode', model: 'p/m-debate', variant: 'high', source: 'global' },
-        'review-final': { implementer: 'codex', model: 'm-final', effort: 'high', source: 'global' },
-        'alt-final': { implementer: 'claude', model: 'm-alt-final', source: 'global' },
+        'review-final': { cli: 'codex', model: 'm-final', effort: 'high' },
+        'alt-final': { cli: 'claude', model: 'm-alt-final' },
+        'alt-main': { cli: 'claude', model: 'm-alt-main' },
       },
-    }));
+    });
+    const rulesFile = path.join(root, 'rules.json');
     fs.writeFileSync(rulesFile, JSON.stringify({ payloads: payloadsWithBlocker() }));
 
-    process.env.PATH = `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
     process.env.DEBATE_HOME = home;
-    process.env.DELEGATE_SKILLS_DIR = skills;
-    process.env.LANES_FILE = lanesFile;
+    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.DEBATE_CODEX_ISOLATE = '0';
     process.env.RULES_FILE = rulesFile;
 
     const env = { ...process.env };
@@ -413,29 +392,29 @@ test('code workflow wires review-final through codePreflight, agentsFromBackend 
     assert.equal(begin2.status, 0, begin2.stderr);
     const runId2 = JSON.parse(begin2.stdout).runId;
 
-    // Project-scoped review-final fails codePreflight closed
-    fs.writeFileSync(lanesFile, JSON.stringify({
-      projectTrusted: true,
+    // Invalid review-final (opencode missing model) fails codePreflight closed
+    writeNativeConfig(root, {
+      lead: { cli: 'codex', model: 'm-main' },
+      challenger: { cli: 'opencode', model: 'p/m-debate' },
       lanes: {
-        'review-main': { implementer: 'codex', model: 'm-main', source: 'global' },
-        'review-debate': { implementer: 'opencode', model: 'p/m-debate', source: 'global' },
-        'review-final': { implementer: 'codex', model: 'm-proj', source: 'project' },
+        'review-final': { cli: 'opencode' },
       },
-    }));
+    });
     const preBad = code.codePreflight(home, common.loadRun(home, runId2));
     assert.equal(preBad.ok, false);
     assert.equal(preBad.status, 'lane_config');
-    assert.match(preBad.reason, /global/i);
+    assert.match(preBad.reason, /opencode requires model/i);
 
     // Restore valid global lanes; force Stage 3 failure twice so run enters stopped/needsUserDecision
-    fs.writeFileSync(lanesFile, JSON.stringify({
+    writeNativeConfig(root, {
+      lead: { cli: 'codex', model: 'm-main', effort: 'xhigh' },
+      challenger: { cli: 'opencode', model: 'p/m-debate', variant: 'high' },
       lanes: {
-        'review-main': { implementer: 'codex', model: 'm-main', effort: 'xhigh', source: 'global' },
-        'review-debate': { implementer: 'opencode', model: 'p/m-debate', variant: 'high', source: 'global' },
-        'review-final': { implementer: 'codex', model: 'm-final', effort: 'high', source: 'global' },
-        'alt-final': { implementer: 'claude', model: 'm-alt-final', source: 'global' },
+        'review-final': { cli: 'codex', model: 'm-final', effort: 'high' },
+        'alt-final': { cli: 'claude', model: 'm-alt-final' },
+        'alt-main': { cli: 'claude', model: 'm-alt-main' },
       },
-    }));
+    });
     fs.writeFileSync(rulesFile, JSON.stringify({ failStages: ['final'], payloads: payloadsWithBlocker() }));
     assert.equal(runCli(['code', 'review', '--run', runId2], env).status, 0);
     assert.equal(runCli(['code', 'review', '--run', runId2, '--retry'], env).status, 0);
@@ -477,14 +456,14 @@ test('code workflow wires review-final through codePreflight, agentsFromBackend 
     // code resume --main-lane alt-main (without --final-lane) reuses alt-main for final even when review-final exists
     const repo3 = path.join(root, 'repo3');
     const { base: base3 } = initRepo(repo3);
-    fs.writeFileSync(lanesFile, JSON.stringify({
+    writeNativeConfig(root, {
+      lead: { cli: 'codex', model: 'm-main', effort: 'xhigh' },
+      challenger: { cli: 'opencode', model: 'p/m-debate', variant: 'high' },
       lanes: {
-        'review-main': { implementer: 'codex', model: 'm-main', effort: 'xhigh', source: 'global' },
-        'review-debate': { implementer: 'opencode', model: 'p/m-debate', variant: 'high', source: 'global' },
-        'review-final': { implementer: 'codex', model: 'm-final', effort: 'high', source: 'global' },
-        'alt-main': { implementer: 'claude', model: 'm-alt-main', source: 'global' },
+        'review-final': { cli: 'codex', model: 'm-final', effort: 'high' },
+        'alt-main': { cli: 'claude', model: 'm-alt-main' },
       },
-    }));
+    });
     const begin3 = runCli(['code', 'begin', '--cwd', repo3, '--seat', 'claude', '--session', 'sess-final-3', '--adopt', '--base', base3, '--reason', 'local unpushed branch'], env);
     assert.equal(begin3.status, 0, begin3.stderr);
     const runId3 = JSON.parse(begin3.stdout).runId;
@@ -508,7 +487,7 @@ test('code workflow wires review-final through codePreflight, agentsFromBackend 
   }
 });
 
-test('setup.mjs optional checks omit unconfigured review-final, report configured global review-final, and warn on project review-final without failing ready.ok', async () => {
+test('setup.mjs optional checks omit unconfigured review-final, report configured global review-final, and warn on unavailable review-final without failing ready.ok', async () => {
   const root = makeTmp('debate-final-setup-');
   const prev = {
     HOME: process.env.HOME,
@@ -524,7 +503,7 @@ test('setup.mjs optional checks omit unconfigured review-final, report configure
     const xdg = path.join(root, 'xdg');
     const state = path.join(root, 'state');
     const bin = makeStubBin(root);
-    fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
+    fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
     fs.mkdirSync(home, { recursive: true });
     fs.mkdirSync(state, { recursive: true });
 
@@ -534,16 +513,15 @@ test('setup.mjs optional checks omit unconfigured review-final, report configure
     process.env.PATH = `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
     delete process.env.DELEGATE_SKILLS_DIR;
 
-    const globalFile = path.join(xdg, 'delegate-skills', 'config.json');
-    const baseLanes = {
-      'plan-main': { implementer: 'codex' },
-      'plan-debate': { implementer: 'claude' },
-      'review-main': { implementer: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
-      'review-debate': { implementer: 'claude' },
+    const globalFile = path.join(xdg, 'cross-debate', 'config.json');
+    const baseDoc = {
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
+      challenger: { cli: 'claude' },
     };
 
     // 1) Unconfigured: omitted from optionalChecks (optionalChecks[0] remains plan-judge)
-    fs.writeFileSync(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: baseLanes }));
+    fs.writeFileSync(globalFile, JSON.stringify(baseDoc));
     let ready = await reviewerReadiness(repo, { seats: ['claude'] });
     assert.equal(ready.ok, true);
     assert.equal(ready.optionalChecks.length, 1);
@@ -552,8 +530,8 @@ test('setup.mjs optional checks omit unconfigured review-final, report configure
 
     // 2) Configured global review-final: ok in optionalChecks + printed in doctor
     fs.writeFileSync(globalFile, JSON.stringify({
-      version: 'delegate-fleet.v1',
-      lanes: { ...baseLanes, 'review-final': { implementer: 'codex', model: 'gpt-6.3-astra', effort: 'high' } },
+      ...baseDoc,
+      lanes: { 'review-final': { cli: 'codex', model: 'gpt-6.3-astra', effort: 'high' } },
     }));
     ready = await reviewerReadiness(repo, { seats: ['claude'] });
     assert.equal(ready.ok, true);
@@ -565,18 +543,17 @@ test('setup.mjs optional checks omit unconfigured review-final, report configure
     assert.equal(docOk.status, 0, docOk.stdout + docOk.stderr);
     assert.match(docOk.stdout, /✓ optional lane review-final: codex gpt-6\.3-astra effort=high/);
 
-    // 3) Project-scoped review-final warns in optionalChecks without failing mandatory ready.ok
-    fs.writeFileSync(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: baseLanes }));
-    fs.mkdirSync(path.join(repo, '.delegate'), { recursive: true });
-    fs.writeFileSync(path.join(repo, '.delegate', 'config.json'), JSON.stringify({
-      version: 'delegate-fleet.v1',
-      lanes: { 'review-final': { implementer: 'codex', model: 'proj-model' } },
+    // 3) Unavailable CLI on review-final warns in optionalChecks without failing mandatory ready.ok
+    fs.rmSync(path.join(bin, 'opencode'));
+    fs.writeFileSync(globalFile, JSON.stringify({
+      ...baseDoc,
+      lanes: { 'review-final': { cli: 'opencode', model: 'p/m-final' } },
     }));
     ready = await reviewerReadiness(repo, { seats: ['claude'] });
     assert.equal(ready.ok, true);
     const rfBad = ready.optionalChecks.find(c => c.lane === 'review-final');
     assert.equal(rfBad.ok, false);
-    assert.match(rfBad.error, /global/i);
+    assert.match(rfBad.error, /not on PATH/i);
     const docWarn = runCli(['setup', 'doctor', '--agent', 'claude', '--cwd', repo], process.env);
     assert.equal(docWarn.status, 0, docWarn.stdout + docWarn.stderr);
     assert.match(docWarn.stdout, /! optional lane review-final:/);

@@ -13,7 +13,6 @@
     "test:installer": "node --test tests/installer.test.mjs"
   },
   "dependencies": {
-    "@clack/prompts": "1.8.1",
     "@rainbowatcher/toml-edit-js": "0.6.5"
   }
 }

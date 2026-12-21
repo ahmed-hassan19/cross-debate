@@ -127,40 +127,54 @@ test('review --local inlines small diff/commits/standards under cap, keeps all .
     execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'feat: secret commit sentinel'], { env: gitEnv });
     const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8', env: gitEnv }).trim();
 
-    const relaySrc = `#!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
-if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const outDir = process.argv[process.argv.indexOf('--out-dir') + 1];
-const briefPath = process.argv[process.argv.indexOf('--brief') + 1];
-const cdDir = process.argv[process.argv.indexOf('--cd') + 1];
-const stage = path.basename(outDir);
-fs.mkdirSync(outDir, { recursive: true });
-fs.writeFileSync(path.join(outDir, 'captured-brief.md'), fs.readFileSync(briefPath, 'utf8'));
+    const binDir = path.join(dir, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const tool of ['git', 'sh', 'env']) {
+      const r = spawnSync('which', [tool], { encoding: 'utf8' });
+      if (r.status === 0) fs.symlinkSync(r.stdout.trim(), path.join(binDir, tool));
+    }
+    fs.symlinkSync(process.execPath, path.join(binDir, 'node'));
+
+    fs.writeFileSync(path.join(binDir, 'codex'), `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const outFile = args[args.indexOf('-o') + 1];
+const outDir = path.dirname(outFile);
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+fs.writeFileSync(path.join(outDir, 'captured-brief.md'), brief);
 fs.writeFileSync(path.join(outDir, 'disk-check.json'), JSON.stringify({
-  diffExists: fs.existsSync(path.join(cdDir, '.debate-review', 'diff.patch')),
-  commitsExists: fs.existsSync(path.join(cdDir, '.debate-review', 'commits.txt')),
-  claudeStdExists: fs.existsSync(path.join(cdDir, '.debate-review', 'standards', 'CLAUDE.md.txt')),
-  agentsStdExists: fs.existsSync(path.join(cdDir, '.debate-review', 'standards', 'AGENTS.md.txt')),
+  diffExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'diff.patch')),
+  commitsExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'commits.txt')),
+  claudeStdExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'standards', 'CLAUDE.md.txt')),
+  agentsStdExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'standards', 'AGENTS.md.txt')),
 }));
 const payloads = JSON.parse(fs.readFileSync(process.env.PAYLOADS_FILE, 'utf8'));
-fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-  status: 'completed', readOnlyViolation: false, finalMessage: '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`',
-}));
-`;
-    for (const impl of ['codex', 'claude']) {
-      const p = path.join(fakeSkills, `${impl}-delegate`, 'scripts', 'relay.mjs');
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, relaySrc, { mode: 0o755 });
-    }
-    const cfgScript = path.join(fakeSkills, 'delegate-setup', 'scripts', 'config.mjs');
-    fs.mkdirSync(path.dirname(cfgScript), { recursive: true });
-    fs.writeFileSync(cfgScript, `#!/usr/bin/env node
-console.log(JSON.stringify({ lanes: {
-  'review-main': { implementer: 'codex', model: 'm-main', source: 'global' },
-  'review-debate': { implementer: 'claude', model: 'm-debate', source: 'global' },
-} }));
+fs.writeFileSync(outFile, '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-' + stage }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
 `, { mode: 0o755 });
+
+    fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+const outDir = path.dirname(args[args.indexOf('--settings') + 1]);
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+fs.writeFileSync(path.join(outDir, 'captured-brief.md'), brief);
+const payloads = JSON.parse(fs.readFileSync(process.env.PAYLOADS_FILE, 'utf8'));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-' + stage, result: '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`' }));
+`, { mode: 0o755 });
+
+    const xdgDir = path.join(dir, 'xdg');
+    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'm-main' },
+      challenger: { cli: 'claude', model: 'm-debate' },
+    }));
 
     const finding = {
       id: 'F1', axis: 'correctness', severity: 'blocking', confidence: 0.9,
@@ -177,7 +191,7 @@ console.log(JSON.stringify({ lanes: {
     const outOn = path.join(dir, 'out-on');
     const resOn = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outOn], {
       encoding: 'utf8',
-      env: { ...process.env, DEBATE_HOME: home, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '32768' },
+      env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin`, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '32768', DEBATE_CODEX_ISOLATE: '0' },
     });
     assert.equal(resOn.status, 0, resOn.stderr + resOn.stdout);
 
@@ -223,7 +237,7 @@ console.log(JSON.stringify({ lanes: {
     const outOff = path.join(dir, 'out-off');
     const resOff = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outOff], {
       encoding: 'utf8',
-      env: { ...process.env, DEBATE_HOME: home, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '0' },
+      env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin`, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '0', DEBATE_CODEX_ISOLATE: '0' },
     });
     assert.equal(resOff.status, 0, resOff.stderr + resOff.stdout);
     const mainBriefOff = fs.readFileSync(path.join(outOff, 'main', 'captured-brief.md'), 'utf8');

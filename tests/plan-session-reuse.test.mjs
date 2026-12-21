@@ -187,57 +187,39 @@ function readCaptures(captureFile) {
   return fs.readFileSync(captureFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
 }
 
-test('planSessionReuse settings validation, env override, and setup.mjs preservation', async () => {
+test('planSessionReuse config validation, env override, and setup.mjs preservation', async () => {
   const { readSettings, planSessionReuseEnabled } = await import('../skills/cross-debate/scripts/lib/common.mjs');
+  const { applyReviewerPairs } = await import('../skills/cross-debate/scripts/setup.mjs');
   const dir = makeTmp('debate-sess-settings-');
+  const xdg = path.join(dir, 'xdg');
+  const cfgFile = path.join(xdg, 'cross-debate', 'config.json');
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const writeCfg = (doc) => { fs.mkdirSync(path.dirname(cfgFile), { recursive: true }); fs.writeFileSync(cfgFile, JSON.stringify(doc)); };
   try {
+    process.env.XDG_CONFIG_HOME = xdg;
     assert.equal(planSessionReuseEnabled(dir, {}), true, 'default must be true');
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ planSessionReuse: true }));
-    assert.equal(readSettings(dir).planSessionReuse, true);
+    writeCfg({ version: 'cross-debate.config.v1', options: { planSessionReuse: true } });
+    assert.equal(readSettings().planSessionReuse, true);
     assert.equal(planSessionReuseEnabled(dir, {}), true);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: '0' }), false);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: 'false' }), false);
 
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ planSessionReuse: false }));
+    writeCfg({ version: 'cross-debate.config.v1', options: { planSessionReuse: false } });
     assert.equal(planSessionReuseEnabled(dir, {}), false);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: '1' }), true);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: 'true' }), true);
     assert.throws(() => planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: 'maybe' }), /DEBATE_PLAN_SESSION_REUSE/);
 
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ planSessionReuse: 'yes' }));
-    assert.throws(() => readSettings(dir), /planSessionReuse must be a boolean/);
+    writeCfg({ version: 'cross-debate.config.v1', options: { planSessionReuse: 'yes' } });
+    assert.throws(() => readSettings(), /options\.planSessionReuse must be a boolean/);
 
-    // setup.mjs preserves planSessionReuse when writing another setting (isolated from real XDG_CONFIG_HOME and PATH)
-    const { lanesCommand } = await import('../skills/cross-debate/scripts/setup.mjs');
-    const xdg = path.join(dir, 'xdg');
-    const binDir = path.join(dir, 'bin');
-    const plugin = path.join(dir, 'keep.js');
-    fs.mkdirSync(binDir, { recursive: true });
-    fs.writeFileSync(path.join(binDir, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
-    fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: {} }));
-    fs.writeFileSync(plugin, 'export default {};\n');
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ planSessionReuse: true }));
-    const prevDebateHome = process.env.DEBATE_HOME;
-    const prevXdg = process.env.XDG_CONFIG_HOME;
-    const prevPath = process.env.PATH;
-    process.env.DEBATE_HOME = dir;
-    process.env.XDG_CONFIG_HOME = xdg;
-    process.env.PATH = binDir;
-    try {
-      await lanesCommand({ opencodeKeepPlugin: [plugin], write: true }, () => 'y');
-    } finally {
-      if (prevDebateHome === undefined) delete process.env.DEBATE_HOME;
-      else process.env.DEBATE_HOME = prevDebateHome;
-      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
-      else process.env.XDG_CONFIG_HOME = prevXdg;
-      if (prevPath === undefined) delete process.env.PATH;
-      else process.env.PATH = prevPath;
-    }
-    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-    assert.equal(saved.planSessionReuse, true);
-    assert.deepEqual(saved.opencodeKeepPlugins, [plugin]);
+    const updated = applyReviewerPairs(
+      { version: 'cross-debate.config.v1', options: { planSessionReuse: true } },
+      { planPair: [{ cli: 'claude' }, { cli: 'codex' }], codePair: [{ cli: 'claude' }, { cli: 'codex' }], custom: true },
+    );
+    assert.equal(updated.options.planSessionReuse, true);
   } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -436,22 +418,20 @@ test('E2E: 3-round paired plan session reuse with repeated secondary F1/A1, fail
   const captureFile = path.join(dir, 'captures.jsonl');
   const behaviorFile = path.join(dir, 'behavior.json');
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
+  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   initRepo(repo);
   installStubClis(binDir, captureFile, behaviorFile);
 
-  fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({
-    version: 'delegate-fleet.v1',
+  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
+    version: 'cross-debate.config.v1',
     lanes: {
-      'plan-main-claude': { implementer: 'codex', model: 'stub-codex', effort: 'high' },
-      'plan-debate-claude': { implementer: 'claude', model: 'stub-claude', effort: 'high' },
-      'fallback-claude': { implementer: 'claude', model: 'stub-claude-fb', effort: 'high' },
+      'plan-main-claude': { cli: 'codex', model: 'stub-codex', effort: 'high' },
+      'plan-debate-claude': { cli: 'claude', model: 'stub-claude', effort: 'high' },
+      'fallback-claude': { cli: 'claude', model: 'stub-claude-fb', effort: 'high' },
     },
-  }));
-  fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
-    planSessionReuse: true,
     fallbackLanes: { 'plan-main-claude': ['fallback-claude'] },
+    options: { planSessionReuse: true },
   }));
 
   const env = {
@@ -605,7 +585,6 @@ test('E2E: 3-round paired plan session reuse with repeated secondary F1/A1, fail
     // Scenario 4: Missing/expired session triggers fresh-session fallback (with full brief under stagingRoot when DEBATE_HOME is inside checkout)
     const inRepoHome = path.join(repo, '.local-debate-home');
     fs.mkdirSync(inRepoHome, { recursive: true });
-    fs.writeFileSync(path.join(inRepoHome, 'settings.json'), JSON.stringify({ planSessionReuse: true }));
     fs.writeFileSync(path.join(repo, '.gitignore'), '.local-debate-home/\n');
     execFileSync('git', ['-C', repo, 'add', '.gitignore']);
     execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=t@e', 'commit', '-q', '-m', 'ignore local home']);
@@ -960,7 +939,7 @@ test('normalizeResumedClaudeCost subtracts prior cumulative session cost when Cl
 
 test('extractJson recovers complete JSON when a reviewer omits only the trailing closing ``` fence', async () => {
   const { extractJson: extractCommon } = await import('../skills/cross-debate/scripts/lib/common.mjs');
-  const { extractJson: extractDispatch } = await import('../skills/cross-debate/scripts/lib/dispatch.mjs');
+  const { extractJson: extractDispatch } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
 
   const unclosed = '```json\n{\n  "schema": "debate-plan.review.v1",\n  "round": 3,\n  "plan_rating": 7,\n  "findings": []\n}\n';
   assert.deepEqual(extractCommon(unclosed), { schema: 'debate-plan.review.v1', round: 3, plan_rating: 7, findings: [] });

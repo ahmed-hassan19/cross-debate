@@ -12,48 +12,30 @@ function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-test('loadLaneConfig matches subprocess output when DELEGATE_SKILLS_DIR is unset vs set', () => {
+test('loadLaneConfig reads native cross-debate.config.v1 in-process and materializes lead/challenger and options', () => {
   const dir = makeTmp('debate-cfg-parity-');
   const xdg = path.join(dir, 'xdg');
-  const repo = path.join(dir, 'repo');
-  const savedSkills = process.env.DELEGATE_SKILLS_DIR;
   const savedXdg = process.env.XDG_CONFIG_HOME;
-  const savedOrch = process.env.DELEGATE_ORCHESTRATOR;
   try {
-    fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
-    fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({
-      version: 'delegate-fleet.v1',
-      lanes: {
-        'review-main': { implementer: 'codex', model: 'gpt-5.4', effort: 'high' },
-        'review-debate': { implementer: 'claude', model: 'claude-opus-4-6' },
-      },
-      agents: {
-        claude: { lanes: { 'review-main': { implementer: 'claude' } } },
-      },
+    fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
+    fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'gpt-5.4', effort: 'high' },
+      challenger: { cli: 'claude', model: 'claude-opus-4-6' },
+      options: { planSessionReuse: true, reviewContextIndex: false },
     }));
-    fs.mkdirSync(repo, { recursive: true });
-    execFileSync('git', ['-C', repo, 'init', '-q']);
     process.env.XDG_CONFIG_HOME = xdg;
-    delete process.env.DELEGATE_ORCHESTRATOR;
-
-    delete process.env.DELEGATE_SKILLS_DIR;
-    const inProcess = common.loadLaneConfig(repo);
-
-    process.env.DELEGATE_SKILLS_DIR = common.VENDOR_SKILLS_DIR;
-    const subprocess = common.loadLaneConfig(repo);
-
-    assert.deepEqual(inProcess, subprocess);
-
-    process.env.DELEGATE_ORCHESTRATOR = 'claude';
-    delete process.env.DELEGATE_SKILLS_DIR;
-    const inProcessAgent = common.loadLaneConfig(repo);
-    process.env.DELEGATE_SKILLS_DIR = common.VENDOR_SKILLS_DIR;
-    const subprocessAgent = common.loadLaneConfig(repo);
-    assert.deepEqual(inProcessAgent, subprocessAgent);
+    const loaded = common.loadLaneConfig(dir);
+    assert.equal(loaded.globalPresent, true);
+    assert.equal(loaded.lanes['review-main'].implementer, 'codex');
+    assert.equal(loaded.lanes['review-main'].model, 'gpt-5.4');
+    assert.equal(loaded.lanes['plan-debate'].implementer, 'codex');
+    assert.equal(loaded.lanes['review-debate'].implementer, 'claude');
+    assert.equal(loaded.lanes['plan-main'].implementer, 'claude');
+    assert.equal(loaded.settings.reviewContextIndex, false);
+    assert.equal(loaded.settings.planSessionReuse, true);
   } finally {
-    if (savedSkills === undefined) delete process.env.DELEGATE_SKILLS_DIR; else process.env.DELEGATE_SKILLS_DIR = savedSkills;
     if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = savedXdg;
-    if (savedOrch === undefined) delete process.env.DELEGATE_ORCHESTRATOR; else process.env.DELEGATE_ORCHESTRATOR = savedOrch;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

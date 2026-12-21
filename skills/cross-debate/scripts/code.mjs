@@ -15,7 +15,7 @@ import {
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
   commitsInRange as listCommits, startFingerprint, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
-  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, childEnv, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
+  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
   scopeWarning, withRepositoryScopeLock,
 } from './lib/common.mjs';
@@ -635,7 +635,7 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     return run;
   });
 }
-export function runCodeAttempt(home, runId, roundNo, attemptNo) {
+export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const run = loadRun(home, runId);
   const round = run.rounds[roundNo - 1];
   const attempt = round && round.attempts[attemptNo - 1];
@@ -644,7 +644,17 @@ export function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const backendDir = path.join(attemptDir, 'backend');
   try {
     const finalLane = effectiveFinalLane(run, loadLaneConfig(run.code.worktreeRoot));
-    const args = [CLI, 'review', '--local', '--repo-dir', run.code.worktreeRoot, '--base', run.code.baseSha, '--main-lane', run.laneOverrides?.main || 'review-main', '--debate-lane', run.laneOverrides?.debate || 'review-debate', ...(finalLane ? ['--final-lane', finalLane] : []), '--global-lanes-only', '--out-dir', backendDir, '--timeout', run.timeout];
+    const reviewOpts = {
+      local: true,
+      repoDir: run.code.worktreeRoot,
+      base: run.code.baseSha,
+      mainLane: run.laneOverrides?.main || 'review-main',
+      debateLane: run.laneOverrides?.debate || 'review-debate',
+      ...(finalLane ? { finalLane } : {}),
+      globalLanesOnly: true,
+      outDir: backendDir,
+      timeout: run.timeout,
+    };
     if (roundNo >= 2) {
       const incEnabled = incrementalCodeReviewEnabled(home);
       const carried = carriedBlockersForRound(run, roundNo);
@@ -652,18 +662,30 @@ export function runCodeAttempt(home, runId, roundNo, attemptNo) {
         const priorDoc = buildPriorRoundsDoc(run, roundNo);
         const priorPath = path.join(attemptDir, 'prior-rounds.json');
         fs.writeFileSync(priorPath, JSON.stringify(priorDoc, null, 2), { mode: 0o600 });
-        args.push('--prior-rounds', priorPath);
+        reviewOpts.priorRounds = priorPath;
         if (incEnabled && priorDoc.prevTree && priorDoc.prevCoverageComplete) {
-          args.push('--prev-tree', priorDoc.prevTree);
+          reviewOpts.prevTree = priorDoc.prevTree;
         }
       }
     }
+    const { runReview } = await import('./review.mjs');
     const started = Date.now();
-    const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
+    let exitCode = 0;
+    let stdout = '';
+    let stderr = '';
+    try {
+      const res = await runReview(reviewOpts, { quiet: true });
+      exitCode = res?.exitCode ?? 0;
+      stdout = res?.stdout || '';
+      stderr = res?.stderr || '';
+    } catch (err) {
+      exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 1;
+      stderr = `${err?.capturedStderr || ''}debate-review: ${err?.message || String(err)}\n`;
+    }
     const seconds = Math.round((Date.now() - started) / 1000);
-    fs.writeFileSync(path.join(attemptDir, 'backend-stdout.txt'), proc.stdout || '', { mode: 0o600 });
-    fs.writeFileSync(path.join(attemptDir, 'backend-stderr.txt'), proc.stderr || '', { mode: 0o600 });
-    return ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { exitCode: proc.status, seconds, stderrTail: String(proc.stderr || '').split('\n').slice(-20).join('\n') });
+    fs.writeFileSync(path.join(attemptDir, 'backend-stdout.txt'), stdout, { mode: 0o600 });
+    fs.writeFileSync(path.join(attemptDir, 'backend-stderr.txt'), stderr, { mode: 0o600 });
+    return ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { exitCode, seconds, stderrTail: stderr.split('\n').slice(-20).join('\n') });
   } catch (e) {
     return updateRun(home, runId, (cur) => {
       const rd = cur.rounds[roundNo - 1];
@@ -677,7 +699,7 @@ export function waitForCodeRun(home, runId, maxWaitMs) {
   return waitForReview(home, runId, maxWaitMs);
 }
 
-function reviewCommand(flags) {
+async function reviewCommand(flags) {
   if ((flags.mainLane !== undefined || flags.debateLane !== undefined || flags.finalLane !== undefined) && !flags.resume) throw usage('lane overrides require a user-authorized resume');
   const home = debateHome();
   requireWritableHome(home);
@@ -729,7 +751,7 @@ function reviewCommand(flags) {
     printJson(codeDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`code wait --run ${run.runId} --max-wait 180s --compact`) }));
     return 0;
   }
-  printJson(codeDoc(runCodeAttempt(home, run.runId, round.round, attempt.attempt)));
+  printJson(codeDoc(await runCodeAttempt(home, run.runId, round.round, attempt.attempt)));
   return 0;
 }
 function waitCommand(flags) {
@@ -1143,12 +1165,12 @@ function approveDeleteCommand(flags) {
     return 0;
   }, home);
 }
-function workerCommand(flags) {
-  runCodeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt));
+async function workerCommand(flags) {
+  await runCodeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt));
   return 0;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {

@@ -133,27 +133,40 @@ test('review --local skips stage 3 for local advisory unanimous confirm, but run
     execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'change']);
     const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-    const relaySrc = `#!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
-if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const outDir = process.argv[process.argv.indexOf('--out-dir') + 1];
-const stage = path.basename(outDir);
+    const binDir = path.join(dir, 'bin');
+    const xdgDir = path.join(dir, 'xdg');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(xdgDir, { recursive: true });
+    for (const tool of ['git', 'sh', 'env']) {
+      const r = spawnSync('which', [tool], { encoding: 'utf8' });
+      if (r.status === 0) fs.symlinkSync(r.stdout.trim(), path.join(binDir, tool));
+    }
+    fs.symlinkSync(process.execPath, path.join(binDir, 'node'));
+
+    fs.writeFileSync(path.join(binDir, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const outFile = args[args.indexOf('-o') + 1];
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
 fs.appendFileSync(process.env.CALL_LOG, stage + '\\n');
 const payloads = JSON.parse(fs.readFileSync(process.env.PAYLOADS_FILE, 'utf8'));
-fs.mkdirSync(outDir, { recursive: true });
-fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-  status: 'completed', readOnlyViolation: false, finalMessage: '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`',
-}));
-`;
-    for (const impl of ['codex', 'claude']) {
-      const p = path.join(fakeSkills, `${impl}-delegate`, 'scripts', 'relay.mjs');
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, relaySrc, { mode: 0o755 });
-    }
-    const cfgScript = path.join(fakeSkills, 'delegate-setup', 'scripts', 'config.mjs');
-    fs.mkdirSync(path.dirname(cfgScript), { recursive: true });
-    fs.writeFileSync(cfgScript, '#!/usr/bin/env node\nconsole.log(JSON.stringify({ lanes: {} }));\n', { mode: 0o755 });
+fs.writeFileSync(outFile, '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-' + stage }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
+`, { mode: 0o755 });
+
+    fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+fs.appendFileSync(process.env.CALL_LOG, stage + '\\n');
+const payloads = JSON.parse(fs.readFileSync(process.env.PAYLOADS_FILE, 'utf8'));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-' + stage, result: '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`' }));
+`, { mode: 0o755 });
 
     const runCase = (name, payloads) => {
       const callLog = path.join(dir, `calls-${name}.txt`);
@@ -162,7 +175,7 @@ fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
       fs.writeFileSync(payFile, JSON.stringify(payloads));
       const res = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--main', 'codex', '--debate', 'claude', '--out-dir', outDir], {
         encoding: 'utf8',
-        env: { ...process.env, DEBATE_HOME: home, DELEGATE_SKILLS_DIR: fakeSkills, CALL_LOG: callLog, PAYLOADS_FILE: payFile },
+        env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin`, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, CALL_LOG: callLog, PAYLOADS_FILE: payFile, DEBATE_CODEX_ISOLATE: '0' },
       });
       assert.equal(res.status, 0, res.stderr + res.stdout);
       return {

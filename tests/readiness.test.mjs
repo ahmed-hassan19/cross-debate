@@ -3,33 +3,36 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin, lanesCommand } from '../skills/cross-debate/scripts/setup.mjs';
+import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin } from '../skills/cross-debate/scripts/setup.mjs';
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
 const cli = fileURLToPath(new URL('../skills/cross-debate/scripts/debate.mjs', import.meta.url));
-const fleet = implementer => ({ version: 'delegate-fleet.v1', lanes: Object.fromEntries(
-  ['plan-main', 'plan-debate', 'review-main', 'review-debate'].map(name => [name, { implementer }]),
-) });
+const nativeCfg = (cliName, extra = {}) => ({
+  version: 'cross-debate.config.v1',
+  lead: { cli: cliName },
+  challenger: { cli: cliName },
+  ...extra,
+});
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
-let home, repo, globalFile, projectFile;
+let home, repo, globalFile;
 
 beforeEach(() => {
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-debate-readiness-')));
   for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_)/.test(name)) delete process.env[name];
-  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'),
-    PATH: path.join(home, 'bin'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
+  Object.assign(process.env, {
+    HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'),
+    PATH: path.join(home, 'bin'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+  });
   write(path.join(home, 'bin/claude'), '#!/bin/sh\nprintf called > "$HOME/reviewer-called"\nexit 99\n');
   fs.chmodSync(path.join(home, 'bin/claude'), 0o755);
   fs.symlinkSync(git, path.join(home, 'bin/git'));
   repo = path.join(home, 'repo'); fs.mkdirSync(repo);
   assert.equal(spawnSync(git, ['init', '-q', repo]).status, 0);
-  globalFile = path.join(home, '.config/delegate-skills/config.json');
-  projectFile = path.join(repo, '.delegate/config.json');
-  write(globalFile, JSON.stringify(fleet('claude')));
+  globalFile = path.join(home, '.config/cross-debate/config.json');
+  write(globalFile, JSON.stringify(nativeCfg('claude')));
 });
 
 afterEach(() => {
@@ -40,61 +43,29 @@ afterEach(() => {
 });
 
 const doctor = (...args) => spawnSync(process.execPath, [cli, 'setup', 'doctor', '--cwd', repo, ...args], { encoding: 'utf8' });
-function project(lanes, { trust = false } = {}) {
-  const text = JSON.stringify({ version: 'delegate-fleet.v1', lanes });
-  write(projectFile, text);
-  if (trust) write(path.join(repo, '.git/delegate-skills/project-config.sha256'), createHash('sha256').update(text).digest('hex'));
-}
 
 test('doctor fails when its configured reviewer is missing even though another CLI is present', () => {
-  write(globalFile, JSON.stringify(fleet('codex')));
+  write(globalFile, JSON.stringify(nativeCfg('codex')));
   const result = doctor();
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stdout, /reviewer CLIs: claude/);
   assert.match(result.stdout, /✗ lane review-main: codex .*codex is not on PATH/);
 });
 
-test('untrusted project plan overrides fail doctor and prospective installation checks', async () => {
-  project({ 'plan-main': { implementer: 'claude', model: 'project-model' } });
-  const before = fs.readFileSync(projectFile, 'utf8');
-  const ready = await reviewerReadiness(repo, { globalConfig: fleet('claude'), seats: ['claude'] });
-  assert.equal(ready.ok, false);
-  assert.match(ready.checks.find(check => check.lane === 'plan-main').error, /requires explicit project configuration trust/);
-  assert.equal(ready.lanes['plan-main'].source, 'project');
-  assert.equal(fs.readFileSync(projectFile, 'utf8'), before);
-  assert.equal(fs.existsSync(path.join(repo, '.git/delegate-skills')), false);
-  const result = doctor();
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stdout, /✗ lane plan-main: .*requires explicit project configuration trust/);
-});
-
-test('trusted project code reviewer overrides still fail the global binding requirement', async () => {
-  project({ 'review-main': { implementer: 'claude' } }, { trust: true });
-  const ready = await reviewerReadiness(repo);
-  assert.equal(ready.ok, false);
-  assert.match(ready.checks.find(check => check.lane === 'review-main').error, /must use a global binding/);
-  const result = doctor();
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stdout, /✗ lane review-main: .*must use a global binding/);
-});
-
-test('prospective global settings replace existing globals without writing and retain trusted plan overrides', async () => {
-  write(globalFile, JSON.stringify(fleet('codex')));
-  project({ 'plan-main-codex': { implementer: 'claude', model: 'project-model' } }, { trust: true });
+test('prospective global settings evaluate without writing and work on a fresh home', async () => {
+  write(globalFile, JSON.stringify(nativeCfg('codex')));
   const before = fs.readFileSync(globalFile, 'utf8');
-  const ready = await reviewerReadiness(repo, { globalConfig: fleet('claude'), seats: ['codex'] });
+  const ready = await reviewerReadiness(repo, { globalConfig: nativeCfg('claude'), seats: ['codex'] });
   assert.equal(ready.ok, true, JSON.stringify(ready.checks));
-  assert.deepEqual(ready.lanes['plan-main-codex'], { implementer: 'claude', model: 'project-model', source: 'project' });
   assert.equal(ready.lanes['review-main'].implementer, 'claude');
   assert.equal(fs.readFileSync(globalFile, 'utf8'), before);
   fs.rmSync(globalFile);
-  assert.equal((await reviewerReadiness(repo, { globalConfig: fleet('claude'), seats: ['codex'] })).ok, true);
+  assert.equal((await reviewerReadiness(repo, { globalConfig: nativeCfg('claude'), seats: ['codex'] })).ok, true);
   assert.equal(fs.existsSync(globalFile), false, 'a fresh installation can check its settings before creating the config');
 });
 
 test('selected-host doctor checks only its effective plan lane and hook definitions', () => {
-  const config = fleet('claude');
-  config.lanes['plan-main-codex'] = { implementer: 'codex' };
+  const config = nativeCfg('claude', { lanes: { 'plan-main-codex': { cli: 'codex' } } });
   write(globalFile, JSON.stringify(config));
   const result = doctor('--agent', 'claude');
   assert.equal(result.status, 0, result.stderr);
@@ -109,10 +80,12 @@ test('selected-host doctor checks only its effective plan lane and hook definiti
   assert.match(invalid.stdout, /--agent must be/);
 });
 
-test('doctor reports Git default and Codex manual settings without parsing TOML', () => {
+test('doctor reports Git default, legacy skill warning, and Codex manual settings without parsing TOML', () => {
   write(path.join(home, '.codex/config.toml'), 'deliberately invalid TOML');
+  fs.mkdirSync(path.join(home, '.agents/skills/debate'), { recursive: true });
   let result = doctor('--agent', 'codex');
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /! legacy skill:/);
   assert.match(result.stdout, /automatic reviews: on: Git default/);
   assert.match(result.stdout, /does not parse config.toml\. /);
   assert.doesNotMatch(result.stdout, /native trust/);
@@ -130,14 +103,13 @@ test('doctor reports Git default and Codex manual settings without parsing TOML'
 test('doctor run from the shared install finds Codex hooks written for the catalog path and reports an untrusted one', () => {
   const codexHome = path.join(home, '.codex');
   process.env.CODEX_HOME = codexHome;
-  write(globalFile, JSON.stringify(fleet('codex')));
+  write(globalFile, JSON.stringify(nativeCfg('codex')));
   const entries = hookEntries('codex', path.join(codexHome, 'skills/cross-debate/scripts/debate.mjs'));
   write(entries.file, JSON.stringify(mergeHooks('codex', {}, entries)));
   const hooks = Object.values(entries.events).flat().map(({ command }, i) => ({
     key: `${entries.file}:${i}`, command, source: 'user', currentHash: `sha256:${i}`, trustStatus: i ? 'trusted' : 'untrusted',
   }));
   hooks.push({ key: 'other', command: 'echo other', source: 'user', trustStatus: 'untrusted' });
-  // A fake app-server: answers initialize and hooks/list, and records any other method.
   write(path.join(home, 'bin/codex'), `#!${process.execPath}
 const fs = require('node:fs');
 let buffer = '';
@@ -160,8 +132,7 @@ process.stdin.on('data', chunk => {
 });
 
 test('readiness and pairing use the second plan seat override', async () => {
-  const config = fleet('claude');
-  config.lanes['plan-debate-codex'] = { implementer: 'codex', model: 'gpt-6-astra', effort: 'xhigh' };
+  const config = nativeCfg('claude', { lanes: { 'plan-debate-codex': { cli: 'codex', model: 'gpt-6-astra', effort: 'xhigh' } } });
   write(globalFile, JSON.stringify(config));
   const ready = await reviewerReadiness(repo, { seats: ['codex'] });
   assert.ok(ready.checks.some(check => check.lane === 'plan-debate-codex'));
@@ -172,8 +143,8 @@ test('readiness and pairing use the second plan seat override', async () => {
 });
 
 test('optional judge diagnostics warn without changing mandatory readiness or installer gating', async () => {
-  for (const entry of [null, { implementer: 'opencode', model: 'provider/model', variant: 'high' }]) {
-    const config = fleet('claude'); if (entry) config.lanes['plan-judge'] = entry;
+  for (const entry of [null, { cli: 'opencode', model: 'provider/model', variant: 'high' }]) {
+    const config = nativeCfg('claude', entry ? { lanes: { 'plan-judge': entry } } : {});
     write(globalFile, JSON.stringify(config));
     const ready = await reviewerReadiness(repo, { globalConfig: config });
     assert.equal(ready.ok, true); assert.equal(ready.optionalChecks[0].ok, false);
@@ -181,18 +152,9 @@ test('optional judge diagnostics warn without changing mandatory readiness or in
     const result = doctor('--agent', 'claude');
     assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /! optional lane plan-judge:/);
   }
-  const config = fleet('claude'); config.lanes['plan-judge'] = { implementer: 'opencode' };
+  const config = nativeCfg('claude', { lanes: { 'plan-judge': { cli: 'opencode' } } });
   write(globalFile, JSON.stringify(config));
-  assert.equal((await reviewerReadiness(repo)).ok, false, 'malformed optional entry still invalidates the fleet document');
-});
-
-test('optional judge uses shared lane precedence and project trust', async () => {
-  project({ 'plan-judge': { implementer: 'claude', model: 'project-model' } });
-  let ready = await reviewerReadiness(repo);
-  assert.equal(ready.ok, true); assert.match(ready.optionalChecks[0].error, /project configuration trust/);
-  project({ 'plan-judge': { implementer: 'claude', model: 'project-model' } }, { trust: true });
-  ready = await reviewerReadiness(repo);
-  assert.equal(ready.optionalChecks[0].ok, true); assert.equal(ready.optionalChecks[0].entry.model, 'project-model');
+  assert.equal((await reviewerReadiness(repo)).ok, false, 'malformed optional entry still invalidates the config document');
 });
 
 test('doctor warns when the OpenCode plugin shape does not match the installed OpenCode major version', () => {
@@ -208,7 +170,6 @@ test('doctor warns when the OpenCode plugin shape does not match the installed O
 });
 
 test('doctor checks that each OpenCode lane model reaches an isolated reviewer keeping the configured plugins', () => {
-  // The fake lists plug/model-a only when an isolated config root carries provider.js, as a provider plugin would.
   const provider = path.join(home, '.config/opencode/plugins/provider.js');
   write(provider, 'export default { id: "provider" };\n');
   write(path.join(home, 'bin/opencode'), `#!/usr/bin/env node
@@ -220,70 +181,53 @@ if (fs.existsSync(path.join(process.env.OPENCODE_CONFIG_DIR, 'plugins', 'provide
 `);
   fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
   fs.symlinkSync(process.execPath, path.join(home, 'bin/node'));
-  const lanes = fleet('claude').lanes;
-  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'review-debate': { implementer: 'opencode', model: 'plug/model-a' } } }));
-  const settings = path.join(process.env.DEBATE_HOME, 'settings.json');
   const run = (version) => { process.env.FAKE_VERSION = version; return doctor('--agent', 'claude').stdout; };
 
+  write(globalFile, JSON.stringify(nativeCfg('claude', { lanes: { 'review-debate': { cli: 'opencode', model: 'plug/model-a' } } })));
   let out = run('opencode v2.4.4');
   assert.match(out, /✓ opencode isolation: reviewers run on a private server keeping no plugins/);
-  assert.match(out, new RegExp(`✗ isolated plug/model-a: not available to an isolated reviewer\\. If a plugin defines its provider, keep it; your plugins: ${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(out, new RegExp(`✗ isolated plug/model-a: not available to an isolated reviewer\\..*${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
 
-  write(settings, JSON.stringify({ opencodeKeepPlugins: [provider] }));
+  write(globalFile, JSON.stringify(nativeCfg('claude', { lanes: { 'review-debate': { cli: 'opencode', model: 'plug/model-a' } }, opencodeKeepPlugins: [provider] })));
   out = run('opencode v2.4.4');
   assert.match(out, new RegExp(`✓ opencode isolation: reviewers run on a private server keeping ${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.doesNotMatch(out, /isolated plug\/model-a/);
 
-  // A #variant suffix is not part of the listed ID; a model only the optional judge uses warns instead of failing.
-  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'review-debate': { implementer: 'opencode', model: 'plug/model-a#high' },
-    'plan-judge': { implementer: 'opencode', model: 'other/judge' } } }));
+  write(globalFile, JSON.stringify(nativeCfg('claude', {
+    lanes: { 'review-debate': { cli: 'opencode', model: 'plug/model-a#high' }, 'plan-judge': { cli: 'opencode', model: 'other/judge' } },
+    opencodeKeepPlugins: [provider],
+  })));
   const result = (process.env.FAKE_VERSION = 'opencode v2.4.4', doctor('--agent', 'claude'));
   assert.doesNotMatch(result.stdout, /isolated plug\/model-a/);
   assert.match(result.stdout, /! isolated other\/judge: not available to an isolated reviewer/);
   assert.equal(result.status, 0, result.stdout);
-  // With only the optional judge on OpenCode, a broken kept-plugin path warns instead of failing doctor.
-  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'plan-judge': { implementer: 'opencode', model: 'plug/model-a' } } }));
-  write(settings, JSON.stringify({ opencodeKeepPlugins: [path.join(home, 'deleted.js')] }));
+
+  write(globalFile, JSON.stringify(nativeCfg('claude', {
+    lanes: { 'plan-judge': { cli: 'opencode', model: 'plug/model-a' } },
+    opencodeKeepPlugins: [path.join(home, 'deleted.js')],
+  })));
   const judgeOnly = doctor('--agent', 'claude');
   assert.match(judgeOnly.stdout, /! opencode isolation: .*deleted\.js/);
   assert.equal(judgeOnly.status, 0, judgeOnly.stdout);
-  write(settings, JSON.stringify({ opencodeKeepPlugins: [provider] }));
-  write(globalFile, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { ...lanes, 'review-debate': { implementer: 'opencode', model: 'plug/model-a' } } }));
 
-  // A hand-edited list the relay would refuse fails doctor even when the remaining plugin lists the model.
   const twin = path.join(home, 'twin', path.basename(provider));
   write(twin, fs.readFileSync(provider, 'utf8'));
   for (const [keep, error] of [[[provider, twin], /two kept plugins are called/], [[path.basename(provider)], /needs an absolute path/]]) {
-    write(settings, JSON.stringify({ opencodeKeepPlugins: keep }));
+    write(globalFile, JSON.stringify(nativeCfg('claude', {
+      lanes: { 'review-debate': { cli: 'opencode', model: 'plug/model-a' } },
+      opencodeKeepPlugins: keep,
+    })));
     const bad = (process.env.FAKE_VERSION = 'opencode v2.4.4', doctor('--agent', 'claude'));
     assert.match(bad.stdout, new RegExp(`✗ opencode isolation: .*${error.source}.*refuse to start`));
     assert.notEqual(bad.status, 0, bad.stdout);
   }
-  write(settings, JSON.stringify({ opencodeKeepPlugins: [provider] }));
 
+  write(globalFile, JSON.stringify(nativeCfg('claude', {
+    lanes: { 'review-debate': { cli: 'opencode', model: 'plug/model-a' } },
+    opencodeKeepPlugins: [provider],
+  })));
   assert.match(run('1.17.13'), /! opencode isolation: not isolated: opencode 1 has no private server/);
-  write(settings, '{ not json');
-  assert.match(run('opencode v2.4.4'), /✗ opencode isolation: .*settings\.json is not valid JSON/);
-});
 
-test('setup lanes --opencode-keep-plugin saves absolute plugin paths and keeps other settings', async () => {
-  const settings = path.join(process.env.DEBATE_HOME, 'settings.json');
-  write(settings, JSON.stringify({ other: true }));
-  const plugin = path.join(home, 'plugins/provider.js');
-  write(plugin, 'export default {};\n');
-  const cwd = process.cwd();
-  process.chdir(home);
-  try {
-    await lanesCommand({ opencodeKeepPlugin: ['plugins/provider.js'], write: true }, () => 'y');
-  } finally { process.chdir(cwd); }
-  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')), { other: true, opencodeKeepPlugins: [plugin] });
-
-  write(path.join(home, 'plugins/provider.mjs'), '');
-  write(path.join(home, 'other/Provider.js'), '');
-  for (const [paths, error] of [[[path.join(home, 'plugins/provider.mjs')], /must be a \.js or \.ts file/],
-    [[path.join(home, 'plugins/missing.js')], /not a readable regular file/],
-    [[plugin, path.join(home, 'other/Provider.js')], /two kept plugins are called Provider\.js/]]) {
-    await assert.rejects(lanesCommand({ opencodeKeepPlugin: paths, write: true }, () => 'y'), error);
-  }
-  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')).opencodeKeepPlugins, [plugin], 'a rejected list writes nothing');
+  write(globalFile, '{ not json');
+  assert.match(run('opencode v2.4.4'), /✗ lane configuration: .*config\.json: invalid JSON/);
 });

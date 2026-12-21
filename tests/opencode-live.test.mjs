@@ -26,8 +26,9 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   const provider = path.join(scratch, 'plugins', 'mock-provider.js');
   fs.mkdirSync(path.dirname(provider), { recursive: true });
   fs.copyFileSync(new URL('./fixtures/opencode-mock-provider.js', import.meta.url), provider);
-  fs.mkdirSync(process.env.DEBATE_HOME, { recursive: true });
-  fs.writeFileSync(path.join(process.env.DEBATE_HOME, 'settings.json'), JSON.stringify({ opencodeKeepPlugins: [provider] }));
+  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [provider] }));
 
   const repo = path.join(scratch, 'repo');
   fs.mkdirSync(repo);
@@ -38,9 +39,9 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init']);
   const head = git(['rev-parse', 'HEAD']);
 
-  const { dispatch } = await import('../skills/cross-debate/scripts/lib/dispatch.mjs');
+  const { dispatch } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
   const outDir = path.join(scratch, 'out');
-  const response = dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'mock/reviewer' } },
+  const response = await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'mock/reviewer' } },
     brief: 'Review only. Reply with one line.', cwd: repo, outDir, timeout: '3m' });
 
   assert.equal(response.text, 'mock review complete');

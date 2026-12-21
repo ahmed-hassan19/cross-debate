@@ -7,7 +7,7 @@
 //   3. main reviewer   → final call (agreed / contested / withdrawn)
 //   4. post one review with inline comments (or print it with --dry-run / --local)
 //
-// Shells out to git, gh, and delegate-skills relays in --read-only. Never commits, never
+// Shells out to git, gh, and native read-only reviewer CLIs. Never commits, never
 // edits the PR branch, never approves or requests changes.
 
 import fs from 'node:fs';
@@ -15,12 +15,12 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-import { run, text, log } from './lib/shell.mjs';
+import { run, text, log, withLogCapture } from './lib/shell.mjs';
 import { scanDiffForSecrets, hasSymlinkParent, loadLaneConfig, OPTIONAL_CODE_FINAL_LANE } from './lib/common.mjs';
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
-import { resolveRole, dispatchWithFallback, extractJson, stripRoleFallbacks } from './lib/dispatch.mjs';
+import { resolveRole, dispatchWithFallback, extractJson, stripRoleFallbacks } from './lib/reviewers/index.mjs';
 import { validateFindings, validateDebate, validateFinal } from './lib/validate.mjs';
 import { renderInline, renderBody } from './lib/render.mjs';
 
@@ -569,74 +569,82 @@ export function gateSuggestion(a, f) {
 
 // ============================================================ flow
 
-export async function main(argv) {
-  const opts = parseArgs(argv);
+export async function runReview(rawOpts, { quiet = false } = {}) {
+  const opts = {
+    mainLane: 'review-main',
+    debateLane: 'review-debate',
+    contested: 'post',
+    minConfidence: 0.5,
+    timeout: '30m',
+    ...rawOpts,
+  };
+  const stderrLines = [];
+  const execute = async () => {
+    let target = null;
+    let pr;
+    let clone;
+    let worktree;
+    let outDir;
+    let localSnapshot = null;
+    let repoDirForRoles;
+    const auth = { args: [], env: process.env };
+    const printOnly = Boolean(opts.local || opts.dryRun);
 
-  let target = null;
-  let pr;
-  let clone;
-  let worktree;
-  let outDir;
-  let localSnapshot = null;
-  let repoDirForRoles;
-  const auth = { args: [], env: process.env };
-  const printOnly = Boolean(opts.local || opts.dryRun);
+    if (opts.local) {
+      const given = opts.repoDir
+        ? path.resolve(opts.repoDir)
+        : text('git', ['rev-parse', '--show-toplevel']);
+      localSnapshot = snapshotWorkingTree(given, { keep: opts.keep, base: opts.base });
+      repoDirForRoles = text('git', ['-C', given, 'rev-parse', '--show-toplevel']);
+      pr = localSnapshot.pr;
+      worktree = localSnapshot.dir;
+      clone = localSnapshot.dir;
+      outDir = opts.outDir || path.join(
+        os.homedir(),
+        '.cache',
+        'debate-review',
+        'local',
+        path.basename(repoDirForRoles),
+        pr.headRef.replace(/\//g, '__'),
+        pr.head.slice(0, 12),
+      );
+      log(`local ${path.basename(repoDirForRoles)} @ ${pr.head.slice(0, 10)} (${pr.headRef} → ${pr.baseRef})`);
+    } else {
+      target = parseTarget(opts.target, currentOrigin());
+      pr = fetchPR(target);
+      log(`${projectPath(target)}#${target.number} @ ${pr.head.slice(0, 10)} (${pr.headRef} → ${pr.baseRef})`);
+      outDir = opts.outDir || path.join(
+        os.homedir(),
+        '.cache',
+        'debate-review',
+        `${target.owner.replace(/\//g, '__')}__${target.repo}`,
+        String(target.number),
+        pr.head.slice(0, 12),
+      );
 
-  if (opts.local) {
-    const given = opts.repoDir
-      ? path.resolve(opts.repoDir)
-      : text('git', ['rev-parse', '--show-toplevel']);
-    localSnapshot = snapshotWorkingTree(given, { keep: opts.keep, base: opts.base });
-    repoDirForRoles = text('git', ['-C', given, 'rev-parse', '--show-toplevel']);
-    pr = localSnapshot.pr;
-    worktree = localSnapshot.dir;
-    clone = localSnapshot.dir;
-    outDir = opts.outDir || path.join(
-      os.homedir(),
-      '.cache',
-      'debate-review',
-      'local',
-      path.basename(repoDirForRoles),
-      pr.headRef.replace(/\//g, '__'),
-      pr.head.slice(0, 12),
-    );
-    log(`local ${path.basename(repoDirForRoles)} @ ${pr.head.slice(0, 10)} (${pr.headRef} → ${pr.baseRef})`);
-  } else {
-    target = parseTarget(opts.target, currentOrigin());
-    pr = fetchPR(target);
-    log(`${projectPath(target)}#${target.number} @ ${pr.head.slice(0, 10)} (${pr.headRef} → ${pr.baseRef})`);
-    outDir = opts.outDir || path.join(
-      os.homedir(),
-      '.cache',
-      'debate-review',
-      `${target.owner.replace(/\//g, '__')}__${target.repo}`,
-      String(target.number),
-      pr.head.slice(0, 12),
-    );
+      if (!opts.force && !opts.dryRun && alreadyReviewed(target, pr)) {
+        log('this head already has a debate-review; use --force to post another');
+        return { exitCode: 3, outDir, runLog: null, stdout: '', stderr: stderrLines.join('') };
+      }
 
-    if (!opts.force && !opts.dryRun && alreadyReviewed(target, pr)) {
-      log('this head already has a debate-review; use --force to post another');
-      process.exit(3);
+      clone = findClone(target, opts, auth);
+      worktree = makeWorktree(clone, pr, pr.baseRef, auth);
+      repoDirForRoles = clone;
     }
 
-    clone = findClone(target, opts, auth);
-    worktree = makeWorktree(clone, pr, pr.baseRef, auth);
-    repoDirForRoles = clone;
-  }
+    const baseRef = opts.local ? pr.baseSha : (opts.base || pr.baseSha);
+    const startedAt = new Date().toISOString();
 
-  const baseRef = opts.local ? pr.baseSha : (opts.base || pr.baseSha);
-  const startedAt = new Date().toISOString();
-
-  const runLog = {
-    schema: 'debate-review.run.v1',
-    local: Boolean(opts.local),
-    repoDir: opts.local ? repoDirForRoles : undefined,
-    snapshotDir: opts.local ? localSnapshot.dir : undefined,
-    base: opts.local ? { name: pr.baseRef, sha: pr.baseSha } : undefined,
-    snapshotCommit: opts.local ? pr.head : undefined,
-    target,
-    pr,
-    outDir,
+    const runLog = {
+      schema: 'debate-review.run.v1',
+      local: Boolean(opts.local),
+      repoDir: opts.local ? repoDirForRoles : undefined,
+      snapshotDir: opts.local ? localSnapshot.dir : undefined,
+      base: opts.local ? { name: pr.baseRef, sha: pr.baseSha } : undefined,
+      snapshotCommit: opts.local ? pr.head : undefined,
+      target,
+      pr,
+      outDir,
     printOnly,
     force: Boolean(opts.force),
     startedAt,
@@ -821,10 +829,18 @@ export async function main(argv) {
       if (!list?.length) return;
       warn(list.map(f => `${f.stage}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`));
     };
-    const runStage = (stage, roleKey, buildStageBrief, parseAndValidate) => {
+    const runStage = async (stage, roleKey, buildStageBrief, parseAndValidate) => {
       let stageRun;
       try {
-        stageRun = dispatchWithFallback({ role: stage, chain: chains[roleKey], buildBriefForCandidate: buildStageBrief, cwd: worktree, outDir, timeout: opts.timeout });
+        stageRun = await dispatchWithFallback({
+          role: stage,
+          chain: chains[roleKey],
+          buildBriefForCandidate: buildStageBrief,
+          cwd: worktree,
+          outDir,
+          timeout: opts.timeout,
+          inheritStderr: !quiet,
+        });
       } catch (err) {
         if (err && (err.who || err.failovers?.length || err.meta)) {
           if (err.meta) runLog.inlinedInputs[stage] = { totalBytes: err.meta.totalBytes, files: err.meta.files };
@@ -856,7 +872,7 @@ export async function main(argv) {
     const spec = opts.local ? 'none found, skip the Spec axis' : fetchSpec(target, pr, commits);
 
     const mainRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'main' });
-    const findings = runStage('main', 'main', (candidate) => {
+    const findings = await runStage('main', 'main', (candidate) => {
       const inlined = inlineForRole(true, true, candidate.implementer);
       return {
         brief: buildBrief('main', {
@@ -879,7 +895,7 @@ export async function main(argv) {
 
     const findingsJson = JSON.stringify(findings);
     const debateRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'debate' });
-    const debate = runStage('debate', 'debate', (candidate) => {
+    const debate = await runStage('debate', 'debate', (candidate) => {
       const inlined = inlineForRole(false, true, candidate.implementer);
       return {
         brief: buildBrief('debate', {
@@ -916,7 +932,7 @@ export async function main(argv) {
       const hasStandardsFinding = [...findings.findings, ...debate.new_findings].some(f => f.axis === 'standards');
       const finalRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'final' });
       const debateJson = JSON.stringify(debate);
-      finalDoc = runStage('final', chains.final ? 'final' : 'main', (candidate) => {
+      finalDoc = await runStage('final', chains.final ? 'final' : 'main', (candidate) => {
         const inlined = inlineForRole(false, hasStandardsFinding, candidate.implementer);
         return {
           brief: buildBrief('final', {
@@ -958,21 +974,25 @@ export async function main(argv) {
     };
     save();
 
+    let output = '';
     if (printOnly) {
       const kind = opts.local ? 'local' : 'dry-run';
-      process.stdout.write(`\n===== REVIEW BODY =====\n${body}\n`);
+      output += `\n===== REVIEW BODY =====\n${body}\n`;
       for (const c of comments) {
         const range = c.start_line ? `${c.start_line}-${c.line}` : String(c.line);
-        process.stdout.write(`\n===== ${c.path}:${range} =====\n${c.body}\n`);
+        output += `\n===== ${c.path}:${range} =====\n${c.body}\n`;
       }
-      process.stdout.write(`\n(${kind}: nothing posted; artifacts in ${outDir})\n`);
+      output += `\n(${kind}: nothing posted; artifacts in ${outDir})\n`;
+      if (!quiet) process.stdout.write(output);
     } else {
       const result = postReview(target, pr, body, comments);
       runLog.postResult = result;
       save();
       log(`posted ${comments.length} inline comment(s): ${result.url}`);
-      process.stdout.write(`${result.url}\n`);
+      output = `${result.url}\n`;
+      if (!quiet) process.stdout.write(output);
     }
+    return { exitCode: 0, outDir, runLog, stdout: output, stderr: stderrLines.join('') };
   } finally {
     if (opts.local) {
       if (localSnapshot) localSnapshot.cleanup();
@@ -982,4 +1002,20 @@ export async function main(argv) {
     runLog.finishedAt = new Date().toISOString();
     try { save(); } catch { /* snapshot cleanup may have already finished */ }
   }
+  };
+  if (quiet) {
+    try {
+      return await withLogCapture(stderrLines, execute);
+    } catch (err) {
+      err.capturedStderr = stderrLines.join('');
+      throw err;
+    }
+  }
+  return await execute();
+}
+
+export async function main(argv) {
+  const opts = parseArgs(argv);
+  const res = await runReview(opts);
+  if (res.exitCode !== 0) process.exit(res.exitCode);
 }

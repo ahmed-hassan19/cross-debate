@@ -1,52 +1,107 @@
-// setup.mjs — `debate.mjs setup`: a first-run wizard, propose missing reviewer lanes, print or merge host hook entries,
-// and check the install. Nothing is written without an interactive terminal and an explicit y; an agent cannot edit
-// its own settings.
+// setup.mjs — `debate.mjs setup`: interactive manual setup, reviewer inspection/defaults,
+// host hook installation, and install diagnostics (`setup doctor`).
+// Nothing is written without an interactive terminal and explicit confirmation.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
-  CLI, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, LANE_NAME_RE, MAX_FALLBACK_LANES, IMPLEMENTER_BY_KEY,
-  validateFallbackLanes, validateFallbackByImplementer, onPath, planLaneNames,
-  usage, parseArgs, debateHome, probeWritable, findScript, skillRoots, VENDOR_SKILLS_DIR,
-  loadLaneConfig, sleepMs, skillVersion, repositoryScope, opencodeMajor, readSettings, settingsPath,
+  CLI, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, CLI_REGISTRY,
+  onPath, planLaneNames, usage, parseArgs, debateHome, probeWritable,
+  loadLaneConfig, skillVersion, repositoryScope, opencodeMajor, readSettings,
 } from './lib/common.mjs';
+import {
+  CONFIG_VERSION, REVIEWER_CLIS, CLAUDE_EFFORT,
+  globalConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
+} from './lib/config.mjs';
 import { resolveReviewOverride, diagnostic } from './lib/recovery.mjs';
 import { discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
 import { codexHookStatus } from './lib/codex-hooks.mjs';
 import { judgeReadiness } from './lib/plan-judge.mjs';
+import { createPrompt, terminalAsk, confirmSync, CANCEL } from './lib/prompt.mjs';
 
-const HELP = `debate.mjs setup — configure reviewer lanes and host hooks, then check the install
+const HELP = `debate.mjs setup — configure reviewers and host hooks, then check the install
 
 Usage:
-  setup init
-  setup lanes [--opencode-model <provider/model>] [--opencode-keep-plugin <path>]... [--fallback-lane <lane>=<alt1,alt2>]... [--fallback-implementer <impl>=<alt1,alt2>]... [--write]
+  setup                                          interactive setup wizard (manual clones)
+  setup reviewers [--opencode-model <p/m>] [--write]
   setup hooks --agent claude|codex|cursor|opencode [--write]
   setup doctor [--agent claude|codex|cursor|opencode] [--cwd <dir>]
 
-init walks you through reviewer lanes (CLI, model, effort), host hooks and the optional skills (ponytail,
-babysit-pr), then runs doctor. Run it once after installing, in your own terminal.
-Automatic reviews run in every Git repository by default and use reviewer-provider quota. Use scope disable --cwd <dir> to opt out.
-The Lead reviewer finds code issues and makes the final call; the Challenger questions those findings and adds missed
-issues. On plans, each gives an independent opinion. Use your most capable model for the Lead and a different family for the Challenger.
-lanes proposes only lanes missing from the global delegate-skills config (plan-main[-<seat>], plan-debate,
-review-main, review-debate) for the reviewer CLIs on PATH. hooks prints the exact entries for one agent.
---opencode-keep-plugin sets the plugins OpenCode 2.x reviewers keep when they run isolated, such as the plugin that
-defines a lane's provider; repeat it for more. It replaces the saved list in <DEBATE_HOME>/settings.json.
---fallback-lane <lane>=<alt1,alt2> sets ordered global fallback lanes used only on verified terminal rate limits;
-repeat it for more, or pass <lane>= to clear. Saved in <DEBATE_HOME>/settings.json.
---fallback-implementer <impl>=<alt1,alt2> sets ordered global fallback lanes for any reviewer using <impl>
-(unless overridden or opted out in fallbackLanes); repeat it for more, or pass <impl>= to clear. Saved in <DEBATE_HOME>/settings.json.
---write shows the change and asks y/N; it needs an interactive terminal and keeps a *.debate-bak backup.
-Run setup through the same path your agent uses (the skill catalog path): permission allowlists match literally.
-doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in/native hook trust.
+Recommended installer: npx --yes cross-debate (Node 22+) in your own terminal.
+Global reviewer config lives at ~/.config/cross-debate/config.json (or $XDG_CONFIG_HOME/cross-debate/config.json).
+Edit config.json directly for advanced overrides (fallbacks, fallbackByCli, opencodeKeepPlugins, plan-judge,
+review-final, or workflow options), then run "setup doctor" to validate it.
+--write shows the change and asks y/N in an interactive terminal, keeping a *.debate-bak backup.
+doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in.
 `;
-const REVIEWER_CLIS = ['claude', 'codex', 'opencode'];
-const AGENTS = ['claude', 'codex', 'cursor', 'opencode'];
+
+export const AGENTS = ['claude', 'codex', 'cursor', 'opencode'];
+export const HOST_LABELS = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor (experimental)',
+  opencode: 'OpenCode (experimental)',
+};
 const HOOK_TIMEOUT = 15;
+const anyOf = (values) => new Intl.ListFormat('en', { type: 'disjunction' }).format(values);
+const shortLabel = (cli) => HOST_LABELS[cli].replace(' (experimental)', '');
+
+export const ROLES = [
+  {
+    name: 'Lead reviewer', code: 'review-main', plan: 'plan-debate', effort: 'high',
+    cli: 'Your most capable, deep-thinking model works best here.',
+    about: [
+      'Goes through your code changes and pull requests first and writes down every',
+      'problem it finds. After the Challenger has pushed back, it takes a second look',
+      'and makes the final call on which problems are real. On plans, it gives a',
+      'second, independent opinion.',
+      'Best fit: your most capable model, one built for deep thinking (a frontier or',
+      '"reasoning" model), with high effort. This role does the most work.',
+    ],
+  },
+  {
+    name: 'Challenger', code: 'review-debate', plan: 'plan-main', effort: 'medium or high',
+    cli: 'A different model family from the Lead works best here.',
+    about: [
+      'Plays the skeptic. It questions each of the Lead reviewer\'s findings, flags the',
+      'weak ones, and points out problems the Lead missed. On plans, it gives the first',
+      'independent opinion.',
+      'Best fit: a capable model from a different family than the Lead, for example',
+      'Codex if the Lead is Claude. A fresh perspective catches more than a bigger',
+      'model. A lighter, faster model is fine if you want to save usage, but very small',
+      'models tend to just agree.',
+    ],
+  },
+];
+
+export const ROLES_NOTE = [
+  'Cross Debate asks two AI reviewers to look over your work before your agent shows it',
+  'to you. They run in the background, through CLIs you already have signed in.',
+  ...ROLES.flatMap(role => ['', role.name, ...role.about.map(line => `  ${line}`)]),
+  '',
+  'Effort is how long a model thinks before it answers. Higher effort is more',
+  'thorough but slower, and it uses more of your plan. Press Enter to keep the',
+  'CLI\'s own default.',
+  '',
+  'Your agent then checks every claim against the actual code before acting on it.',
+  'Agreement between the two reviewers is not treated as proof.',
+].join('\n');
 
 // ---------- shared ----------
+
+export function hostHomes(env = process.env) {
+  const home = env.HOME || os.homedir();
+  return {
+    claude: env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'),
+    codex: env.CODEX_HOME || path.join(home, '.codex'),
+    cursor: path.join(home, '.cursor'),
+    opencode: path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode'),
+  };
+}
+const claudeHome = () => hostHomes().claude;
+const codexHome = () => hostHomes().codex;
+const opencodeHome = () => hostHomes().opencode;
 
 /** The entrypoint path as the user invoked it (a catalog symlink stays a symlink), else the module's own path. */
 export function invokedCli(argv1 = process.argv[1]) {
@@ -66,55 +121,13 @@ function requireTty(what = '--write') {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw usage(`${what} needs an interactive terminal; run this command yourself (in Claude Code: type ! followed by the command)`);
 }
 
-// ---------- prompts ----------
-
-let pending = '';
-/** One line from stdin, synchronously (no readline, so it never competes with readSync); null at end of input. */
-function readLine() {
-  while (!pending.includes('\n')) {
-    const buf = Buffer.alloc(256);
-    let n = 0;
-    try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === 'EAGAIN') { sleepMs(20); continue; } n = 0; }
-    if (!n) { const rest = pending; pending = ''; return rest || null; }
-    pending += buf.toString('utf8', 0, n);
-  }
-  const i = pending.indexOf('\n');
-  const line = pending.slice(0, i);
-  pending = pending.slice(i + 1);
-  return line.replace(/\r$/, '');
-}
-/** The production ask: print the question, numbered choices and the default, then read one line. */
-function terminalAsk(question, { choices = [], def = '' } = {}) {
-  const list = choices.map((c, i) => `  ${i + 1}) ${c}\n`).join('');
-  process.stdout.write(`${question}\n${list}${def ? `[${def}] ` : ''}> `);
-  return readLine();
-}
-/** Ask until the answer passes: a choice number, a listed choice, free text when allowed, or Enter for the default. */
-function pick(ask, question, { choices = [], def = '', free = false, check = () => null } = {}) {
-  for (;;) {
-    const raw = ask(question, { choices, def });
-    if (raw === null || raw === undefined) throw usage('input ended; stopped before writing anything further');
-    let answer = raw.trim() || def;
-    if (/^\d+$/.test(answer) && choices[Number(answer) - 1]) answer = choices[Number(answer) - 1];
-    const error = !answer ? 'an answer is required'
-      : !free && !choices.includes(answer) ? `choose one of: ${choices.join(', ')}`
-      : check(answer);
-    if (!error) return answer;
-    process.stdout.write(`  ${error}\n`);
-  }
-}
-function confirm(ask, question, def = false) {
-  const raw = ask(`${question} [${def ? 'Y/n' : 'y/N'}]`);
-  if (raw === null || raw === undefined) throw usage('input ended; stopped before writing anything further');
-  return raw.trim() ? /^y(es)?$/i.test(raw.trim()) : def;
-}
-
-/** Show the change, require a human y, back up, then write. Without an injected ask it needs a terminal. */
 function confirmAndWrite(file, before, after, write = (f, text) => fs.writeFileSync(f, text), ask = null, summary = null) {
   if (!ask) { requireTty(); ask = terminalAsk; }
   if (before === after) { process.stdout.write(`${file}: already up to date\n`); return false; }
   process.stdout.write(`\n${file}\n${summary ?? lineDiff(before, after)}\n\n`);
-  if (!confirm(ask, 'Write this change?')) { process.stdout.write('not written\n'); return false; }
+  const ok = confirmSync(ask, 'Write this change?');
+  if (ok === CANCEL) throw usage('input ended; stopped before writing anything further');
+  if (!ok) { process.stdout.write('not written\n'); return false; }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.debate-bak`);
   write(file, after);
@@ -122,32 +135,177 @@ function confirmAndWrite(file, before, after, write = (f, text) => fs.writeFileS
   return true;
 }
 
-// ---------- lanes ----------
+// ---------- reviewer selection (shared with bin/cross-debate.mjs) ----------
 
-/**
- * Lanes to add for the available reviewer CLIs, never touching existing ones. plan-debate and review-main take the
- * first CLI in fixed order, review-debate a different one. plan-main-<seat> must differ from plan-debate so each seat
- * gets two models; after that it avoids an opencode lane with no model, then the seat's own CLI.
- */
-export function proposeLanes(available, existing = {}, { opencodeModel = null } = {}) {
+/** Build a native reviewer spec (`{ cli, model?, effort?|variant? }`). Same CLI preserves existing fallbacks. */
+export function buildReviewer({ base = {}, cli, model = 'default', dial = null, value = 'none' }) {
+  const spec = base?.cli === cli ? { ...base } : { cli };
+  if (model === 'default') delete spec.model; else spec.model = model;
+  if (dial) { if (value === 'none') delete spec[dial]; else spec[dial] = value; }
+  return spec;
+}
+
+function specError(spec) {
+  return validateReviewerSpec(spec, 'reviewer', 'config') ?? undefined;
+}
+
+function dialMessage(role, cli) {
+  if (cli === 'opencode') return `${role.name} variant: a provider-specific name from your OpenCode config (Enter for the default)`;
+  const levels = cli === 'claude' ? anyOf(CLAUDE_EFFORT) : `for example ${anyOf(['low', 'medium', 'high', 'xhigh'])}`;
+  return `${role.name} effort: ${levels} (${role.effort} recommended; Enter for the CLI default)`;
+}
+
+function defaultLabel(complete, available) {
+  if (complete) return 'Keep my current reviewers';
+  const askModel = available.slice(0, 2).includes('opencode') ? ' OpenCode will ask for a model.' : '';
+  if (available.length === 1) return `Use ${available[0]} for both roles (works, but two model families catch more).${askModel}`;
+  const [lead, challenger] = available;
+  return `Use ${lead} + ${challenger} with their default models. ${shortLabel(lead)} leads, ${shortLabel(challenger)} challenges.${askModel}`;
+}
+
+function sameReviewerSpec(a, b) {
+  return Boolean(a && b) && a.cli === b.cli && (a.model ?? null) === (b.model ?? null)
+    && (a.effort ?? null) === (b.effort ?? null) && (a.variant ?? null) === (b.variant ?? null);
+}
+
+/** Merge chosen Lead/Challenger pairs into a cross-debate.config.v1 document, preserving unrelated settings. */
+export function applyReviewerPairs(current, { planPair, codePair, custom = false }) {
+  const next = structuredClone(current || { version: CONFIG_VERSION });
+  next.version = CONFIG_VERSION;
+  const existingLanes = materializeConfig(next).lanes;
+  const [codeLead, codeChallenger] = codePair;
+  const [planLead, planChallenger] = planPair;
+
+  if (custom || !next.lead) next.lead = codeLead;
+  if (custom || !next.challenger) next.challenger = codeChallenger;
+
+  const lanes = next.lanes ? { ...next.lanes } : {};
+  const planDiffers = !sameReviewerSpec(planLead, codeLead) || !sameReviewerSpec(planChallenger, codeChallenger);
+  if (custom) {
+    if (planDiffers) {
+      lanes['plan-debate'] = planLead;
+      lanes['plan-main'] = planChallenger;
+    } else {
+      delete lanes['plan-debate'];
+      delete lanes['plan-main'];
+    }
+    delete lanes['review-main'];
+    delete lanes['review-debate'];
+    for (const name of Object.keys(lanes)) {
+      if (name.startsWith('plan-main-')) lanes[name] = planChallenger;
+      if (name.startsWith('plan-debate-')) lanes[name] = planLead;
+    }
+  } else {
+    if (!existingLanes['plan-debate'] && !next.lead) lanes['plan-debate'] = planLead;
+    if (!existingLanes['plan-main'] && !next.challenger) lanes['plan-main'] = planChallenger;
+  }
+  if (Object.keys(lanes).length) next.lanes = lanes;
+  else delete next.lanes;
+  return next;
+}
+
+/** Shared interactive reviewer selection used by both `npx cross-debate` and `debate.mjs setup`. */
+export async function chooseReviewers(ui, { available, current }) {
+  const ask = async (type, options) => {
+    const answer = await ui[type](options);
+    if (ui.isCancel(answer)) throw new Error('cancelled');
+    return answer;
+  };
+  const effective = materializeConfig(current).lanes;
+  const complete = ['plan-main', 'plan-debate', 'review-main', 'review-debate'].every(name => effective[name]);
+  const choice = await ask('select', {
+    message: 'Who should review your work?',
+    options: [
+      { value: 'default', label: defaultLabel(complete, available), hint: 'recommended' },
+      { value: 'custom', label: 'Choose reviewers and models for plans and code' },
+    ],
+  });
+
+  if (complete && choice === 'default') return structuredClone(current);
+
+  const catalogs = new Map();
+  const choosePair = async (stage, initial = []) => {
+    const pair = [];
+    for (const [i, role] of ROLES.entries()) {
+      const name = choice === 'custom' ? `${stage === 'plan' ? 'Plan' : 'Code'} review · ${role.name}` : role.name;
+      const cli = choice === 'custom' ? await ask('select', {
+        message: `${name}: which CLI? ${role.cli}`,
+        options: available.map(value => ({ value, label: HOST_LABELS[value] })),
+        initialValue: initial[i]?.cli ?? available[i % available.length],
+      }) : available[i % Math.min(2, available.length)];
+      let model = 'default';
+      if (cli === 'opencode') {
+        model = await ask('text', {
+          message: `${name} model: OpenCode provider/model`,
+          validate: value => (!/^[^/\s]+\/\S+$/.test(value || '')
+            ? 'Enter the provider/model ID from your OpenCode configuration'
+            : specError(buildReviewer({ cli, model: value }))),
+        });
+      } else if (choice === 'custom') {
+        const existing = effective[stage === 'plan' ? role.plan : role.code];
+        if (!catalogs.has(cli)) catalogs.set(cli, await discoverModelCatalog(cli));
+        const selection = await ask('select', {
+          message: `${name} model`,
+          options: modelMenu(cli, catalogs.get(cli), existing?.implementer === cli ? existing.model : null),
+          initialValue: 'default',
+        });
+        model = selection === 'other' ? await ask('text', {
+          message: 'Enter another model ID',
+          validate: value => specError(buildReviewer({ cli, model: value || '' })),
+        }) : selection;
+      }
+      const dial = cli === 'opencode' ? 'variant' : 'effort';
+      const value = choice === 'custom' ? await ask('text', {
+        message: dialMessage({ ...role, name }, cli),
+        defaultValue: 'none',
+        validate: v => specError(buildReviewer({ cli, model: model || 'default', dial, value: v || 'none' })),
+      }) : 'none';
+      const base = stage === 'code' ? (i === 0 ? current?.lead : current?.challenger) : {};
+      pair.push(buildReviewer({ base, cli, model: model || 'default', dial, value: value || 'none' }));
+    }
+    return pair;
+  };
+
+  const planPair = await choosePair('plan');
+  const codePair = choice === 'custom' && await ask('select', {
+    message: 'Code reviews: use the same reviewers as plans?',
+    options: [
+      { value: 'same', label: 'Yes, same CLIs, models, and effort' },
+      { value: 'separate', label: 'No, choose code reviewers separately', hint: 'for example, lighter models or lower effort' },
+    ],
+  }) === 'separate' ? await choosePair('code', planPair) : planPair;
+
+  return applyReviewerPairs(current, { planPair, codePair, custom: choice === 'custom' });
+}
+
+// ---------- reviewers (non-interactive proposal) ----------
+
+export function proposeDefaultConfig(available, current = null, { opencodeModel = null } = {}) {
   const order = REVIEWER_CLIS.filter(c => available.includes(c));
   if (!order.length) throw usage(`no reviewer CLI found on PATH (${REVIEWER_CLIS.join(', ')})`);
-  const other = (cli) => order.find(c => c !== cli) ?? cli;
-  const wanted = { [PLAN_LANES.main]: order[0], [PLAN_LANES.debate]: order[0], [CODE_REVIEW_LANES[0]]: order[0], [CODE_REVIEW_LANES[1]]: other(order[0]) };
-  const firstPlan = (seat) => order.filter(c => c !== order[0])
-    .sort((a, b) => ((a === 'opencode' && !opencodeModel) - (b === 'opencode' && !opencodeModel)) || ((a === seat) - (b === seat)))[0];
-  if (order.length > 1) for (const seat of order) wanted[`${PLAN_LANES.main}-${seat}`] = firstPlan(seat);
-  const lanes = {};
-  const templates = {};
-  for (const [name, implementer] of Object.entries(wanted)) {
-    if (Object.hasOwn(existing, name)) continue;
-    if (implementer !== 'opencode') lanes[name] = { implementer };
-    else if (opencodeModel) lanes[name] = { implementer, model: opencodeModel };
-    else templates[name] = { implementer, model: '<provider/model>' };
-  }
+  const leadCli = order[0];
+  const challengerCli = order.find(c => c !== leadCli) ?? leadCli;
   const warnings = order.length === 1 ? [`only ${order[0]} is available: supported single-CLI setup; identical model choices limit reviewer diversity`] : [];
-  return { lanes, templates, warnings };
+  const next = structuredClone(current || { version: CONFIG_VERSION });
+  next.version = CONFIG_VERSION;
+  const existing = materializeConfig(next).lanes;
+  const makeSpec = (cli) => (cli === 'opencode' ? (opencodeModel ? { cli, model: opencodeModel } : null) : { cli });
+  const templates = {};
+  let added = false;
+
+  if (!existing['review-main'] && !existing['plan-debate'] && !next.lead) {
+    const spec = makeSpec(leadCli);
+    if (spec) { next.lead = spec; added = true; }
+    else templates.lead = { cli: 'opencode', model: '<provider/model>' };
+  }
+  if (!existing['review-debate'] && !existing['plan-main'] && !next.challenger) {
+    const spec = makeSpec(challengerCli);
+    if (spec) { next.challenger = spec; added = true; }
+    else templates.challenger = { cli: 'opencode', model: '<provider/model>' };
+  }
+  return { config: next, added, templates, warnings };
 }
+
 /** Per seat, which CLIs review its plans, flagging a secondary that repeats the primary reviewer's model or the seat's own CLI. */
 export function seatPairs(lanes, seats) {
   return seats.map(seat => {
@@ -161,47 +319,37 @@ export function seatPairs(lanes, seats) {
     return `seat ${seat}: plan reviewers ${primary ?? 'missing'} and ${secondary ?? 'missing'}${note}`;
   });
 }
-async function delegateConfig() {
-  return import(pathToFileURL(findScript('delegate-setup', 'config.mjs')).href);
-}
-export async function lanesCommand(flags, ask = null) {
+
+export async function reviewersCommand(flags, ask = null) {
   if (flags.opencodeModel && !/^[^/\s]+\/\S+$/.test(flags.opencodeModel)) throw usage('--opencode-model must be provider/model');
-  if (flags.opencodeKeepPlugin) keepPluginsStep(flags.opencodeKeepPlugin, flags.write, ask);
-  if (flags.fallbackLane || flags.fallbackImplementer) {
-    fallbackSettingsStep({
-      laneSpecs: flags.fallbackLane || [],
-      implementerSpecs: flags.fallbackImplementer || [],
-      write: flags.write,
-      ask,
-      cwd: path.resolve(flags.cwd || process.cwd()),
-    });
-  }
-  const config = await delegateConfig();
-  const file = config.globalConfigPath();
-  const current = config.readConfigFile(file)?.document ?? { version: 'delegate-fleet.v1', lanes: {} };
+  const file = globalConfigPath();
+  const current = readConfigFile(file)?.document ?? { version: CONFIG_VERSION };
   const available = REVIEWER_CLIS.filter(onPath);
-  const proposal = proposeLanes(available, current.lanes, { opencodeModel: flags.opencodeModel });
-  const merged = { ...current, lanes: { ...current.lanes, ...proposal.lanes } };
-  const parsed = config.parseConfigDocument(JSON.stringify(merged), 'proposed config');
+  const proposal = proposeDefaultConfig(available, current, { opencodeModel: flags.opencodeModel });
+  const parsed = parseConfigDocument(JSON.stringify(proposal.config), 'proposed config');
   if (!parsed.ok) throw usage(parsed.error);
   const out = process.stdout;
   out.write(`reviewer CLIs on PATH: ${available.join(', ') || 'none'}\nconfig: ${file}\n`);
   for (const w of proposal.warnings) out.write(`warning: ${w}\n`);
   if (Object.keys(proposal.templates).length) {
-    out.write(`\nopencode lanes need a model; rerun with --opencode-model <provider/model>. Template:\n${JSON.stringify(proposal.templates, null, 2)}\n`);
-    throw usage('--opencode-model <provider/model> is required for the opencode lanes above; no lanes were written');
+    out.write(`\nopencode reviewers need a model; rerun with --opencode-model <provider/model>. Template:\n${JSON.stringify(proposal.templates, null, 2)}\n`);
+    throw usage('--opencode-model <provider/model> is required for the opencode reviewers above; nothing was written');
   }
-  if (!Object.keys(proposal.lanes).length) out.write('all debate lanes already exist; nothing to add\n');
-  else out.write(`\nlanes to add (existing lanes are never changed):\n${JSON.stringify(proposal.lanes, null, 2)}\n`);
-  for (const line of seatPairs(merged.lanes, available)) out.write(`${line}\n`);
-  if (flags.write && Object.keys(proposal.lanes).length) {
+  const mergedLanes = materializeConfig(parsed.document).lanes;
+  if (!proposal.added) out.write('lead and challenger reviewers are already configured; nothing to add\n');
+  else out.write(`\nreviewers to configure:\n${JSON.stringify(parsed.document, null, 2)}\n`);
+  for (const line of seatPairs(mergedLanes, available)) out.write(`${line}\n`);
+  if (flags.write && proposal.added) {
     const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-    confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => config.writeAtomic(f, parsed.document), ask);
-  } else if (Object.keys(proposal.lanes).length) out.write('\ndry run: add --write in your own terminal to apply\n');
+    confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => writeConfigAtomic(f, parsed.document), ask);
+  } else if (proposal.added) {
+    out.write('\ndry run: add --write in your own terminal to apply\n');
+  }
   return 0;
 }
 
-/** Why the relay would refuse these kept plugins at review time, or null. */
+// ---------- OpenCode isolation doctor helpers ----------
+
 function keptPluginProblem(files) {
   const names = new Set();
   for (const file of files) {
@@ -215,118 +363,16 @@ function keptPluginProblem(files) {
   return null;
 }
 
-/** Save the plugins isolated OpenCode reviewers keep. Checked here as the relay will check them at review time. */
-function keepPluginsStep(paths, write, ask) {
-  const files = paths.map(p => path.resolve(p));
-  const problem = keptPluginProblem(files);
-  if (problem) throw usage(`--opencode-keep-plugin: ${problem}`);
-  const file = settingsPath();
-  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const after = `${JSON.stringify({ ...readSettings(), opencodeKeepPlugins: files }, null, 2)}\n`;
-  process.stdout.write(`plugins isolated OpenCode reviewers keep: ${files.join(', ')}\n`);
-  if (write) confirmAndWrite(file, before, after, undefined, ask);
-  else if (before !== after) process.stdout.write(`dry run: add --write in your own terminal to save them in ${file}\n`);
-}
-
-/** Parse `<key>=<alt1,alt2>` (or `<key>=` to clear) and validate each fallback target as a global read-only lane. */
-function parseFallbackSpec(spec, { flag, usageFormat, validateKey, checkAlt = null, cwd, config }) {
-  const eq = String(spec).indexOf('=');
-  if (eq <= 0) throw usage(`${flag} must be ${usageFormat}`);
-  const key = spec.slice(0, eq).trim();
-  const rhs = spec.slice(eq + 1).trim();
-  validateKey(key);
-  if (!rhs) return { key, alts: null };
-  const rawAlts = rhs.split(',').map(s => s.trim());
-  if (rawAlts.some(a => !a)) throw usage(`${flag} ${key}: empty fallback lane name in "${rhs}"`);
-  if (rawAlts.length > MAX_FALLBACK_LANES) throw usage(`${flag} ${key}: at most ${MAX_FALLBACK_LANES} fallback lanes allowed`);
-  for (const alt of rawAlts) {
-    if (!LANE_NAME_RE.test(alt)) throw usage(`${flag} ${key}: invalid fallback lane name "${alt}"`);
-    if (checkAlt) checkAlt(key, alt);
-    try { resolveReviewOverride(cwd, alt, { globalOnly: true, config }); }
-    catch (e) { throw usage(`${flag} ${key}: ${e.message}`); }
-  }
-  return { key, alts: [...new Set(rawAlts)] };
-}
-
-/** Save opt-in fallback lane and implementer chains in <DEBATE_HOME>/settings.json. Targets must be global read-only lanes. */
-function fallbackSettingsStep({ laneSpecs = [], implementerSpecs = [], write, ask, cwd }) {
-  const config = loadLaneConfig(cwd);
-  const current = readSettings();
-  const nextLaneMap = { ...(current.fallbackLanes || {}) };
-  const nextImplMap = { ...(current.fallbackByImplementer || {}) };
-  const touchedImpls = new Set();
-
-  for (const spec of laneSpecs) {
-    const { key: lane, alts } = parseFallbackSpec(spec, {
-      flag: '--fallback-lane', usageFormat: '<lane>=<alt1,alt2> (or <lane>= to clear)', cwd, config,
-      validateKey: name => { if (!LANE_NAME_RE.test(name)) throw usage(`--fallback-lane: invalid lane name "${name}"`); },
-      checkAlt: (name, alt) => { if (alt === name) throw usage(`--fallback-lane ${name}: cannot reference itself`); },
-    });
-    if (alts) nextLaneMap[lane] = alts; else delete nextLaneMap[lane];
-  }
-
-  for (const spec of implementerSpecs) {
-    const { key: impl, alts } = parseFallbackSpec(spec, {
-      flag: '--fallback-implementer', usageFormat: '<impl>=<alt1,alt2> (or <impl>= to clear)', cwd, config,
-      validateKey: name => {
-        if (!Object.hasOwn(IMPLEMENTER_BY_KEY, name)) {
-          throw usage(`--fallback-implementer: invalid implementer "${name}" (expected one of: ${Object.keys(IMPLEMENTER_BY_KEY).join(', ')})`);
-        }
-      },
-    });
-    touchedImpls.add(impl);
-    if (alts) nextImplMap[impl] = alts; else delete nextImplMap[impl];
-  }
-
-  const nextSettings = { ...current };
-  if (laneSpecs.length) {
-    if (Object.keys(nextLaneMap).length) {
-      validateFallbackLanes(nextLaneMap, 'settings');
-      nextSettings.fallbackLanes = nextLaneMap;
-    } else {
-      delete nextSettings.fallbackLanes;
-    }
-  }
-  if (implementerSpecs.length) {
-    if (Object.keys(nextImplMap).length) {
-      validateFallbackByImplementer(nextImplMap, 'settings');
-      nextSettings.fallbackByImplementer = nextImplMap;
-    } else {
-      delete nextSettings.fallbackByImplementer;
-    }
-  }
-
-  const file = settingsPath();
-  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const after = `${JSON.stringify(nextSettings, null, 2)}\n`;
-  if (laneSpecs.length) {
-    process.stdout.write(`fallback lanes: ${Object.keys(nextLaneMap).length ? Object.entries(nextLaneMap).map(([k, v]) => `${k} -> ${v.join(', ')}`).join('; ') : 'none'}\n`);
-  }
-  if (implementerSpecs.length) {
-    process.stdout.write(`fallback implementers: ${Object.keys(nextImplMap).length ? Object.entries(nextImplMap).map(([k, v]) => `${k} -> ${v.join(', ')}`).join('; ') : 'none'}\n`);
-    for (const impl of touchedImpls) {
-      if (!Object.hasOwn(nextImplMap, impl)) continue;
-      for (const alt of nextImplMap[impl]) {
-        if (config.lanes[alt]?.implementer === impl) {
-          process.stdout.write(`warning: --fallback-implementer ${impl}: ${alt} uses the same implementer (${impl}); a CLI-wide usage limit will usually affect it unless it routes to an independent provider\n`);
-        }
-      }
-    }
-  }
-  if (write) confirmAndWrite(file, before, after, undefined, ask);
-  else if (before !== after) process.stdout.write(`dry run: add --write in your own terminal to save them in ${file}\n`);
-}
-
-/** Model IDs an isolated OpenCode reviewer keeping these plugins can reach, from a listing (no reviewer launch). */
 function isolatedOpencodeModels(keep) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-opencode-isolated-'));
   try {
     fs.mkdirSync(path.join(dir, 'config', 'plugins'), { recursive: true });
     for (const file of keep) fs.copyFileSync(file, path.join(dir, 'config', 'plugins', path.basename(file)));
-    // The relay's --isolated environment: inherited config inputs dropped, an empty config root plus the kept plugins.
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^OPENCODE_(CONFIG|CONFIG_CONTENT|CONFIG_PROJECT_DISABLE|CONFIG_DIR|DISABLE_PROJECT_CONFIG|DISABLE_CLAUDE_CODE)$/i.test(key)));
-    const r = spawnSync('opencode', ['models', '--standalone'], { cwd: dir, encoding: 'utf8', timeout: 120_000,
-      env: { ...env, OPENCODE_CONFIG_DIR: path.join(dir, 'config'), OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1' } });
+    const r = spawnSync('opencode', ['models', '--standalone'], {
+      cwd: dir, encoding: 'utf8', timeout: 120_000,
+      env: { ...env, OPENCODE_CONFIG_DIR: path.join(dir, 'config'), OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1' },
+    });
     if (r.error || r.status !== 0) return { error: `opencode models --standalone failed: ${(r.error?.message || r.stderr || `exit ${r.status}`).trim().split('\n').pop()}` };
     return { models: new Set(r.stdout.split('\n').map(line => line.trim()).filter(line => /^\S+\/\S+$/.test(line))) };
   } catch (e) {
@@ -336,10 +382,6 @@ function isolatedOpencodeModels(keep) {
   }
 }
 
-/**
- * Doctor rows: can each OpenCode lane's model be reached by an isolated reviewer? A model only optional lanes use
- * (the judge) warns instead of failing. The listing has no variants, so a lane's #variant suffix is ignored.
- */
 function opencodeIsolationRows(checks, optionalChecks = []) {
   const opencodeModels = list => list.filter(c => c.ok && c.entry?.implementer === 'opencode' && c.entry.model).map(c => c.entry.model);
   const required = new Set(opencodeModels(checks));
@@ -351,7 +393,7 @@ function opencodeIsolationRows(checks, optionalChecks = []) {
   let keep;
   try { keep = readSettings().opencodeKeepPlugins ?? []; } catch (e) { return [[severity, 'opencode isolation', e.message]]; }
   const problem = keptPluginProblem(keep);
-  if (problem) return [[severity, 'opencode isolation', `${problem}; reviewers will refuse to start. Fix it in your terminal: node ${JSON.stringify(invokedCli())} setup lanes --opencode-keep-plugin <path> --write`]];
+  if (problem) return [[severity, 'opencode isolation', `${problem}; reviewers will refuse to start. Update opencodeKeepPlugins in ${globalConfigPath()}`]];
   const listed = isolatedOpencodeModels(keep);
   if (listed.error) return [[severity, 'opencode isolation', listed.error]];
   const missing = models.filter(model => !listed.models.has(model.split('#')[0]));
@@ -359,8 +401,8 @@ function opencodeIsolationRows(checks, optionalChecks = []) {
   if (missing.length) {
     let plugins = [];
     try { plugins = fs.readdirSync(path.join(opencodeHome(), 'plugins')).filter(name => /\.(js|ts)$/.test(name)).map(name => path.join(opencodeHome(), 'plugins', name)); } catch { plugins = []; }
-    const hint = plugins.length ? ` If a plugin defines its provider, keep it; your plugins: ${plugins.join(', ')}.` : '';
-    for (const model of missing) rows.push([required.has(model) ? 'fail' : 'warn', `isolated ${model}`, `not available to an isolated reviewer.${hint} In your terminal: node ${JSON.stringify(invokedCli())} setup lanes --opencode-keep-plugin <path> --write`]);
+    const hint = plugins.length ? ` If a plugin defines its provider, add it to opencodeKeepPlugins in ${globalConfigPath()}; your plugins: ${plugins.join(', ')}.` : ` Add the provider plugin path to opencodeKeepPlugins in ${globalConfigPath()}.`;
+    for (const model of missing) rows.push([required.has(model) ? 'fail' : 'warn', `isolated ${model}`, `not available to an isolated reviewer.${hint}`]);
   }
   return rows;
 }
@@ -369,26 +411,29 @@ function opencodeIsolationRows(checks, optionalChecks = []) {
 
 export const marker = (agent) => `debate.mjs" hook ${agent}`;
 function hookCommand(cli, agent, event) { return `node ${JSON.stringify(cli)} hook ${agent} ${event}`; }
-function claudeHome() { return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'); }
-function codexHome() { return process.env.CODEX_HOME || path.join(os.homedir(), '.codex'); }
-function opencodeHome() { return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'opencode'); }
 
 /** Hook entries per agent: { file, events: { event: [{ matcher?, command }] }, allow? }. */
 export function hookEntries(agent, cli) {
-  // Agents, hooks and allowlists all use node "<path>"; inside double quotes the shell expands $, ` and \.
   if (/[$`"\\]/.test(cli)) throw usage(`the install path ${cli} contains $, \`, " or \\, which the shell expands inside the double-quoted commands agents run; rename or move the skill directory`);
   const cmd = (event) => hookCommand(cli, agent, event);
   if (agent === 'claude') {
-    return { file: path.join(claudeHome(), 'settings.json'), events: {
-      PreToolUse: [{ matcher: 'Bash', command: cmd('PreToolUse') }, { matcher: 'ExitPlanMode', command: cmd('PreToolUse') }],
-      SessionStart: [{ command: cmd('SessionStart') }], UserPromptSubmit: [{ command: cmd('UserPromptSubmit') }], Stop: [{ command: cmd('Stop') }],
-    }, allow: [...new Set([cli, realCli(cli)])].map(p => `Bash(node ${JSON.stringify(p)}:*)`) };
+    return {
+      file: path.join(claudeHome(), 'settings.json'),
+      events: {
+        PreToolUse: [{ matcher: 'Bash', command: cmd('PreToolUse') }, { matcher: 'ExitPlanMode', command: cmd('PreToolUse') }],
+        SessionStart: [{ command: cmd('SessionStart') }], UserPromptSubmit: [{ command: cmd('UserPromptSubmit') }], Stop: [{ command: cmd('Stop') }],
+      },
+      allow: [...new Set([cli, realCli(cli)])].map(p => `Bash(node ${JSON.stringify(p)}:*)`),
+    };
   }
   if (agent === 'codex') {
-    return { file: path.join(codexHome(), 'hooks.json'), events: {
-      PreToolUse: [{ matcher: '^Bash$', command: cmd('PreToolUse') }],
-      SessionStart: [{ command: cmd('SessionStart') }], UserPromptSubmit: [{ command: cmd('UserPromptSubmit') }], Stop: [{ command: cmd('Stop') }],
-    } };
+    return {
+      file: path.join(codexHome(), 'hooks.json'),
+      events: {
+        PreToolUse: [{ matcher: '^Bash$', command: cmd('PreToolUse') }],
+        SessionStart: [{ command: cmd('SessionStart') }], UserPromptSubmit: [{ command: cmd('UserPromptSubmit') }], Stop: [{ command: cmd('Stop') }],
+      },
+    };
   }
   if (agent === 'cursor') return { file: path.join(os.homedir(), '.cursor', 'hooks.json'), events: { beforeShellExecution: [{ command: cmd('beforeShellExecution') }] } };
   if (agent === 'opencode') return { file: path.join(opencodeHome(), 'plugins', 'debate.js'), events: { 'tool.execute.before': [{ command: cmd('tool.execute.before') }] } };
@@ -484,10 +529,9 @@ export default {
 };
 `;
 }
-/** The OpenCode major version a generated plugin targets. */
 export const opencodePluginMajor = text => (/^export default \{/m.test(text) ? 2 : 1);
 
-function hooksCommand(flags, ask = null) {
+export function hooksCommand(flags, ask = null) {
   if (!AGENTS.includes(flags.agent)) throw usage(`--agent must be one of ${AGENTS.join('|')}`);
   const agent = flags.agent;
   const cli = invokedCli();
@@ -510,11 +554,10 @@ function hooksCommand(flags, ask = null) {
     before = doc ? `${JSON.stringify(doc, null, 2)}\n` : '';
     after = `${JSON.stringify(mergeHooks(agent, doc, entries), null, 2)}\n`;
   }
-  // With --write the diff below shows the same entries, so print them only on a dry run.
   if (!flags.write) out.write(`\nentries:\n${agent === 'opencode' ? after : JSON.stringify(mergeHooks(agent, {}, entries), null, 2)}\n`);
   if (entries.allow && !flags.write) out.write(`\npermission allowlist (settings.json permissions.allow):\n${entries.allow.map(a => `  ${a}`).join('\n')}\n`);
   if (agent === 'codex') {
-    out.write(`\nAdd to ${path.join(codexHome(), 'config.toml')} yourself (setup never edits TOML):\n[features]\nhooks = true\n\n[sandbox_workspace_write]\nwritable_roots = [${JSON.stringify(debateHome())}]\n`);
+    out.write(`\nAdd to ${path.join(codexHome(), 'config.toml')} yourself (setup hooks never edits TOML; use npx --yes cross-debate to merge automatically):\n[features]\nhooks = true\n\n[sandbox_workspace_write]\nwritable_roots = [${JSON.stringify(debateHome())}]\n`);
     out.write('Codex skips new or changed hook definitions until you trust them: start Codex, run /hooks and trust them.\n');
   }
   if (flags.write) confirmAndWrite(entries.file, before, after, undefined, ask);
@@ -522,20 +565,17 @@ function hooksCommand(flags, ask = null) {
   return 0;
 }
 
-// ---------- doctor ----------
+// ---------- doctor & readiness ----------
 
-/** Optional Stage 3 adjudication lane readiness (global-only); returns null when review-final is not configured. */
+/** Optional Stage 3 adjudication lane readiness; returns null when review-final is not configured. */
 export function reviewFinalReadiness(cwd, config) {
   try {
     config ??= loadLaneConfig(cwd);
     const entry = config.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? config.lanes[OPTIONAL_CODE_FINAL_LANE] : null;
     if (!entry) return null;
-    resolveReviewOverride(cwd, OPTIONAL_CODE_FINAL_LANE, { globalOnly: true, config });
-    const bin = IMPLEMENTER_BY_KEY[entry.implementer]?.binary ?? entry.implementer;
-    if (!onPath(bin)) {
-      const binNote = bin === entry.implementer ? entry.implementer : `${entry.implementer} (${bin})`;
-      throw usage(`${binNote} is not on PATH`);
-    }
+    resolveReviewOverride(cwd, OPTIONAL_CODE_FINAL_LANE, { config });
+    const bin = CLI_REGISTRY[entry.implementer]?.binary ?? entry.implementer;
+    if (!onPath(bin)) throw usage(`${entry.implementer} is not on PATH`);
     return { lane: OPTIONAL_CODE_FINAL_LANE, ok: true, entry };
   } catch (error) {
     return {
@@ -548,22 +588,24 @@ export function reviewFinalReadiness(cwd, config) {
 }
 
 /** Check the effective reviewers without writing settings or launching a reviewer. */
-export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, home = debateHome() } = {}) {
+export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = {}) {
   let config;
+  let settings;
   try {
-    config = loadLaneConfig(cwd);
     if (globalConfig !== undefined) {
-      const api = await delegateConfig();
-      const parsed = api.parseConfigDocument(JSON.stringify(globalConfig), 'proposed reviewer settings');
+      const parsed = parseConfigDocument(JSON.stringify(globalConfig), 'proposed reviewer settings');
       if (!parsed.ok) throw new Error(parsed.error);
-      config.lanes = {
-        ...Object.fromEntries(Object.entries(parsed.document.lanes).map(([name, entry]) => [name, { ...entry, source: 'global' }])),
-        ...Object.fromEntries(Object.entries(config.lanes).filter(([, entry]) => entry.source === 'project')),
-      };
+      const materialized = materializeConfig(parsed.document);
+      config = { version: CONFIG_VERSION, globalPath: globalConfigPath(), globalPresent: true, lanes: materialized.lanes, settings: materialized.settings };
+      settings = materialized.settings;
+    } else {
+      config = loadLaneConfig(cwd);
+      settings = config.settings ?? readSettings();
     }
   } catch (error) {
-    return { ok: false, lanes: {}, checks: [{ lane: 'configuration', ok: false, error: error.message }], fallbackChecks: [] };
+    return { ok: false, fallbackOk: false, lanes: {}, checks: [{ lane: 'configuration', ok: false, error: error.message }], fallbackChecks: [], optionalChecks: [] };
   }
+
   const names = new Set([
     ...seats.flatMap(seat => planLaneNames(seat, config.lanes)),
     ...CODE_REVIEW_LANES,
@@ -571,49 +613,47 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, hom
   const checks = [...names].map(lane => {
     const entry = config.lanes[lane];
     try {
-      resolveReviewOverride(cwd, lane, { globalOnly: CODE_REVIEW_LANES.includes(lane), config });
+      resolveReviewOverride(cwd, lane, { config });
       if (!onPath(entry.implementer)) throw new Error(`reviewer lane ${lane}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
       return { lane, entry, ok: true };
     } catch (error) { return { lane, entry, ok: false, error: error.message }; }
   });
+
   const fallbackChecks = [];
-  let settings = null;
-  try {
-    settings = readSettings(home);
-  } catch (error) {
-    fallbackChecks.push({ kind: 'settings', primary: null, lane: 'settings.json', entry: null, ok: false, error: error.message });
-  }
-  const checkFallbackTarget = (altLane) => {
-    const entry = config.lanes[altLane];
-    resolveReviewOverride(cwd, altLane, { globalOnly: true, config });
-    const bin = IMPLEMENTER_BY_KEY[entry.implementer]?.binary ?? entry.implementer;
-    if (!onPath(bin)) {
-      const binNote = bin === entry.implementer ? entry.implementer : `${entry.implementer} (${bin})`;
-      throw new Error(`fallback lane ${altLane}: ${binNote} is not on PATH; install it or choose another reviewer`);
+  const checkFallbackTarget = (alt) => {
+    if (typeof alt === 'string') {
+      const entry = config.lanes[alt];
+      resolveReviewOverride(cwd, alt, { config });
+      if (!onPath(entry.implementer)) throw new Error(`fallback lane ${alt}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
+      return { label: alt, entry };
     }
-    return entry;
+    const entry = { implementer: alt.cli, source: 'global', ...(alt.model ? { model: alt.model } : {}), ...(alt.effort ? { effort: alt.effort } : {}), ...(alt.variant ? { variant: alt.variant } : {}) };
+    if (!onPath(entry.implementer)) throw new Error(`fallback reviewer ${entry.implementer}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
+    return { label: [alt.cli, alt.model].filter(Boolean).join('/'), entry };
   };
+
   const recordFallbacks = (kind, map, warningFor = null) => {
     if (!map) return;
     for (const [primary, targets] of Object.entries(map)) {
-      for (const altLane of targets) {
-        const entry = config.lanes[altLane];
+      for (const alt of targets) {
         try {
-          checkFallbackTarget(altLane);
+          const { label, entry } = checkFallbackTarget(alt);
           const warning = warningFor ? warningFor(primary, entry) : null;
-          fallbackChecks.push({ kind, primary, lane: altLane, entry, ok: true, ...(warning ? { warning } : {}) });
+          fallbackChecks.push({ kind, primary, lane: label, entry, ok: true, ...(warning ? { warning } : {}) });
         } catch (error) {
-          fallbackChecks.push({ kind, primary, lane: altLane, entry, ok: false, error: error.message });
+          const fallbackLabel = typeof alt === 'string' ? alt : [alt?.cli, alt?.model].filter(Boolean).join('/');
+          fallbackChecks.push({ kind, primary, lane: fallbackLabel, entry: typeof alt === 'string' ? config.lanes[alt] : null, ok: false, error: error.message });
         }
       }
     }
   };
   recordFallbacks('lane', settings?.fallbackLanes);
-  recordFallbacks('implementer', settings?.fallbackByImplementer, (impl, entry) => (
-    entry.implementer === impl
-      ? `uses the same implementer (${impl}); a CLI-wide usage limit will usually affect it unless it routes to an independent provider`
+  recordFallbacks('cli', settings?.fallbackByCli, (cli, entry) => (
+    entry.implementer === cli
+      ? `uses the same CLI (${cli}); a CLI-wide usage limit will usually affect it unless it routes to an independent provider`
       : null
   ));
+
   const finalCheck = reviewFinalReadiness(cwd, config);
   return {
     ok: checks.every(check => check.ok),
@@ -625,7 +665,6 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS, hom
   };
 }
 
-/** Doctor runs from the shared install, but hooks name the host catalog path, so match the path-independent marker. */
 async function codexTrustRow(file) {
   const events = Object.keys(hookEntries('codex', invokedCli()).events);
   const status = await codexHookStatus({ owns: command => command.includes(marker('codex')), events });
@@ -638,7 +677,7 @@ async function codexTrustRow(file) {
   return ['warn', what, `${problems.join(', ')}; rerun the installer or run /hooks in Codex`];
 }
 
-async function doctorCommand(flags) {
+export async function doctorCommand(flags) {
   if (flags.agent !== undefined && !AGENTS.includes(flags.agent)) throw usage(`--agent must be one of ${AGENTS.join('|')}`);
   const seats = flags.agent ? [flags.agent] : AGENTS;
   const cwd = path.resolve(flags.cwd || process.cwd());
@@ -651,42 +690,32 @@ async function doctorCommand(flags) {
   add(gitv.status === 0 ? 'ok' : 'fail', 'git', gitv.status === 0 ? gitv.stdout.trim() : 'not found');
   const gh = spawnSync('gh', ['auth', 'status'], { encoding: 'utf8' });
   add(gh.status === 0 ? 'ok' : 'warn', 'gh', gh.error ? 'not installed (needed for PR review and approve-delete)' : gh.status === 0 ? 'authenticated' : 'not authenticated (needed for PR review and approve-delete)');
-  const roots = skillRoots();
-  add('ok', 'delegate-skills roots', roots.join(', '));
-  for (const [skill, script] of [['delegate-setup', 'config.mjs'], ...REVIEWER_CLIS.map(c => [`${c}-delegate`, 'relay.mjs'])]) {
-    try {
-      const file = findScript(skill, script);
-      add('ok', `${skill}/${script}`, `${file}${file.startsWith(VENDOR_SKILLS_DIR) ? ' (bundled)' : ' (DELEGATE_SKILLS_DIR override)'}`);
-    } catch (e) { add('fail', `${skill}/${script}`, e.message); }
-  }
+  add('ok', 'config', globalConfigPath());
+  const legacyDir = path.join(os.homedir(), '.agents', 'skills', 'debate');
+  if (fs.existsSync(legacyDir)) add('warn', 'legacy skill', `old ${legacyDir} directory found; remove it if you no longer need the old skill name`);
   const available = REVIEWER_CLIS.filter(onPath);
   add(available.length ? 'ok' : 'fail', 'reviewer CLIs', available.join(', ') || 'none on PATH');
   const scope = repositoryScope(cwd);
   add(scope.warnings.length ? 'warn' : 'ok', 'automatic reviews', !scope.identity ? 'off: not a Git repository' : scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? `on: ${scope.configured === null ? 'Git default' : 'explicitly enabled'}${scope.effective ? '' : ' (session off)'}${scope.effective && !scope.gitGate ? ' (git gate off)' : ''}` : 'off: explicit project opt-out');
   const { lanes, checks, fallbackChecks = [], optionalChecks = [] } = await reviewerReadiness(cwd, { seats });
-  for (const check of optionalChecks) add(check.ok ? 'ok' : 'warn', `optional lane ${check.lane}`, check.ok ? `${check.entry.implementer} ${check.entry.model || '(CLI default model)'}${check.entry.effort ? ` effort=${check.entry.effort}` : ''}${check.entry.variant ? ` variant=${check.entry.variant}` : ''} (sign-in/provider unverified)` : check.error);
   const formatBinding = (entry) => (entry
-    ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''} (${entry.source})`
+    ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''}`
     : '');
+  for (const check of optionalChecks) add(check.ok ? 'ok' : 'warn', `optional lane ${check.lane}`, check.ok ? `${formatBinding(check.entry)} (sign-in/provider unverified)` : check.error);
   for (const { lane, entry, ok, error } of checks) {
     const binding = formatBinding(entry);
     add(ok ? 'ok' : 'fail', `lane ${lane}`, ok ? binding : [binding, error].filter(Boolean).join(': '));
   }
   for (const { kind, primary, lane, entry, ok, error, warning } of fallbackChecks) {
-    const label = kind === 'implementer'
-      ? `fallback implementer ${primary} -> ${lane}`
-      : (primary ? `fallback ${primary} -> ${lane}` : `fallback ${lane}`);
+    const label = kind === 'cli' ? `fallback cli ${primary} -> ${lane}` : `fallback ${primary} -> ${lane}`;
     const binding = formatBinding(entry);
     if (!ok) add('fail', label, [binding, error].filter(Boolean).join(': '));
     else if (warning) add('warn', label, `${binding} (${warning})`);
     else add('ok', label, binding);
   }
   for (const row of opencodeIsolationRows(checks, [...optionalChecks, ...fallbackChecks])) add(...row);
-  if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', 'run npx --yes cross-debate in your own terminal; inspect project overrides and their trust if reported above');
-  const brokenSettings = fallbackChecks.find(check => !check.ok && check.primary == null);
-  const brokenTarget = fallbackChecks.some(check => !check.ok && check.primary != null);
-  if (brokenSettings) add('warn', 'repair settings', `edit ${settingsPath()} by hand to fix the invalid settings schema: ${brokenSettings.error}`);
-  if (brokenTarget) add('warn', 'repair fallbacks', 'fix or clear fallbacks with setup lanes --fallback-lane <lane>= --write or --fallback-implementer <impl>= --write in your own terminal');
+  if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', `run npx --yes cross-debate in your own terminal, or edit ${globalConfigPath()}`);
+  if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', `fix or remove invalid fallback entries in ${globalConfigPath()}`);
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
   if (lanes['review-main'] && lanes['review-debate'] && lanes['review-main'].implementer === lanes['review-debate'].implementer
     && lanes['review-main'].model === lanes['review-debate'].model) add('warn', 'code pairing', 'supported; identical CLI/model choices limit reviewer diversity');
@@ -696,7 +725,6 @@ async function doctorCommand(flags) {
   for (const agent of seats) {
     const { file } = hookEntries(agent, invokedCli());
     let present = false;
-    // JSON settings escape the quote inside the marker; the OpenCode plugin file stores it raw.
     try { const text = fs.readFileSync(file, 'utf8'); present = text.includes(marker(agent)) || text.includes(JSON.stringify(marker(agent)).slice(1, -1)); } catch { present = false; }
     add(present ? 'ok' : 'warn', `hooks ${agent}`, present ? `definition marker found in ${file}; execution unverified` : `not installed (${file}); in your terminal: node ${JSON.stringify(invokedCli())} setup hooks --agent ${agent} --write`);
     if (agent === 'opencode' && present) {
@@ -714,170 +742,48 @@ async function doctorCommand(flags) {
   return rows.some(r => r.level === 'fail') ? 1 : 0;
 }
 
-// ---------- init ----------
+// ---------- interactive setup wizard (manual clones) ----------
 
-const OPTIONAL_SKILLS = ['ponytail', 'babysit-pr'];
-
-/** Where each optional skill is installed, or null. Reads only plugin manifests and skill directories. */
-export function detectOptional(env = process.env) {
-  const home = env.HOME || os.homedir();
-  const claude = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
-  const codex = env.CODEX_HOME || path.join(home, '.codex');
-  const skillDir = (name) => [path.join(home, '.agents', 'skills'), path.join(claude, 'skills'), path.join(codex, 'skills')]
-    .map(root => path.join(root, name)).find(dir => fs.existsSync(path.join(dir, 'SKILL.md'))) ?? null;
-  let claudePlugin = null;
-  try {
-    const manifest = path.join(claude, 'plugins', 'installed_plugins.json');
-    if (Object.keys(JSON.parse(fs.readFileSync(manifest, 'utf8')).plugins || {}).some(k => k.startsWith('ponytail@'))) claudePlugin = manifest;
-  } catch { claudePlugin = null; }
-  const codexCache = path.join(codex, 'plugins', 'cache', 'ponytail');
-  return {
-    ponytail: claudePlugin ?? (fs.existsSync(codexCache) ? codexCache : null) ?? skillDir('ponytail-review'),
-    'babysit-pr': skillDir('babysit-pr'),
-  };
-}
-
-/** Install commands per optional skill, for the hosts on PATH. Upstream READMEs: DietrichGebert/ponytail, amElnagdy/review-skills. */
-export function installCommands(skill, available) {
-  if (skill === 'babysit-pr') return [{ host: 'skills', argv: [['npx', 'skills', 'add', 'amElnagdy/review-skills', '--skill', 'babysit-pr', '-g']] }];
-  return [
-    ...(available.includes('claude') ? [{ host: 'Claude Code', argv: [['claude', 'plugin', 'marketplace', 'add', 'DietrichGebert/ponytail'], ['claude', 'plugin', 'install', 'ponytail@ponytail']] }] : []),
-    ...(available.includes('codex') ? [{ host: 'Codex', argv: [['codex', 'plugin', 'marketplace', 'add', 'DietrichGebert/ponytail'], ['codex', 'plugin', 'add', 'ponytail@ponytail']], note: 'run codex, open /hooks, and trust the two ponytail hooks' }] : []),
-  ];
-}
-
-/** A lane from the wizard's answers. The same CLI keeps the lane's other dials; a different CLI starts clean. */
-export function buildLane({ base = {}, implementer, model = 'default', dial = null, value = 'none' }) {
-  const lane = base.implementer === implementer ? { ...base } : { implementer };
-  if (model === 'default') delete lane.model; else lane.model = model;
-  if (dial) { if (value === 'none') delete lane[dial]; else lane[dial] = value; }
-  return lane;
-}
-
-const describeLane = (lane) => [lane.implementer, lane.model ?? 'default model', lane.effort ?? lane.variant].filter(Boolean).join(' ');
-
-async function fleetStep(ask, available) {
-  const config = await delegateConfig();
-  const impls = await import(pathToFileURL(findScript('delegate-setup', 'implementers.mjs')).href);
-  const efforts = { claude: impls.CLAUDE_EFFORT, agy: impls.AGY_EFFORT, copilot: impls.COPILOT_EFFORT, omp: impls.OMP_THINKING };
-  const file = config.globalConfigPath();
-  const current = config.readConfigFile(file)?.document ?? { version: 'delegate-fleet.v1', lanes: {} };
-  const proposal = proposeLanes(available, {});
-  const out = process.stdout;
-  const catalogs = new Map();
-  out.write(`\nReviewer lanes (config ${file})\n`);
-  const names = [PLAN_LANES.main, PLAN_LANES.debate, ...CODE_REVIEW_LANES];
-  const seatLanes = available.map(s => `${PLAN_LANES.main}-${s}`);
-  const perHost = available.length > 1 && confirm(ask, 'Give each host its own first plan reviewer (plan-main-<host>, overriding plan-main)?', true);
-  if (perHost) names.push(...seatLanes);
-  const checkLane = (name, lane) => {
-    const parsed = config.parseConfigDocument(JSON.stringify({ version: current.version, lanes: { [name]: lane } }), 'lane');
-    return parsed.ok ? null : parsed.error.replace(/^lane: /, '');
-  };
-  const bases = Object.fromEntries(names.map(name => [name, Object.hasOwn(current.lanes, name) ? current.lanes[name]
-    : (proposal.lanes[name] ?? { implementer: proposal.templates[name]?.implementer ?? available[0] })]));
-  out.write(`\n${Object.hasOwn(current.lanes, PLAN_LANES.main) ? 'Current' : 'Proposed'} lanes:\n`);
-  for (const name of names) out.write(`  ${name.padEnd(20)} ${describeLane(bases[name])}${checkLane(name, bases[name]) ? '  (needs a model)' : ''}\n`);
-  if (perHost) out.write(`plan-main is only the fallback: each plan-main-<host> lane overrides it for that host.\n`);
-  const changeAll = confirm(ask, 'Change any of these?');
-  const chosen = {};
-  for (const name of names) {
-    const base = bases[name];
-    if (!changeAll && !checkLane(name, base)) { chosen[name] = base; continue; }
-    out.write('\n');
-    const implementer = pick(ask, `${name} CLI`, { choices: [...new Set([...available, base.implementer])], def: base.implementer });
-    const kept = implementer === base.implementer ? base : {};
-    let model;
-    if (implementer === 'opencode') model = pick(ask, `${name} model (provider/model)`, {
-      def: kept.model ?? '', free: true,
-      check: m => /^[^/\s]+\/\S+$/.test(m) ? checkLane(name, buildLane({ base: kept, implementer, model: m })) : 'enter provider/model',
-    });
-    else {
-      if (!catalogs.has(implementer)) catalogs.set(implementer, await discoverModelCatalog(implementer));
-      const choices = modelMenu(implementer, catalogs.get(implementer), kept.model).map(option => option.value === 'default' ? 'CLI default' : option.value === 'other' ? 'Enter another model' : option.value);
-      const selected = pick(ask, `${name} model`, {
-        choices, def: kept.model ?? 'CLI default',
-      });
-      model = selected === 'CLI default' ? 'default' : selected === 'Enter another model'
-        ? pick(ask, `${name} model ID`, { free: true, check: m => checkLane(name, buildLane({ base: kept, implementer, model: m })) })
-        : selected;
-    }
-    const supports = impls.IMPLEMENTER_BY_KEY[implementer]?.supports ?? [];
-    const dial = supports.includes('effort') ? 'effort' : supports.includes('variant') ? 'variant' : null;
-    let value = 'none';
-    if (dial) {
-      const choices = [...(efforts[implementer] ?? []), 'none'];
-      value = pick(ask, `${name} ${dial}${efforts[implementer] ? '' : ` (type a value ${implementer} accepts, or none for its default)`}`, {
-        choices, def: kept[dial] ?? 'none', free: !efforts[implementer],
-        check: v => checkLane(name, buildLane({ base: kept, implementer, model, dial, value: v })),
-      });
-    }
-    chosen[name] = buildLane({ base, implementer, model, dial, value });
-  }
-  const merged = { ...current, lanes: { ...current.lanes, ...chosen } };
-  const parsed = config.parseConfigDocument(JSON.stringify(merged), 'proposed config');
-  if (!parsed.ok) throw usage(parsed.error);
-  out.write('\n');
-  for (const w of proposal.warnings) out.write(`warning: ${w}\n`);
-  for (const line of seatPairs(merged.lanes, available)) out.write(`${line}\n`);
-  const changes = Object.entries(chosen).flatMap(([name, lane]) => {
-    const old = Object.hasOwn(current.lanes, name) ? current.lanes[name] : null;
-    if (!old) return [`  + ${name}: ${describeLane(lane)}`];
-    return JSON.stringify(old) === JSON.stringify(lane) ? [] : [`  ~ ${name}: ${describeLane(old)} -> ${describeLane(lane)}`];
-  });
-  if (!changes.length && fs.existsSync(file)) { out.write('lanes unchanged; nothing to write\n'); return; }
-  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => config.writeAtomic(f, parsed.document), ask, changes.join('\n'));
-}
-
-function optionalStep(ask, available, runner) {
-  const out = process.stdout;
-  const found = detectOptional();
-  out.write('\nOptional skills:\n');
-  for (const skill of OPTIONAL_SKILLS) out.write(`  ${skill}: ${found[skill] ? `installed (${found[skill]})` : 'missing'}\n`);
-  for (const skill of OPTIONAL_SKILLS.filter(s => !found[s])) {
-    const targets = installCommands(skill, available);
-    if (!targets.length) { out.write(`  ${skill}: needs claude or codex on PATH to install; skipped\n`); continue; }
-    if (!confirm(ask, `Install ${skill}?`)) continue;
-    for (const { host, argv, note } of targets) {
-      const failed = argv.find(cmd => { out.write(`$ ${cmd.join(' ')}\n`); return runner(cmd) !== 0; });
-      if (failed) out.write(`  failed: ${failed.join(' ')}; run it yourself later\n`);
-      else out.write(`  ${skill} installed for ${host}${note ? `; ${note}` : ''}\n`);
-    }
-  }
-}
-
-const defaultRunner = (argv) => spawnSync(argv[0], argv.slice(1), { stdio: 'inherit' }).status;
-
-/** The first-run wizard. ask and runner are injected so tests can script it; production needs a terminal. */
-export async function runInit({ ask = terminalAsk, runner = defaultRunner } = {}) {
-  const out = process.stdout;
+export async function runSetup(ui = createPrompt()) {
   const available = REVIEWER_CLIS.filter(onPath);
-  // Read before discovery: probing a CLI can create its home folder.
-  const homes = { claude: claudeHome(), codex: codexHome(), cursor: path.join(os.homedir(), '.cursor'), opencode: opencodeHome() };
+  const homes = hostHomes();
   const bins = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode' };
-  const agents = AGENTS.filter(a => fs.existsSync(homes[a]) || onPath(bins[a]));
-  out.write(`debate setup. Reviewer CLIs on PATH: ${available.join(', ') || 'none'}\n`);
-  if (!available.length) out.write(`no reviewer CLI found (${REVIEWER_CLIS.join(', ')}); install one and rerun init to configure lanes\n`);
-  else if (confirm(ask, 'Configure reviewer lanes?', true)) {
-    await fleetStep(ask, available);
+  const detected = AGENTS.filter(a => fs.existsSync(homes[a]) || onPath(bins[a]));
+  ui.intro('cross-debate setup');
+  try {
+    if (!available.length) throw new Error(`no reviewer CLI found (${REVIEWER_CLIS.join(', ')}); install one and rerun setup`);
+    const file = globalConfigPath();
+    const current = readConfigFile(file)?.document ?? { version: CONFIG_VERSION };
+    const nextConfig = await chooseReviewers(ui, { available, current });
+    const after = `${JSON.stringify(nextConfig, null, 2)}\n`;
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (before !== after) {
+      ui.note(`Config file: ${file}\n${after}`, 'Reviewer settings');
+      const ok = await ui.confirm({ message: 'Write reviewer config?', initialValue: true });
+      if (ui.isCancel(ok)) throw new Error('cancelled');
+      if (ok) writeConfigAtomic(file, nextConfig);
+    }
+    for (const agent of detected) {
+      const ok = await ui.confirm({ message: `Install hooks for ${HOST_LABELS[agent]}?`, initialValue: true });
+      if (ui.isCancel(ok)) throw new Error('cancelled');
+      if (!ok) continue;
+      try { hooksCommand({ agent, write: true }, () => 'y'); } catch (e) { ui.log.warn(`hooks for ${agent} skipped: ${e.message}`); }
+    }
+    return await doctorCommand({});
+  } catch (error) {
+    if (error.message === 'cancelled') { ui.cancel('Cancelled. No settings changed.'); return 0; }
+    ui.cancel(error.message);
+    return 1;
   }
-  for (const agent of agents) {
-    out.write('\n');
-    if (!confirm(ask, `Install hooks for ${agent}?`, true)) continue;
-    try { hooksCommand({ agent, write: true }, ask); out.write(`if the hooks were written, restart ${agent} to load them\n`); } catch (e) { out.write(`hooks for ${agent} skipped: ${e.message}\n`); }
-  }
-  optionalStep(ask, available, runner);
-  out.write('\nInstall check:\n');
-  return doctorCommand({});
 }
 
 export async function main(argv) {
   const [cmd, ...rest] = argv;
-  const { flags } = parseArgs(rest, { booleans: ['write'], values: ['agent', 'opencodeModel', 'cwd'], lists: ['opencodeKeepPlugin', 'fallbackLane', 'fallbackImplementer'] });
-  if (!cmd || cmd === '--help' || cmd === '-h' || flags.help) { process.stdout.write(HELP); return cmd ? 0 : 2; }
-  if (cmd === 'init') { requireTty('setup init'); return runInit(); }
-  if (cmd === 'lanes') return lanesCommand(flags);
+  if (cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return 0; }
+  const { flags } = parseArgs(rest, { booleans: ['write'], values: ['agent', 'opencodeModel', 'cwd'] });
+  if (flags.help) { process.stdout.write(HELP); return 0; }
+  if (!cmd || cmd === 'init') { requireTty('setup'); return runSetup(); }
+  if (cmd === 'reviewers' || cmd === 'lanes') return reviewersCommand(flags);
   if (cmd === 'hooks') return hooksCommand(flags);
   if (cmd === 'doctor') return doctorCommand(flags);
   throw usage(`unknown setup command ${cmd}`);

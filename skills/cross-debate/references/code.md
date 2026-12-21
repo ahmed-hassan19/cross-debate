@@ -15,13 +15,9 @@ For scope, dirty artifacts, recovery, or hook verification, read [operations](op
 completes, reads the result with `code wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `code wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion).
 
 1. Complete implementation and run the project's relevant checks before reporting completion.
-   If the ponytail-review skill is installed: before those checks, for substantial new code, abstractions,
-   dependencies, or duplicated logic, run it once; skip straightforward changes. Findings are advisory; line
-   reduction is not an acceptance criterion. Before applying a suggestion, compare public signatures, accepted
-   inputs, outputs, exceptions, ordering, and side effects with the existing behavior; apply only
-   behavior-preserving cleanup. Any additional behavior change outside the agreed requirements is a spec decision:
-   leave it unapplied or ask. Do not rerun it automatically after review rounds; reconsider only if substantial new
-   implementation is introduced, and treat resulting cuts as amendments that need re-review.
+   Before those checks, do one brief complexity pass on substantial new code, abstractions, or duplicated logic
+   (skip straightforward changes): remove unnecessary indirection or dead helpers only when behavior, public
+   signatures, exceptions, and side effects stay identical; leave spec changes unapplied or ask.
    Inspect inherited changes before staging; do not silently absorb unrelated work.
    For an unfinished checkpoint or necessary question:
    node "<cross-debate-dir>/scripts/debate.mjs" code defer --seat "<seat>" --session "<session>" --cwd "<cwd>" --reason "<why unfinished>"
@@ -108,9 +104,9 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s --compac
    Removed and context lines are scanned too: removing a secret already in the base still trips the scan and needs an explicitly approved waiver.
    An unresolvable scan hit or unsupported state must be reported; do not bypass the scanner to send the diff.
    A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
-   If `fallbackLanes` or `fallbackByImplementer` is configured in `<DEBATE_HOME>/settings.json`, stages fail over
-   through those global lanes only on verified terminal `rate_limited` failures (`fallbackLanes[lane]` takes precedence
-   over `fallbackByImplementer[implementer]`, including explicit `[]` opt-out); every round starts at the primary lane,
+   If `fallbackLanes`, inline `fallbacks`, or `fallbackByCli` is configured in `~/.config/cross-debate/config.json`, stages fail over
+   through those global targets only on verified terminal `rate_limited` failures (`fallbackLanes[lane]` takes precedence
+   over `fallbackByCli[cli]`, including explicit `[]` opt-out); every round starts at the primary lane,
    and exhausting the chain spends the retry immediately with all reported reset hints.
    For other reviewer failures, use code review --run "<run>" --retry once per run, with the same execution rule.
    After that retry fails, STOP and ask the user. This includes unavailable agents, timeouts,

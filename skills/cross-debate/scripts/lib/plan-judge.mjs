@@ -195,7 +195,7 @@ export function ingestJudge(home, runId, roundNo, attemptNo, relayDir, { exitCod
   });
 }
 
-export function runJudgeAttempt(home, runId, roundNo, attemptNo) {
+export async function runJudgeAttempt(home, runId, roundNo, attemptNo) {
   const run = loadRun(home, runId), attempt = judgeAttempt(run);
   if (current(run)?.round !== roundNo || attempt?.attempt !== attemptNo || attempt.status !== 'running' || run.status !== 'judging') throw usage('stale judge worker');
   try {
@@ -206,7 +206,7 @@ export function runJudgeAttempt(home, runId, roundNo, attemptNo) {
     fs.writeFileSync(briefPath, buildJudgeBrief(run, body), { mode: 0o600 });
     const relayDir = path.join(dir, 'relay'); fs.mkdirSync(relayDir, { mode: 0o700 });
     const extraArgs = reviewer.implementer === 'codex' && !repoIdentity(run.cwd) ? ['--skip-git-repo-check'] : [];
-    const result = runRelay({ implementer: reviewer.implementer, dials: laneDials(reviewer.binding), briefPath, cwd: run.cwd,
+    const result = await runRelay({ implementer: reviewer.implementer, dials: laneDials(reviewer.binding), briefPath, cwd: run.cwd,
       outDir: relayDir, timeout: run.timeout, extraArgs });
     return ingestJudge(home, runId, roundNo, attemptNo, relayDir, result);
   } catch (error) {
