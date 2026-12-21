@@ -113,6 +113,7 @@ fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({
   stdin,
   cwd: process.cwd(),
   plugins: pluginsDir && fs.existsSync(pluginsDir) ? fs.readdirSync(pluginsDir) : null,
+  config: pluginsDir && fs.existsSync(path.join(pluginsDir, '../opencode.json')) ? JSON.parse(fs.readFileSync(path.join(pluginsDir, '../opencode.json'), 'utf8')) : null,
   env: {
     DEBATE_CHILD: process.env.DEBATE_CHILD ?? null,
     PWD: process.env.PWD ?? null,
@@ -121,6 +122,7 @@ fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({
     OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR ?? null,
     OPENCODE_DISABLE_PROJECT_CONFIG: process.env.OPENCODE_DISABLE_PROJECT_CONFIG ?? null,
     OPENCODE_DISABLE_CLAUDE_CODE: process.env.OPENCODE_DISABLE_CLAUDE_CODE ?? null,
+    OPENCODE_PERMISSION: process.env.OPENCODE_PERMISSION ?? null,
   },
 }));
 console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-oc-1', part: {} }));
@@ -196,7 +198,7 @@ test('Claude golden: plan keeps CLAUDE.md while dispatch suppresses it; plan mod
   assert.equal(capPlan.env.CLAUDECODE, null, 'CLAUDECODE must be stripped');
   assert.equal(capPlan.settings.disableClaudeAiConnectors, true);
   assert.ok(capPlan.argv.includes('--permission-mode') && capPlan.argv[capPlan.argv.indexOf('--permission-mode') + 1] === 'plan');
-  assert.equal(capPlan.argv[capPlan.argv.indexOf('--tools') + 1], 'Read,Glob,Grep');
+  assert.equal(capPlan.argv[capPlan.argv.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch', 'a caller that does not say gets search only');
   assert.ok(capPlan.argv.includes('--strict-mcp-config'));
   assert.equal(capPlan.argv[capPlan.argv.indexOf('--disallowedTools') + 1], 'mcp__*');
   assert.ok(capPlan.argv.includes('--disable-slash-commands'));
@@ -360,6 +362,52 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
   assert.equal(cap1.argv[cap1.argv.indexOf('--model') + 1], 'prov/mod');
   assert.equal(cap1.argv[cap1.argv.indexOf('--variant') + 1], 'low');
   assert.equal(cap1.argv.includes('--auto'), false);
+});
+
+test('web lookup: own work may open pages, other people\'s pull requests may only search, and the option turns both off', async () => {
+  const repo = makeRepo('web-repo');
+  const cfg = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate', 'config.json');
+  fs.mkdirSync(path.dirname(cfg), { recursive: true });
+  let count = 0;
+  const launch = async (implementer, web, version) => {
+    process.env.CAPTURE_FILE = path.join(scratch, `cap-web-${count}.json`);
+    process.env.FAKE_OC_VERSION = version || '';
+    resetOpencodeMajor();
+    await dispatch({ role: 'main', who: { implementer, dials: implementer === 'opencode' ? { model: 'prov/mod' } : {} }, brief: 'Review.', cwd: repo, outDir: path.join(scratch, `out-web-${count++}`), timeout: '10s', web });
+    return JSON.parse(fs.readFileSync(process.env.CAPTURE_FILE, 'utf8'));
+  };
+  const flag = (argv, name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : null);
+  const codexSearch = argv => argv.find(arg => arg.startsWith('web_search=')) ?? null;
+  const denied = capture => capture.config?.permissions.map(rule => { assert.deepEqual([rule.resource, rule.effect], ['*', 'deny']); return rule.action; }) ?? null;
+  for (const [enabled, web, claude, codex, opencode] of [
+    [true, 'full', ['Read,Glob,Grep,WebSearch,WebFetch', 'WebSearch,WebFetch'], null, null],
+    [true, 'search', ['Read,Glob,Grep,WebSearch', 'WebSearch'], 'web_search=cached', ['edit', 'webfetch', 'shell']],
+    [true, undefined, ['Read,Glob,Grep,WebSearch', 'WebSearch'], 'web_search=cached', ['edit', 'webfetch', 'shell']],
+    [false, 'full', ['Read,Glob,Grep', null], 'web_search=disabled', ['edit', 'webfetch', 'websearch', 'shell']],
+  ]) {
+    fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-debate.config.v1', options: { webLookup: enabled } }));
+    const label = `${enabled} ${web}`;
+    const { argv } = await launch('claude', web);
+    assert.deepEqual([flag(argv, '--tools'), flag(argv, '--allowedTools')], claude, label);
+    assert.equal(codexSearch((await launch('codex', web)).argv), codex, label);
+    assert.deepEqual(denied(await launch('opencode', web, '2.2.5')), opencode, label);
+    process.env.OPENCODE_CONFIG_CONTENT = '{"model":"kept","agent":{"plan":{"permission":{"bash":"allow","*":"allow"}}}}';
+    process.env.OPENCODE_PERMISSION = '{"webfetch":"allow","read":{"*.env":"deny"}}';
+    const v1 = (await launch('opencode', web, '1.17.13')).env;
+    delete process.env.OPENCODE_CONFIG_CONTENT;
+    delete process.env.OPENCODE_PERMISSION;
+    const rules = opencode && Object.fromEntries(['task', ...opencode].map(tool => [tool === 'shell' ? 'bash' : tool, 'deny']));
+    assert.deepEqual(JSON.parse(v1.OPENCODE_PERMISSION), rules ? { read: { '*.env': 'deny' }, ...rules } : { webfetch: 'allow', read: { '*.env': 'deny' } }, `${label}: the user's own rules stay`);
+    assert.equal(v1.OPENCODE_CONFIG_CONTENT, JSON.stringify({ model: 'kept', agent: { plan: { permission: rules ? { '*': 'allow', ...rules } : { bash: 'allow', '*': 'allow' } } } }), `${label}: denials come last`);
+  }
+  fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-debate.config.v1' }));
+  process.env.DEBATE_WEB_LOOKUP = '0';
+  try {
+    assert.equal(codexSearch((await launch('codex', 'full')).argv), 'web_search=disabled', 'the environment overrides the config');
+    const brief = JSON.parse((await relayAgy('web-off', repo, { web: 'full' })).capture.stdin).message.content;
+    assert.match(brief, /^Web lookup is turned off\. Do not use web search .*\n\nReview "this"\nplan\.$/, 'agy keeps its search tool, so its brief forbids it');
+  }
+  finally { delete process.env.DEBATE_WEB_LOOKUP; delete process.env.FAKE_OC_VERSION; resetOpencodeMajor(); }
 });
 
 async function relayAgy(name, cwd, options = {}) {

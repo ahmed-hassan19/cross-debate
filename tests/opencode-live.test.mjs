@@ -54,6 +54,21 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   assert.equal(fs.existsSync(canaryMark), false, 'a plugin from the user config loaded into the isolated reviewer');
   assert.equal(git(['status', '--porcelain']), '');
   assert.equal(git(['rev-parse', 'HEAD']), head);
+
+  // The tools a real OpenCode offers the model, and a shell call it makes anyway.
+  const offered = async (name, web) => {
+    process.env.MOCK_PROVIDER_LOG = path.join(scratch, `${name}.jsonl`);
+    process.env.MOCK_PROVIDER_SHELL = `touch ${path.join(scratch, name)}`;
+    try {
+      await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'mock/reviewer' } }, brief: 'Review only.', cwd: repo, outDir: path.join(scratch, `out-${name}`), timeout: '3m', web });
+    } finally { delete process.env.MOCK_PROVIDER_LOG; delete process.env.MOCK_PROVIDER_SHELL; }
+    const requests = fs.readFileSync(path.join(scratch, `${name}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    return { tools: new Set(requests.flatMap(request => (request.tools ?? []).map(tool => tool.function.name))), ran: fs.existsSync(path.join(scratch, name)) };
+  };
+  const own = await offered('own-work', 'full');
+  assert.ok(own.tools.has('webfetch') && own.tools.has('shell') && own.ran, [...own.tools].join());
+  const pull = await offered('pull-request', 'search');
+  assert.ok(pull.tools.has('read') && !['webfetch', 'shell', 'write', 'edit'].some(tool => pull.tools.has(tool)) && !pull.ran, [...pull.tools].join());
 });
 
 test('OpenCode 2.x as a host: the generated plugin denies an unapproved push and blocks once on unreviewed changes', { skip, timeout: 300_000 }, async () => {

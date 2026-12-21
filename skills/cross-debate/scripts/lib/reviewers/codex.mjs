@@ -29,7 +29,7 @@ function recordEventLine(eventsPath, line) {
   }
 }
 
-export function buildCodexArgv({ model, effort, session, skipGitRepoCheck, finalPath }) {
+export function buildCodexArgv({ model, effort, session, skipGitRepoCheck, finalPath, web = 'off' }) {
   const argv = ['exec', '--ignore-user-config'];
   const resuming = Boolean(session);
   // Codex accepts shared exec options (-s) before `resume`; all `-c` overrides MUST follow `resume`.
@@ -39,6 +39,8 @@ export function buildCodexArgv({ model, effort, session, skipGitRepoCheck, final
   if (model) argv.push('-m', model);
   if (effort) argv.push('-c', `model_reasoning_effort=${effort}`);
   argv.push('-c', 'project_doc_max_bytes=0');
+  // Codex answers from a cached index by default; 'search' pins that, so a page is never requested from its own site.
+  if (web !== 'full') argv.push('-c', `web_search=${web === 'off' ? 'disabled' : 'cached'}`);
   if (skipGitRepoCheck) argv.push('--skip-git-repo-check');
   argv.push('-');
   return argv;
@@ -52,6 +54,7 @@ export async function runCodex({
   outDir,
   timeout = null,
   extraArgs = [],
+  web = 'off',
   env = process.env,
   inheritStderr = false,
 }) {
@@ -107,7 +110,7 @@ export async function runCodex({
       effort,
       subagentModel: null,
       subagentEffort: null,
-      webSearch: null,
+      webSearch: web,
       networkAccess: false,
       resumeLast: false,
       session,
@@ -164,7 +167,7 @@ export async function runCodex({
     return { exitCode, signal: null, stderrTail: result.stderrTail.join('\n'), result, seconds: Math.round((Date.now() - started) / 1000) };
   }
 
-  const argv = buildCodexArgv({ model, effort, session, skipGitRepoCheck, finalPath: run.finalPath });
+  const argv = buildCodexArgv({ model, effort, session, skipGitRepoCheck, finalPath: run.finalPath, web });
   let threadId = null;
   let stdoutBuf = '';
   const stdoutDecoder = new StringDecoder('utf8');

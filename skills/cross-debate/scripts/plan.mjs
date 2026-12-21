@@ -799,6 +799,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           outDir: initialEntry.staging || relayDir,
           timeout: run.timeout,
           extraArgs,
+          web: 'full',
           ...(codexHomeDir ? { codexHomeDir } : {}),
         };
       } catch (error) { initialEntry.launchError = error.message; }
@@ -834,7 +835,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
             slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief), ...(sessionReuseActive ? { resumedSession: false, diffBytes: 0 } : {}) });
             const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
             const codexHomeDir = codexHomeForSlot(candidate.implementer, slot.role, slot.stagingRoot);
-            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs, ...(codexHomeDir ? { codexHomeDir } : {}) };
+            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs, web: 'full', ...(codexHomeDir ? { codexHomeDir } : {}) };
           } catch (error) { entry.launchError = error.message; }
         }
         if (!entry.launchError) {
@@ -878,7 +879,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
             slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief), resumedSession: false, diffBytes: 0, sessionFallback: true });
             const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
             const codexHomeDir = codexHomeForSlot(candidate.implementer, slot.role, slot.stagingRoot);
-            freshEntry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: freshEntry.staging || freshRelayDir, timeout: run.timeout, extraArgs, ...(codexHomeDir ? { codexHomeDir } : {}) };
+            freshEntry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: freshEntry.staging || freshRelayDir, timeout: run.timeout, extraArgs, web: 'full', ...(codexHomeDir ? { codexHomeDir } : {}) };
             Object.assign(freshEntry, await runRelayAsync(freshEntry.options));
             freshEntry.resultAtExit = reportText(freshEntry.options.outDir);
           } catch (error) { freshEntry.launchError = error.message; }

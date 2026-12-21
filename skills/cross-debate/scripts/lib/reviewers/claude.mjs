@@ -14,7 +14,8 @@ import {
 } from '../runner.mjs';
 
 const EFFORT_SET = new Set(CLAUDE_EFFORT);
-const TOOL_SURFACE = ['Read', 'Glob', 'Grep'];
+const READ_TOOLS = ['Read', 'Glob', 'Grep'];
+const WEB_TOOLS = { off: [], search: ['WebSearch'], full: ['WebSearch', 'WebFetch'] };
 
 function eventSessionId(event) {
   return (
@@ -50,12 +51,13 @@ function handleEvent(event, state, run) {
   fs.writeFileSync(run.finalPath, state.finalMessage, 'utf8');
 }
 
-export function buildClaudeArgv({ model, effort, session, settingsPath }) {
+export function buildClaudeArgv({ model, effort, session, settingsPath, web = 'off' }) {
   const argv = [
     '-p',
     '--output-format', 'stream-json',
     '--verbose',
-    '--tools', TOOL_SURFACE.join(','),
+    '--tools', [...READ_TOOLS, ...WEB_TOOLS[web]].join(','),
+    ...(web === 'off' ? [] : ['--allowedTools', WEB_TOOLS[web].join(',')]), // plan mode asks before a search
     '--strict-mcp-config',
     '--disallowedTools', 'mcp__*',
     '--disable-slash-commands',
@@ -76,6 +78,7 @@ export async function runClaude({
   outDir,
   timeout = null,
   extraArgs = [],
+  web = 'off',
   env = process.env,
   inheritStderr = false,
 }) {
@@ -155,7 +158,7 @@ export async function runClaude({
       resumed: Boolean(session),
       resumeLast: false,
       permissionMode: state.permissionMode || 'plan',
-      toolSurface: TOOL_SURFACE,
+      toolSurface: [...READ_TOOLS, ...WEB_TOOLS[web]],
       shellSandbox: 'not-applicable',
       dangerouslySkipPermissions: false,
       claudeVersion,
@@ -205,7 +208,7 @@ export async function runClaude({
   }
   claudeVersion = probe.version || 'unknown';
 
-  const argv = buildClaudeArgv({ model, effort, session, settingsPath: run.settingsPath });
+  const argv = buildClaudeArgv({ model, effort, session, settingsPath: run.settingsPath, web });
   const stdoutDecoder = new StringDecoder('utf8');
   const scan = makeEventScanner((event) => handleEvent(event, state, run));
 
