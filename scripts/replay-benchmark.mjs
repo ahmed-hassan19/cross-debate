@@ -79,9 +79,35 @@ function describeSpec(spec) {
     name: spec.name || 'unnamed',
     envKeys: Object.keys(spec.env || {}).sort(),
     settings: spec.settings && Object.keys(spec.settings).length ? spec.settings : {},
+    ...(spec.config && Object.keys(spec.config).length ? { config: spec.config } : {}),
+    ...(spec.cliPath ? { cliPath: spec.cliPath } : {}),
     extraArgs: Array.isArray(spec.extraArgs) ? [...spec.extraArgs] : [],
     ...(spec.seat ? { seat: spec.seat } : {}),
   };
+}
+
+function prepareArmEnv({ workDir, homeDir, spec }) {
+  ensurePrivateDir(homeDir);
+  if (spec.settings && Object.keys(spec.settings).length) {
+    writePrivateJson(path.join(homeDir, 'settings.json'), spec.settings);
+  }
+  const extraEnv = {};
+  if ((spec.config && Object.keys(spec.config).length) || (spec.delegateConfig && Object.keys(spec.delegateConfig).length)) {
+    const xdgDir = path.join(workDir, 'xdg');
+    ensurePrivateDir(xdgDir);
+    if (spec.config && Object.keys(spec.config).length) {
+      const cfgDir = path.join(xdgDir, 'cross-debate');
+      ensurePrivateDir(cfgDir);
+      writePrivateJson(path.join(cfgDir, 'config.json'), spec.config);
+    }
+    if (spec.delegateConfig && Object.keys(spec.delegateConfig).length) {
+      const delDir = path.join(xdgDir, 'delegate-skills');
+      ensurePrivateDir(delDir);
+      writePrivateJson(path.join(delDir, 'config.json'), spec.delegateConfig);
+    }
+    extraEnv.XDG_CONFIG_HOME = xdgDir;
+  }
+  return { ...process.env, DEBATE_HOME: homeDir, ...extraEnv, ...(spec.env || {}) };
 }
 
 // ---------- stats helpers ----------
@@ -1081,17 +1107,15 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
   const homeDir = path.join(workDir, 'home');
   const checkoutDir = path.join(workDir, 'checkout');
   try {
-    ensurePrivateDir(homeDir);
-    if (spec.settings && Object.keys(spec.settings).length) {
-      writePrivateJson(path.join(homeDir, 'settings.json'), spec.settings);
-    }
+    const env = prepareArmEnv({ workDir, homeDir, spec });
+    const effectiveCli = spec.cliPath ? path.resolve(spec.cliPath) : cliPath;
     const { baseSha, prevTree } = checkoutCodeRound(suiteDir, item.fixtureId, item.round, checkoutDir);
     if (fs.existsSync(path.join(checkoutDir, 'expected.json'))) throw new Error('expected.json leaked into reviewer checkout');
     const expected = loadExpected(suiteDir, item.fixtureId);
     const incEnv = spec.env?.DEBATE_INCREMENTAL_CODE_REVIEW;
     const incEnabled = incEnv !== undefined && incEnv !== ''
       ? (incEnv === '1' || incEnv === 'true')
-      : spec.settings?.incrementalCodeReview === true;
+      : (spec.settings?.incrementalCodeReview === true || spec.config?.options?.incrementalCodeReview === true);
     const incArgs = [];
     if (incEnabled && item.round > 1 && prevTree) {
       const priorFindings = (expected.findings || []).filter(f => f.round < item.round);
@@ -1118,12 +1142,12 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
       writePrivateJson(priorPath, priorDoc);
       incArgs.push('--prev-tree', prevTree, '--prior-rounds', priorPath);
     }
-    const args = [cliPath, 'review', '--local', '--repo-dir', checkoutDir, '--base', baseSha, '--out-dir', trialOut, '--timeout', timeout, ...incArgs, ...(spec.extraArgs || [])];
+    const args = [effectiveCli, 'review', '--local', '--repo-dir', checkoutDir, '--base', baseSha, '--out-dir', trialOut, '--timeout', timeout, ...incArgs, ...(spec.extraArgs || [])];
     const started = Date.now();
     const proc = spawnSync(process.execPath, args, {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, DEBATE_HOME: homeDir, ...(spec.env || {}) },
+      env,
     });
     const elapsedSec = round2((Date.now() - started) / 1000);
     const runLog = readJsonIfExists(path.join(trialOut, 'run.json'));
@@ -1240,10 +1264,8 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
   const homeDir = path.join(trialOut, 'debate-home');
   const checkoutDir = path.join(workDir, 'checkout');
   try {
-    ensurePrivateDir(homeDir);
-    if (spec.settings && Object.keys(spec.settings).length) {
-      writePrivateJson(path.join(homeDir, 'settings.json'), spec.settings);
-    }
+    const env = prepareArmEnv({ workDir, homeDir, spec });
+    const effectiveCli = spec.cliPath ? path.resolve(spec.cliPath) : cliPath;
     const fixture = loadFixtureDoc(suiteDir, item.fixtureId);
     const roundInfo = fixture.rounds.find(r => r.round === item.round);
     const cwd = checkoutPlanRepo(suiteDir, item.fixtureId, checkoutDir) || (ensurePrivateDir(checkoutDir), checkoutDir);
@@ -1255,15 +1277,15 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
     let args;
     if (item.round > 1 && Array.isArray(roundInfo.priorRounds) && roundInfo.priorRounds.length > 0) {
       const seededRunId = seedPriorPlanRun({ homeDir, seat, session, cwd, planFile, timeout, priorRounds: roundInfo.priorRounds });
-      args = [cliPath, 'plan', 'review', '--run', seededRunId, '--plan', planFile, ...(spec.extraArgs || [])];
+      args = [effectiveCli, 'plan', 'review', '--run', seededRunId, '--plan', planFile, ...(spec.extraArgs || [])];
     } else {
-      args = [cliPath, 'plan', 'review', '--new', '--seat', seat, '--session', session, '--cwd', cwd, '--plan', planFile, '--timeout', timeout, ...(spec.extraArgs || [])];
+      args = [effectiveCli, 'plan', 'review', '--new', '--seat', seat, '--session', session, '--cwd', cwd, '--plan', planFile, '--timeout', timeout, ...(spec.extraArgs || [])];
     }
     const started = Date.now();
     const proc = spawnSync(process.execPath, args, {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, DEBATE_HOME: homeDir, ...(spec.env || {}) },
+      env,
     });
     const elapsedSec = round2((Date.now() - started) / 1000);
     let doc = null;
@@ -1326,10 +1348,8 @@ function runChainedPlanTrajectory({ suiteDir, item, spec, trialOut, timeout, cli
   const checkoutDir = path.join(workDir, 'checkout');
   const rows = [];
   try {
-    ensurePrivateDir(homeDir);
-    if (spec.settings && Object.keys(spec.settings).length) {
-      writePrivateJson(path.join(homeDir, 'settings.json'), spec.settings);
-    }
+    const env = prepareArmEnv({ workDir, homeDir, spec });
+    const effectiveCli = spec.cliPath ? path.resolve(spec.cliPath) : cliPath;
     const fixture = loadFixtureDoc(suiteDir, item.fixtureId);
     const allowedRounds = Array.isArray(item.rounds) ? new Set(item.rounds) : null;
     const sortedRounds = [...fixture.rounds]
@@ -1341,7 +1361,6 @@ function runChainedPlanTrajectory({ suiteDir, item, spec, trialOut, timeout, cli
     const seat = spec.seat || fixture.seat || 'claude';
     const armSlug = String(spec.name || 'arm').replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '') || 'arm';
     const session = `replay-chain-${item.fixtureId}-rep${item.repeat}-${armSlug}`.slice(0, 128);
-    const env = { ...process.env, DEBATE_HOME: homeDir, ...(spec.env || {}) };
     let runId = null;
 
     const pushSkipped = (fromIdx, reason) => {
@@ -1364,8 +1383,8 @@ function runChainedPlanTrajectory({ suiteDir, item, spec, trialOut, timeout, cli
       const planFile = assertInside(workDir, path.join(workDir, `plan-r${roundInfo.round}.md`));
       writePrivateFile(planFile, planText);
       const args = i === 0
-        ? [cliPath, 'plan', 'review', '--new', '--seat', seat, '--session', session, '--cwd', cwd, '--plan', planFile, '--timeout', timeout, ...(spec.extraArgs || [])]
-        : [cliPath, 'plan', 'review', '--run', runId, '--plan', planFile, ...(spec.extraArgs || [])];
+        ? [effectiveCli, 'plan', 'review', '--new', '--seat', seat, '--session', session, '--cwd', cwd, '--plan', planFile, '--timeout', timeout, ...(spec.extraArgs || [])]
+        : [effectiveCli, 'plan', 'review', '--run', runId, '--plan', planFile, ...(spec.extraArgs || [])];
       const started = Date.now();
       const proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env });
       const elapsedSec = round2((Date.now() - started) / 1000);
@@ -1406,7 +1425,7 @@ function runChainedPlanTrajectory({ suiteDir, item, spec, trialOut, timeout, cli
       const planChanged = planText.replace(/\r\n/g, '\n').trim() !== nextPlanText.replace(/\r\n/g, '\n').trim();
       writePrivateJson(verdictFile, synthesizeChainVerdict(doc, { planChanged }));
       const vProc = spawnSync(process.execPath, [
-        cliPath, 'plan', 'verdict', '--run', runId, '--round', String(roundInfo.round),
+        effectiveCli, 'plan', 'verdict', '--run', runId, '--round', String(roundInfo.round),
         '--verdicts', verdictFile, '--plan', nextPlanFile,
       ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env });
       let vDoc = null;
@@ -1504,7 +1523,7 @@ function main(argv) {
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
     booleans: ['alternate', 'chainPlanRounds', 'dryRun', 'help'],
-    values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'repeats', 'minRound', 'maxRound', 'only', 'kind', 'timeout'],
+    values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'baselineCli', 'variantCli', 'repeats', 'minRound', 'maxRound', 'only', 'kind', 'timeout'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
 
@@ -1540,11 +1559,15 @@ function main(argv) {
   }
   if (cmd === 'run') {
     if (!flags.suite || !flags.out || !flags.variant) throw new Error('run requires --suite <dir> --out <dir> --variant <json|file>');
+    const baselineSpec = loadSpec(flags.baseline);
+    const variantSpec = loadSpec(flags.variant);
+    if (flags.baselineCli) baselineSpec.cliPath = path.resolve(flags.baselineCli);
+    if (flags.variantCli) variantSpec.cliPath = path.resolve(flags.variantCli);
     const res = runReplay({
       suiteDir: path.resolve(flags.suite),
       outDir: path.resolve(flags.out),
-      baselineSpec: loadSpec(flags.baseline),
-      variantSpec: loadSpec(flags.variant),
+      baselineSpec,
+      variantSpec,
       repeats: flags.repeats !== undefined ? Number(flags.repeats) : 1,
       minRound: flags.minRound !== undefined ? Number(flags.minRound) : 1,
       maxRound: flags.maxRound !== undefined ? Number(flags.maxRound) : Infinity,
