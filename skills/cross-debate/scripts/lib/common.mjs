@@ -15,6 +15,7 @@ import {
   globalConfigPath, loadGlobalConfig, validateFallbackLanes, validateFallbackByCli,
 } from './config.mjs';
 import { runCodex } from './reviewers/codex.mjs';
+import { runClaude } from './reviewers/claude.mjs';
 
 export { CLI_REGISTRY as IMPLEMENTER_BY_KEY, CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes, validateFallbackByCli };
 
@@ -1248,6 +1249,19 @@ export async function runRelayAsync(options) {
     } finally {
       iso.cleanup();
     }
+  }
+  if (options.implementer === 'claude' && !hasRelayOverride('claude')) {
+    return await runClaude({
+      dials: options.dials,
+      briefPath: options.briefPath,
+      brief: options.brief,
+      cwd: options.cwd,
+      outDir: options.outDir,
+      timeout: options.timeout,
+      extraArgs: options.extraArgs,
+      env: childEnv(options.env),
+      inheritStderr: Boolean(options.inheritStderr),
+    });
   }
   const started = Date.now();
   return new Promise((resolve, reject) => {
