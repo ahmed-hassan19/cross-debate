@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
-  HOST_LABELS as labels, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes,
+  HOST_LABELS as labels, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
   hookEntries, mergeHooks, opencodePlugin, chooseReviewers, reviewerReadiness,
 } from '../skills/cross-debate/scripts/setup.mjs';
 import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-debate/scripts/lib/common.mjs';
@@ -93,7 +93,7 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
   add(target, 'copy', SKILL_DIR);
   add(globalConfigPath(), 'text', json(config));
   for (const host of hosts) {
-    const catalog = path.join(homes[host], 'skills', 'cross-debate');
+    const catalog = hostSkillDir(host);
     if (slot(catalog) !== slot(target)) add(catalog, 'link', target);
     const cli = path.join(catalog, 'scripts', 'debate.mjs');
     const entries = hookEntries(host, cli);
@@ -263,7 +263,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       'Restart your agent to load cross-debate.',
       ...(hosts.includes('codex') ? [trusted ? 'Codex hooks trusted.' : 'In Codex, run /hooks and trust the cross-debate hooks.'] : []),
       'Verify from your project directory:',
-      ...hosts.map(host => `node ${shellQuote(path.join(homes[host], 'skills', 'cross-debate', 'scripts', 'debate.mjs'))} setup doctor --agent ${host} --cwd ${shellQuote(cwd)}`),
+      ...hosts.map(host => `node ${shellQuote(path.join(hostSkillDir(host), 'scripts', 'debate.mjs'))} setup doctor --agent ${host} --cwd ${shellQuote(cwd)}`),
       ...(effective && automaticHosts.length ? [`In ${automaticHosts.map(host => labels[host]).join(' and ')}, enter plan mode and describe your task. Plan and code reviews run automatically.`] : []),
       ...optOut,
       'First review prompt: Use cross-debate to review a plan for adding a small regression test in this project.',
@@ -298,7 +298,7 @@ Other commands:
   scope enable                Re-enable automatic reviews in this Git project
   scope disable               Opt this Git project and linked worktrees out
   scope status                Check automatic review status
-  setup doctor --agent codex  Check one host (or claude, cursor, opencode)
+  setup doctor --agent codex  Check one host (or claude, cursor, opencode, agy)
   review <PR URL> --dry-run    Run models without posting the PR review
 
 Run installation in your own terminal. Node 22+ is required.`);

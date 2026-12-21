@@ -62,6 +62,7 @@ baselines before removing the alias with active state. Never bind an unrelated c
 | Codex | Yes, trusted hooks | Yes, trusted hooks | Yes | Yes |
 | OpenCode 2.2.1+ | Yes | Yes | Yes | Yes |
 | OpenCode 1.x and older 2.x | Yes | No | CLI only | Yes |
+| Antigravity (`agy`) | Yes, experimental | Yes, experimental | Yes | Yes |
 | Cursor | Yes, experimental | No | CLI only | Yes |
 
 ## Lost originating session
@@ -141,7 +142,7 @@ Drift invalidates permanently, a new prompt prunes earlier generations, and reis
 acknowledgements. Snapshot read errors grant no exception. Session generation is re-read under the ledger
 lock; this is not a transaction across session files or protection against external filesystem races.
 Baselines, runs, receipts and publication approvals remain untouched. Every seat supports the CLI;
-automatic passage applies only to hosts with a Stop gate (Claude, Codex and OpenCode 2.2.1+). Older hooks ignore this optional ledger field.
+automatic passage applies only to hosts with a Stop gate (Claude, Codex, OpenCode 2.2.1+ and Antigravity). Older hooks ignore this optional ledger field.
 
 ## Dirty artifacts
 
@@ -153,7 +154,7 @@ Untracked-file fingerprints use size and floored mtime as a cheap change detecto
 
 ## Hooks and verification
 
-All four adapters supply their validated native caller identity for shell commit/amend checks. With the
+Every adapter supplies their validated native caller identity for shell commit/amend checks. With the
 Git gate enabled and a resolved active candidate, only its effective native owner can commit or amend.
 When bound, the native alias is the Git identity; original IDs remain valid for lifecycle/recovery commands.
 A denial names caller and workflow owner, supplies an exact binding command on the originating host when
@@ -176,9 +177,11 @@ or a separate worktree. This remains true after an active owner closes its run.
 
 The code Stop gate recognizes a promotion turn without a ledger write. A clean HEAD passes when it carries a passed/waived receipt by commit or by tree from the ledger of any worktree of the repository, or when every commit in `<session baseline>..HEAD` that is not on a remote-tracking ref is receipted (by commit or tree) or is a merge commit; published commits never appear in that list, so a pull, fast-forward, squash merge, or checkout of a published branch passes. Merge commits are trusted structurally: manual conflict edits inside one are not reviewed. A rebase that produced new trees still blocks, with a hint to register the promoted HEAD through `baseline --base "<HEAD>" --reason "promotion: ..."`; receipts match by commit or tree and ignore the base. Stop skips promotion checks when the checkout matches its baseline. For a moved HEAD, it checks worktree registrations and reads the ledgers of the current repository. It repeats the check on each Stop until `baseline` records the promotion. Codex skips new or changed hook definitions until trusted; the installer trusts its own through the Codex app-server and `setup doctor` reports their trust, with `/hooks` as the fallback. Headless runs are not proof of interactive TUI behavior.
 
-Codex and OpenCode plan-mode Stop passes when the final message has no `<proposed_plan>`; the hook cannot verify a plan that was not emitted in that form.
+Codex, OpenCode and Antigravity plan-mode Stop passes when the final message has no `<proposed_plan>`; the hook cannot verify a plan that was not emitted in that form.
 
 On OpenCode the plan and code gates run when a session goes idle. A blocked session continues once per user prompt with the gate's reason as a message; if it goes idle again without fixing the problem, it stops. Turns the user stopped, failed turns, sessions waiting for a subagent, and subagent sessions are not gated. Headless `opencode run` sessions are gated like interactive ones. The gates check the session's own directory, so edits made after changing into another worktree are not seen at idle; the Git gate still follows the shell into that worktree.
+
+On Antigravity the hooks fire on `agy`'s Stop event, with the same limit of one continuation per user prompt. Failed or cancelled turns, turns waiting for a subagent, and subagent conversations are not gated. Other background commands do not hold the gates back. `agy` does not report plan mode to hooks, so a prompt counts as plan mode when it starts with `/plan`, which `--mode plan` adds by itself. If you enter plan mode another way and the prompt lacks that prefix, the plan gate does not run and the session gets the code reminder. The final message and the start of a new prompt are read from the conversation transcript; if it cannot be read, no reminder is sent and the plan gate passes, while the code gate still runs.
 
 Read-only violations reject output; absent or null tripwire reports remain accepted with a warning, except Codex coverage is recorded as `sandbox` when no explicit tripwire result exists. Code reviewers are launched by the `review` backend.
 
@@ -204,6 +207,8 @@ would refuse. On 1.x, where `--standalone` isolation is unavailable, doctor warn
 ### Antigravity reviewers
 
 An `agy` reviewer may read files. Deny rules block edits, commands, URLs and MCP tools, for its subagents too.
+`agy` 1.6.1 has no rule that blocks its web search or image generation, so a reviewer can still send text from the
+repository in a search query.
 It keeps its own config and conversations in `agy-home` under `DEBATE_HOME`, so your `~/.gemini` hooks, MCP servers,
 skills and `GEMINI.md` do not load. Your Antigravity sign-in still applies on macOS, where it lives in the
 keychain; Linux is untested. Later plan rounds resume the reviewer's
@@ -229,11 +234,12 @@ The offline suite exercises every host adapter, lifecycle gates, scope transitio
 | Codex | SessionStart, UserPromptSubmit, PreToolUse (Bash), Stop | final `proposed_plan` at Stop | yes | yes |
 | Cursor (experimental) | beforeShellExecution | manual use only | no | yes |
 | OpenCode 2.2.1+ | a generated plugin: the `prompt`, `context` and `experimental.idle` session hooks; the tool hook names the session and the shell's `create.before` hook gates the directory the command runs in | final `proposed_plan` at idle, for the `plan` agent | yes | yes |
+| Antigravity `agy` (experimental) | SessionStart, PreInvocation, PreToolUse (`run_command`), Stop | final `proposed_plan` at Stop, for `/plan` prompts | yes | yes |
 | OpenCode 1.x and 2.x builds without session hooks | the same plugin on 2.x; `tool.execute.before` on 1.x | manual use only | no | yes |
 
-`setup hooks --agent <host>` prints the exact entries; `setup doctor` reports which are installed. The OpenCode plugin uses the 2.x plugin API (`shell` tool) unless `opencode --version` reports 1.x, which gets the 1.x API (`bash` tool); doctor warns when the installed plugin's API does not match the installed OpenCode, because OpenCode then never loads the gate. It also warns when the plugin predates the plan and code gates, or when the installed OpenCode is older than 2.2.1. Every hook runs `debate.mjs hook <host> <event>`, exits 0 on internal errors (fail open), and passes unmapped events through. Claude reminds only in plan mode or while it owns an active candidate; Codex and OpenCode receive a plan or code instruction on every prompt.
+`setup hooks --agent <host>` prints the exact entries; `setup doctor` reports which are installed. The OpenCode plugin uses the 2.x plugin API (`shell` tool) unless `opencode --version` reports 1.x, which gets the 1.x API (`bash` tool); doctor warns when the installed plugin's API does not match the installed OpenCode, because OpenCode then never loads the gate. It also warns when the plugin predates the plan and code gates, or when the installed OpenCode is older than 2.2.1. Every hook runs `debate.mjs hook <host> <event>`, exits 0 on internal errors (fail open), and passes unmapped events through. Claude reminds only in plan mode or while it owns an active candidate; Codex, OpenCode and Antigravity receive a plan or code instruction on every prompt. Antigravity reads the shared `~/.agents/skills` directory, so the installer adds its hooks but no skill link.
 
-On OpenCode 2.2.1+, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, or in opted-out repositories. There, invoke the plan and code workflows yourself with `--seat cursor` or `--seat opencode`, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `baseline`, `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
+On OpenCode 2.2.1+ and Antigravity, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, or in opted-out repositories. There, invoke the plan and code workflows yourself with `--seat cursor` or `--seat opencode`, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `baseline`, `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
 
 ## Removal
 
@@ -246,6 +252,7 @@ Then close your agent sessions and remove the following entries in your editor. 
 | `~/.claude/settings.json` | Hook commands ending in `debate.mjs" hook claude <event>`, and `permissions.allow` entries for this skill's `scripts/debate.mjs` |
 | `~/.codex/hooks.json` | Hook commands ending in `debate.mjs" hook codex <event>` |
 | `~/.cursor/hooks.json` | Hook commands ending in `debate.mjs" hook cursor <event>` |
+| `~/.gemini/config/hooks.json` | The `cross-debate` entry |
 | `~/.config/opencode/plugins/debate.js` | This generated file, after checking its `Generated by` header points to this skill |
 | Each host's `skills/cross-debate` registration | The skill directory or symlink; remove a symlink itself, not its source checkout |
 | `~/.agents/skills/cross-debate` | The copied skill, after removing hooks and other registrations |

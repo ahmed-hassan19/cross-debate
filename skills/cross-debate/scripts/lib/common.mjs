@@ -22,7 +22,7 @@ export const STATS_SCHEMA = 'debate.stats.v1';
 export const LEDGER_SCHEMA = 'debate.ledger.v1';
 export const SESSION_SCHEMA = 'debate.session.v1';
 export const REVIEW_SCHEMA = 'debate-plan.review.v1';
-export const SEATS = ['claude', 'codex', 'cursor', 'opencode'];
+export const SEATS = ['claude', 'codex', 'cursor', 'opencode', 'agy'];
 export const MAX_ROUNDS = 3;
 export const RECEIPT_TTL_MS = 24 * 3600 * 1000;
 export const LOCK_STALE_MS = 60_000;
@@ -1753,6 +1753,35 @@ export function planPathFromTranscript(transcriptPath) {
     if (fallback.length) return fallback[fallback.length - 1][1];
     return null;
   } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+/**
+ * The latest user prompt, the last answer to it and whether a subagent it started has yet to report, read backwards from the tail of an
+ * Antigravity transcript (JSON lines). `prompt` identifies the prompt, or is null when the tail holds none: a prompt sent
+ * just now is always at the end.
+ */
+export function agyTurnFromTranscript(transcriptPath) {
+  const turn = { prompt: null, lastMessage: null, delegated: false };
+  const reported = new Set();
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const { size } = fs.fstatSync(fd);
+    const want = Math.min(size, 8 * 1024 * 1024);
+    const buf = Buffer.alloc(want);
+    fs.readSync(fd, buf, 0, want, size - want);
+    for (const line of buf.toString('utf8').split('\n').reverse()) {
+      let step;
+      try { step = JSON.parse(line); } catch { continue; } // blank, or cut off by the tail
+      if (step?.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT') { turn.prompt = `${step.step_index}@${step.created_at}`; break; }
+      if (typeof step?.content !== 'string') continue;
+      if (step.type === 'PLANNER_RESPONSE' && step.content.trim()) turn.lastMessage ??= step.content;
+      else if (step.type === 'SYSTEM_MESSAGE') for (const [, sender] of step.content.matchAll(/ sender=(\S+)/g)) reported.add(sender);
+      else if (step.type === 'GENERIC' && step.content.includes('Created the following subagent')) {
+        for (const [, id] of step.content.matchAll(/"conversationId": "([^"]+)"/g)) if (!reported.has(id)) turn.delegated = true;
+      }
+    }
+  } catch { /* a missing or unreadable transcript names no prompt */ } finally { if (fd !== undefined) fs.closeSync(fd); }
+  return turn;
 }
 /** Exactly one top-level <proposed_plan> block outside fences; returns { body } or { error }. */
 export function extractProposedPlan(message) {

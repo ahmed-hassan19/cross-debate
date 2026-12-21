@@ -138,6 +138,7 @@ fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({
   stdin: fs.readFileSync(0, 'utf8'),
   settings: JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8')),
   child: process.env.DEBATE_CHILD ?? null,
+  hostSession: Object.keys(process.env).filter(name => name.startsWith('ANTIGRAVITY_')),
 }));
 if (process.env.FAKE_AGY_RESULT) {
   const result = JSON.parse(process.env.FAKE_AGY_RESULT);
@@ -372,7 +373,8 @@ async function relayAgy(name, cwd, options = {}) {
 }
 
 test('Antigravity golden: stream-json brief, deny rules, own config directory, and usage summed from this run\'s steps', async () => {
-  const { run, outDir, capture } = await relayAgy('fresh', makeRepo('agy-repo'), { dials: { model: 'gemini-4-carbon', effort: 'high' } });
+  const { run, outDir, capture } = await relayAgy('fresh', makeRepo('agy-repo'), { dials: { model: 'gemini-4-carbon', effort: 'high' }, env: { ANTIGRAVITY_CONVERSATION_ID: 'host-session' } });
+  assert.deepEqual(capture.hostSession, [], 'a reviewer launched from an Antigravity host must not join its session');
   assert.equal(run.exitCode, 0, run.stderrTail);
   assert.deepEqual(capture.argv, [
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',

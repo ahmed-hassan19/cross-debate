@@ -226,13 +226,13 @@ test('custom prompts name each role, give tier advice, and recommend no OpenCode
   assert.deepEqual(json(config).challenger, { cli: 'opencode', model: 'provider/model' });
 });
 
-test('Antigravity is offered as a reviewer but not as a host, and only fills in when fewer than two others are installed', async () => {
+test('Antigravity installs as an experimental host without a second skill link, and as a reviewer only fills in when fewer than two others are installed', async () => {
   write(path.join(home, 'bin/agy'), '#!/bin/sh\nprintf "gemini-x-low\\tX (Low)\\ngemini-x-high\\tX (High)\\ngemini-y\\tY\\n"\n');
   fs.chmodSync(path.join(home, 'bin/agy'), 0o755);
   let hosts, clis, efforts;
   const wizard = choice => ({
     intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, confirm: async () => true, cancel() {},
-    multiselect: async ({ options }) => { hosts = options.map(option => option.value); return ['claude']; },
+    multiselect: async ({ options }) => { hosts = options.map(option => option.label); return ['agy']; },
     select: async ({ message, options }) => {
       if (message.includes('which CLI')) { clis = options; return 'agy'; }
       if (message.endsWith('reviewer model')) return 'gemini-x';
@@ -245,7 +245,9 @@ test('Antigravity is offered as a reviewer but not as a host, and only fills in 
   assert.deepEqual(proposeDefaultConfig(['claude', 'codex', 'agy']).config.challenger, { cli: 'codex' });
   assert.deepEqual(proposeDefaultConfig(['claude', 'agy']).config.challenger, { cli: 'agy' });
   assert.equal(await install(wizard('custom'), home), 0);
-  assert.ok(!hosts.includes('agy'));
+  assert.ok(hosts.includes('Antigravity (experimental)'));
+  assert.match(json(path.join(home, '.gemini/config/hooks.json'))['cross-debate'].Stop[0].command, /\.agents\/skills\/cross-debate\/scripts\/debate\.mjs" hook agy Stop$/);
+  assert.equal(fs.existsSync(path.join(home, '.gemini/config/skills')), false);
   assert.deepEqual(clis.map(option => option.label), ['Claude Code', 'Codex', 'Antigravity']);
   assert.deepEqual(json(config).lead, { cli: 'agy', model: 'gemini-x', effort: 'high' });
   assert.deepEqual(json(config).challenger, { cli: 'agy', model: 'gemini-y' });
@@ -293,7 +295,7 @@ test('custom code reviewers can differ from plan reviewers and preserve existing
   assert.deepEqual(saved.options, { reviewContextIndex: false });
 });
 
-for (const host of ['claude', 'codex', 'cursor', 'opencode']) test(`${host} wizard explains scope and usage before Apply and provides a runnable handoff`, async () => {
+for (const host of ['claude', 'codex', 'cursor', 'opencode', 'agy']) test(`${host} wizard explains scope and usage before Apply and provides a runnable handoff`, async () => {
   assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
   const notes = [];
   const ui = {
@@ -314,7 +316,7 @@ for (const host of ['claude', 'codex', 'cursor', 'opencode']) test(`${host} wiza
   if (host === 'codex') assert.match(next, /In Codex, run \/hooks and trust the cross-debate hooks/, 'the stub codex has no app-server, so trust falls back');
   if (host === 'cursor') assert.match(next, /Cursor \(experimental\): request reviews explicitly; hooks gate Git only\./);
   else assert.match(next, /enter plan mode and describe your task\. Plan and code reviews run automatically/);
-  const hostHome = host === 'opencode' ? path.join(home, '.config/opencode') : path.join(home, `.${host}`);
+  const hostHome = host === 'opencode' ? path.join(home, '.config/opencode') : path.join(home, host === 'agy' ? '.agents' : `.${host}`);
   const installed = path.join(hostHome, 'skills/cross-debate/scripts/debate.mjs');
   assert.ok(next.includes(`node ${shellQuote(installed)} setup doctor --agent ${host}`));
   const result = spawnSync(process.execPath, [installed, 'setup', 'doctor', '--agent', host, '--cwd', home], { encoding: 'utf8' });
