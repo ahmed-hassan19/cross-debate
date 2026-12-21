@@ -13,7 +13,7 @@ import {
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
   parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached,
   addUsage, emptyUsage, planLaneNames, relocateResultPaths,
-  repoIdentity, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
+  repoIdentity, headSha, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings,
 } from './lib/common.mjs';
 import {
@@ -52,7 +52,7 @@ Environment: DEBATE_HOME (default ~/.local/share/debate). --help never launches 
 export function newPlanRun({ seat, sessionId, cwd, sourcePath, origin, timeout }) {
   const now = nowIso();
   return {
-    schema: RUN_SCHEMA, kind: 'plan', runId: crypto.randomUUID(), seat, sessionId, sessionKey: sessionKey(seat, sessionId), cwd,
+    schema: RUN_SCHEMA, kind: 'plan', runId: crypto.randomUUID(), seat, sessionId, sessionKey: sessionKey(seat, sessionId), cwd, repoHead: null,
     createdAt: now, updatedAt: now, finishedAt: null, status: 'new', stopReason: null, outcome: null, retryUsed: false,
     timeout, rounds: [], warnings: [], preflight: null, judgeRetryUsed: false,
     plan: { sourcePath, origin, firstFinishedAt: null, receipt: null, finalBody: null },
@@ -859,6 +859,14 @@ async function reviewCommand(flags) {
     return 0;
   }
   if (!flags.retry && !flags.resume) startRound(home, run.runId, planBody, inputSource);
+  // Record the commit each Round 1 attempt reads, after preflight passes, so the accepted review's commit wins. Look it
+  // up before startAttempt marks the attempt running: a lookup that throws must not leave a running attempt with no
+  // worker. A checkout that cannot be read keeps the previous value, since that attempt cannot produce a review.
+  if (currentRound(loadRun(home, run.runId))?.round === 1) {
+    let head;
+    try { head = headSha(run.cwd); } catch { head = undefined; }
+    if (head !== undefined) updateRun(home, run.runId, (r) => { r.repoHead = head; return r; });
+  }
   const started = startAttempt(home, run.runId, preflight.reviewers, { retry: flags.retry === true, resume: flags.resume ? flags : null });
   const round = currentRound(started);
   const attempt = currentAttempt(round);

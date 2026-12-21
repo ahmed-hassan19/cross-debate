@@ -7,20 +7,33 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { debateHome, isMainModule, parseArgs, CLI, RUN_SCHEMA, nowIso, sessionKey } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { debateHome, isMainModule, parseArgs, CLI, RUN_SCHEMA, nowIso, sessionKey, writeJson } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { AGENT_CONFIG, quarantineInstructions } from '../skills/cross-debate/scripts/review.mjs';
 
-const HELP = `Usage: node scripts/replay-benchmark.mjs <freeze|analyze|run> [options]
+const HELP = `Usage: node scripts/replay-benchmark.mjs <freeze|analyze|run|rescore> [options]
 
 Subcommands:
   freeze   --manifest <json> --out <dir> [--home <debate-home>]
            Freeze historical code and plan runs into offline git bundles, plan snapshots,
            expected defect files (kept outside checkouts), and baseline metrics.
+           A plan fixture is frozen at the commit its run reviewed: the manifest entry's
+           repoCommit, else the run's recorded repoHead, else the run checkout's HEAD reflog
+           at the run's start. Freezing fails when none of these resolves.
   analyze  --suite <dir> [--results <file>] [--format json|markdown]
            Report code and plan baseline (or baseline vs variant replay) metrics separately.
   run      --suite <dir> --out <dir> --variant <json|file> [--baseline <json|file>]
-           [--repeats 1] [--min-round 1] [--alternate] [--only <id,...>] [--kind code|plan] [--timeout 30m] [--dry-run]
+           [--repeats 1] [--min-round 1] [--max-round <n>] [--alternate] [--only <id,...>] [--kind code|plan] [--timeout 30m] [--dry-run]
            Run paired baseline vs variant replays on identical frozen inputs.
+  rescore  --suite <dir> --results <file> [--out <file>] [--format json|markdown]
+           Re-score saved trials against the suite's current expected blockers without rerunning
+           reviewers. Writes <results dir>/results.rescored.json unless --out is given.
+
+Known blockers are matched by the keyword groups in fixtures/<id>/blocker-keywords.json
+({"R1:F2": [["secret", "credential"], ["advisory"]]}): a finding matches when every group has
+a phrase in its text, which is the claim for code findings and the where and claim fields for
+plan findings. Blockers without keywords fall back to a weaker rule, and the comparison counts
+the trials scored that way: for code, same file, within 40 lines, and at least two shared claim
+words; for plans, at least two shared claim words or a claim word overlap (Jaccard) of 0.35.
 `;
 
 const FIXTURE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -447,6 +460,30 @@ function freezeCodeFixture({ home, outDir, entry }) {
   return fixtureDoc;
 }
 
+/**
+ * The commit a historical plan run reviewed: the manifest's repoCommit, the run's recorded repoHead, or the
+ * run checkout's HEAD reflog at the run's start. Never the repository's current HEAD, which may already
+ * contain the planned work.
+ */
+function resolvePlanReviewedCommit(entry, run, repoPath) {
+  const verify = (sha, source) => {
+    // A symbolic revision such as HEAD or a branch name would resolve to the current tip, not the reviewed commit.
+    if (!/^[0-9a-f]{7,64}$/i.test(sha)) throw new Error(`plan fixture ${entry.id}: ${source} commit ${sha} must be a hexadecimal commit ID`);
+    const r = spawnSync('git', ['-C', repoPath, 'rev-parse', '--verify', '-q', `${sha}^{commit}`], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`plan fixture ${entry.id}: ${source} commit ${sha} is not in ${repoPath}`);
+    return { commit: r.stdout.trim(), source };
+  };
+  if (entry.repoCommit) return verify(entry.repoCommit, 'manifest');
+  if (run.repoHead) return verify(run.repoHead, 'run');
+  if (run.cwd && run.createdAt && isGitRepo(run.cwd)) {
+    // Without -q, Git warns (in the user's language) when the reflog does not reach back to the date and
+    // answers with its oldest entry, so any diagnostic rejects the answer.
+    const r = spawnSync('git', ['-C', run.cwd, 'rev-parse', '--verify', `HEAD@{${run.createdAt}}`], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' } });
+    if (r.status === 0 && !r.stderr.trim()) return verify(r.stdout.trim(), 'reflog');
+  }
+  throw new Error(`cannot determine the commit plan run ${entry.runId} reviewed; set repoCommit for ${entry.id} in the manifest`);
+}
+
 function freezePlanFixture({ home, outDir, entry }) {
   const id = validateFixtureId(entry.id);
   const runDirPath = path.join(home, 'runs', entry.runId);
@@ -459,14 +496,25 @@ function freezePlanFixture({ home, outDir, entry }) {
   ensurePrivateDir(fixDir);
 
   let bundleRel = null;
+  let reviewed = null;
   const repoPath = entry.repoPath || (run.cwd && fs.existsSync(run.cwd) ? run.cwd : null);
   if (entry.repoPath && !isGitRepo(entry.repoPath)) {
     throw new Error(`declared repoPath for plan fixture ${id} is not a Git repository: ${entry.repoPath}`);
   }
-  if (repoPath && isGitRepo(repoPath)) {
-    const head = execFileSync('git', ['-C', repoPath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  // A run that recorded repoHead: null reviewed outside Git, even if its directory became a repository later; only a
+  // manifest repoCommit overrides that. An older run whose checkout is gone has unknown provenance.
+  const isKnownOutsideGit = Object.hasOwn(run, 'repoHead') && run.repoHead === null && !entry.repoCommit;
+  const hasRepo = !isKnownOutsideGit && Boolean(repoPath && isGitRepo(repoPath));
+  if (!hasRepo && (entry.repoCommit || run.repoHead)) {
+    throw new Error(`plan fixture ${id} records commit ${entry.repoCommit || run.repoHead} but no Git repository is available to freeze it from; set repoPath in the manifest`);
+  }
+  if (!hasRepo && !isKnownOutsideGit && run.cwd && !fs.existsSync(run.cwd)) {
+    throw new Error(`plan fixture ${id}: the run's checkout ${run.cwd} no longer exists; set repoPath and repoCommit in the manifest`);
+  }
+  if (hasRepo) {
+    reviewed = resolvePlanReviewedCommit(entry, run, repoPath);
     bundleRel = path.posix.join('snapshots', `${id}.bundle`);
-    createOfflineBundle(repoPath, { [`refs/fixtures/${id}/repo-head`]: head }, assertInside(outDir, path.join(outDir, bundleRel)));
+    createOfflineBundle(repoPath, { [`refs/fixtures/${id}/repo-head`]: reviewed.commit }, assertInside(outDir, path.join(outDir, bundleRel)));
   }
 
   const frozenRounds = [];
@@ -568,7 +616,7 @@ function freezePlanFixture({ home, outDir, entry }) {
   const fixtureDoc = {
     id, kind: 'plan', runId: entry.runId, label: entry.label || id, tags: entry.tags || [],
     createdAt: run.createdAt ?? null, seat: run.seat ?? null, outcome: run.outcome ?? null,
-    bundlePath: bundleRel, runWallSeconds: runWallSec,
+    bundlePath: bundleRel, repoCommit: reviewed?.commit ?? null, repoCommitSource: reviewed?.source ?? null, runWallSeconds: runWallSec,
     orchestratorUsage: run.orchestratorUsage ?? null, rounds: frozenRounds,
   };
   const expectedDoc = { id, kind: 'plan', runId: entry.runId, outcome: run.outcome ?? null, ratings: frozenRounds.map(r => r.rating), knownBlockers, findings: allExpectedFindings };
@@ -716,57 +764,116 @@ function tokenSimilarity(aText, bText) {
   return { shared, jaccard: union ? shared / union : 0 };
 }
 
-/** 1-to-1 greedy code blocker matching: each replay finding can satisfy at most one expected blocker. */
-export function matchCodeBlockers(expectedBlockers, findings) {
-  const candidates = (findings || [])
-    .map((f, idx) => ({ f, idx }))
-    .filter(({ f }) => f.severity === 'blocking' && f.status !== 'withdrawn');
+/** Stable key for a known blocker: code IDs already carry their round ("R1:F2"); plan IDs repeat across rounds. */
+function blockerKey(b) {
+  return /^R\d+:/.test(b.id) ? b.id : `R${b.round}:${b.id}`;
+}
+
+/** True when every keyword group has at least one of its phrases in the text (case-insensitive substring). */
+function keywordsMatch(groups, text) {
+  const lower = String(text || '').toLowerCase();
+  return groups.every(group => group.some(phrase => lower.includes(phrase.toLowerCase())));
+}
+
+/** Greedy 1-to-1 matching: each expected blocker takes the unused finding with the lowest non-null score. */
+function matchBlockers(expectedBlockers, candidates, score) {
   const used = new Set();
-  let matched = 0;
+  const matched = [];
   for (const exp of expectedBlockers || []) {
     let bestIdx = -1;
     let bestScore = Infinity;
-    for (const { f, idx } of candidates) {
-      if (used.has(idx)) continue;
-      if (exp.file && f.file !== exp.file) continue;
-      if (num(exp.line_start) && num(f.line_start)) {
-        const dist = Math.abs(f.line_start - exp.line_start);
-        if (dist <= 40 && dist < bestScore) { bestScore = dist; bestIdx = idx; }
-      } else {
-        const sim = tokenSimilarity(exp.claim, f.claim);
-        if ((sim.shared >= 2 || sim.jaccard >= 0.35) && (1 - sim.jaccard) < bestScore) {
-          bestScore = 1 - sim.jaccard;
-          bestIdx = idx;
-        }
-      }
-    }
-    if (bestIdx !== -1) { used.add(bestIdx); matched += 1; }
+    candidates.forEach((f, idx) => {
+      if (used.has(idx)) return;
+      const s = score(exp, f);
+      if (s !== null && s < bestScore) { bestScore = s; bestIdx = idx; }
+    });
+    if (bestIdx !== -1) { used.add(bestIdx); matched.push(blockerKey(exp)); }
   }
   return matched;
 }
 
-/** 1-to-1 greedy plan blocker matching by location/claim token overlap (never count-only). */
+/**
+ * Keys of the expected code blockers that the findings satisfy, one finding per blocker. Curated keywords decide
+ * the match and file and line only rank candidates, so a defect reported where its fix belongs (another file)
+ * still counts. Without keywords, the finding must be in the same file, within 40 lines, and share two claim words.
+ */
+export function matchCodeBlockers(expectedBlockers, findings) {
+  const candidates = (findings || []).filter(f => f.severity === 'blocking' && f.status !== 'withdrawn');
+  return matchBlockers(expectedBlockers, candidates, (exp, f) => {
+    const sameFile = !exp.file || f.file === exp.file;
+    const dist = num(exp.line_start) && num(f.line_start) ? Math.abs(f.line_start - exp.line_start) : null;
+    if (exp.keywords) return keywordsMatch(exp.keywords, f.claim) ? (sameFile ? (dist ?? 0) : 100000) : null;
+    // The uncurated fallback needs a location on both sides: same named file, numeric lines within 40.
+    if (!exp.file || f.file !== exp.file || dist === null || dist > 40) return null;
+    return tokenSimilarity(exp.claim, f.claim).shared >= 2 ? dist : null;
+  });
+}
+
+/** Keys of the expected plan blockers the findings satisfy: curated keywords in where + claim, else claim word overlap. */
 export function matchPlanBlockers(expectedBlockers, findings) {
-  const candidates = (findings || [])
-    .map((f, idx) => ({ f, idx }))
-    .filter(({ f }) => f.severity === 'blocking');
-  const used = new Set();
-  let matched = 0;
-  for (const exp of expectedBlockers || []) {
-    const expText = `${exp.where || ''} ${exp.claim || ''}`;
-    let bestIdx = -1;
-    let bestSim = 0;
-    for (const { f, idx } of candidates) {
-      if (used.has(idx)) continue;
-      const sim = tokenSimilarity(expText, `${f.where || ''} ${f.claim || ''}`);
-      if ((sim.shared >= 2 || sim.jaccard >= 0.35) && sim.jaccard > bestSim) {
-        bestSim = sim.jaccard;
-        bestIdx = idx;
-      }
-    }
-    if (bestIdx !== -1) { used.add(bestIdx); matched += 1; }
+  const candidates = (findings || []).filter(f => f.severity === 'blocking');
+  return matchBlockers(expectedBlockers, candidates, (exp, f) => {
+    if (exp.keywords) return keywordsMatch(exp.keywords, `${f.where || ''} ${f.claim || ''}`) ? 0 : null;
+    const sim = tokenSimilarity(exp.claim, f.claim);
+    return sim.shared >= 2 || sim.jaccard >= 0.35 ? 1 - sim.jaccard : null;
+  });
+}
+
+/** A fixture's expected.json with any curated blocker keywords from blocker-keywords.json attached. */
+export function loadExpected(suiteDir, fixtureId) {
+  const fixDir = assertInside(suiteDir, path.join(suiteDir, 'fixtures', validateFixtureId(fixtureId)));
+  const expected = JSON.parse(fs.readFileSync(path.join(fixDir, 'expected.json'), 'utf8'));
+  const keywordsFile = path.join(fixDir, 'blocker-keywords.json');
+  if (!fs.existsSync(keywordsFile)) return expected;
+  const keywords = JSON.parse(fs.readFileSync(keywordsFile, 'utf8'));
+  const byKey = new Map((expected.knownBlockers || []).map(b => [blockerKey(b), b]));
+  for (const [key, groups] of Object.entries(keywords)) {
+    if (!byKey.has(key)) throw new Error(`${fixtureId}: blocker-keywords.json names unknown blocker ${key}`);
+    const valid = Array.isArray(groups) && groups.length
+      && groups.every(g => Array.isArray(g) && g.length && g.every(k => typeof k === 'string' && k.trim()));
+    if (!valid) throw new Error(`${fixtureId}: keywords for ${key} must be a non-empty array of non-empty string arrays`);
+    byKey.get(key).keywords = groups;
   }
-  return matched;
+  return expected;
+}
+
+/** Prior-round confirmed blockers still unfixed when the round starts; incremental rounds carry them forward. */
+function carriedBlockersFor(expected, round) {
+  return (expected.findings || [])
+    .filter(f => f.round < round && f.severity === 'blocking' && (f.orchestratorVerdict === 'confirm' || f.orchestratorVerdict === 'modify') && f.fixed !== true)
+    .map(f => ({
+      id: f.id, originRound: f.round, file: f.file, line_start: f.line_start, line_end: f.line_end,
+      claim: f.claim, evidence: '', recommendation: '',
+    }));
+}
+
+function blockerScore(roundBlockers, matchedBlockerIds) {
+  return {
+    blockersExpected: roundBlockers.length,
+    blockersMatched: matchedBlockerIds.length,
+    matchedBlockerIds,
+    uncuratedBlockers: roundBlockers.filter(b => !b.keywords).length,
+  };
+}
+
+/** Score a code trial's final findings, plus carried blockers its final stage reports still present. */
+export function scoreCodeTrial(expected, round, runLog) {
+  const carriedById = new Map(carriedBlockersFor(expected, round).map(b => [b.id, b]));
+  const stillPresent = (runLog?.stages?.final?.doc?.prior_blockers || [])
+    .filter(p => p?.status === 'still_present' && carriedById.has(p.id))
+    .map(p => {
+      const b = carriedById.get(p.id);
+      return { severity: 'blocking', status: 'agreed', file: b.file, line_start: b.line_start, claim: b.claim };
+    });
+  const roundBlockers = (expected.knownBlockers || []).filter(b => b.round === round);
+  const findings = [...(runLog?.stages?.final?.doc?.findings || []), ...stillPresent];
+  return blockerScore(roundBlockers, matchCodeBlockers(roundBlockers, findings));
+}
+
+/** Score a plan trial's merged review findings for the round. */
+export function scorePlanTrial(expected, round, findings) {
+  const roundBlockers = (expected.knownBlockers || []).filter(b => b.round === round);
+  return blockerScore(roundBlockers, matchPlanBlockers(roundBlockers, findings));
 }
 
 // ---------- paired replay ----------
@@ -831,6 +938,7 @@ export function compareReplayResults({ baseline, variant }) {
       outputTokens: { baseline: bOut, variant: vOut, pairedCount: outPairs.length },
       outputTokenDeltaPct: deltaPct(bOut.total, vOut.total),
       blockerMatchMode: matchMode,
+      uncuratedBlockerTrials: [...baseRows, ...varRows].filter(r => r.uncuratedBlockers > 0).length,
       blockerRecallBaseline: bExpected ? round2(bMatched / bExpected) : null,
       blockerRecallVariant: vExpected ? round2(vMatched / vExpected) : null,
       reliability: {
@@ -847,26 +955,26 @@ export function compareReplayResults({ baseline, variant }) {
   };
   return {
     schema: 'cross-debate.benchmark-comparison.v1',
-    code: compareCohort(baseline.code || [], variant.code || [], 'file-line-1to1'),
-    plan: compareCohort(baseline.plan || [], variant.plan || [], 'token-overlap-1to1'),
+    code: compareCohort(baseline.code || [], variant.code || [], 'keywords-1to1'),
+    plan: compareCohort(baseline.plan || [], variant.plan || [], 'keywords-1to1'),
   };
 }
 
 export function renderComparisonMarkdown(comparison, { baselineName = 'baseline', variantName = 'variant' } = {}) {
   const fmt = v => (v === null || v === undefined ? 'n/a' : String(v));
-  const section = (title, c) => [
+  const section = (title, c, fallback) => [
     `## ${title} (${baselineName} vs ${variantName})`,
     '',
     `- Trials: ${c.trials.baseline} baseline / ${c.trials.variant} variant (paired valid: ${c.trials.pairedValid}, excluded: ${c.trials.excludedPairs})`,
     `- Median elapsed (s, paired): ${fmt(c.elapsedSeconds.baseline.median)} -> ${fmt(c.elapsedSeconds.variant.median)} (${fmt(c.elapsedDeltaPct)}%)`,
     `- Reviewer input tokens (paired total): ${fmt(c.inputTokens.baseline.total)} -> ${fmt(c.inputTokens.variant.total)} (${fmt(c.inputTokenDeltaPct)}%)`,
     `- Reviewer output tokens (paired total): ${fmt(c.outputTokens.baseline.total)} -> ${fmt(c.outputTokens.variant.total)} (${fmt(c.outputTokenDeltaPct)}%)`,
-    `- Known blocker recall (${c.blockerMatchMode}): ${fmt(c.blockerRecallBaseline)} -> ${fmt(c.blockerRecallVariant)}`,
+    `- Known blocker recall (${c.blockerMatchMode}): ${fmt(c.blockerRecallBaseline)} -> ${fmt(c.blockerRecallVariant)}${c.uncuratedBlockerTrials ? ` — ${c.uncuratedBlockerTrials} trial(s) scored by the uncurated ${fallback} fallback` : ''}`,
     `- Invalid outputs / retries / failovers (variant): ${c.reliability.variantInvalid} / ${c.reliability.variantRetries} / ${c.reliability.variantFailovers}`,
     `- OpenCode partial lower-bound warning: ${c.partialTokenWarning ? 'YES — do not promote on partial-step token deltas alone' : 'none'}`,
     '',
   ].join('\n');
-  return `# Replay Comparison\n\n${section('Code', comparison.code)}${section('Plan', comparison.plan)}`;
+  return `# Replay Comparison\n\n${section('Code', comparison.code, 'file, line and claim-word')}${section('Plan', comparison.plan, 'claim-word')}`;
 }
 
 function loadSpec(raw) {
@@ -943,21 +1051,15 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
     }
     const { baseSha, prevTree } = checkoutCodeRound(suiteDir, item.fixtureId, item.round, checkoutDir);
     if (fs.existsSync(path.join(checkoutDir, 'expected.json'))) throw new Error('expected.json leaked into reviewer checkout');
-    const expected = JSON.parse(fs.readFileSync(assertInside(suiteDir, path.join(suiteDir, 'fixtures', item.fixtureId, 'expected.json')), 'utf8'));
+    const expected = loadExpected(suiteDir, item.fixtureId);
     const incEnv = spec.env?.DEBATE_INCREMENTAL_CODE_REVIEW;
     const incEnabled = incEnv !== undefined && incEnv !== ''
       ? (incEnv === '1' || incEnv === 'true')
       : spec.settings?.incrementalCodeReview === true;
     const incArgs = [];
-    let carriedBlockers = [];
     if (incEnabled && item.round > 1 && prevTree) {
       const priorFindings = (expected.findings || []).filter(f => f.round < item.round);
-      carriedBlockers = priorFindings
-        .filter(f => f.severity === 'blocking' && (f.orchestratorVerdict === 'confirm' || f.orchestratorVerdict === 'modify') && f.fixed !== true)
-        .map(f => ({
-          id: f.id, originRound: f.round, file: f.file, line_start: f.line_start, line_end: f.line_end,
-          claim: f.claim, evidence: '', recommendation: '',
-        }));
+      const carriedBlockers = carriedBlockersFor(expected, item.round);
       const byRound = new Map();
       for (const f of priorFindings) {
         if (!byRound.has(f.round)) byRound.set(f.round, []);
@@ -998,27 +1100,29 @@ function runCodeTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
       if (st?.who?.implementer) relayDirs.push({ implementer: st.who.implementer, dir: path.join(trialOut, stage) });
     }
     const totals = sumRelayDirs(relayDirs);
-    const roundBlockers = (expected.knownBlockers || []).filter(b => b.round === item.round);
-    const carriedById = new Map(carriedBlockers.map(b => [b.id, b]));
-    const stillPresentCarried = (runLog?.stages?.final?.doc?.prior_blockers || [])
-      .filter(p => p?.status === 'still_present' && carriedById.has(p.id))
-      .map(p => {
-        const b = carriedById.get(p.id);
-        return { severity: 'blocking', status: 'agreed', file: b.file, line_start: b.line_start, claim: b.claim };
-      });
-    const finalFindings = [...(runLog?.stages?.final?.doc?.findings || []), ...stillPresentCarried];
     return {
       fixtureId: item.fixtureId, round: item.round, repeat: item.repeat, arm: spec.name,
       exitCode: proc.status, elapsedSec,
       inputTokens: totals.inputTokens, outputTokens: totals.outputTokens,
-      blockersExpected: roundBlockers.length, blockersMatched: matchCodeBlockers(roundBlockers, finalFindings),
-      invalidOutput: proc.status !== 0 || !runLog?.stages?.final?.doc,
+      ...scoreCodeTrial(expected, item.round, runLog),
+      invalidOutput: proc.status !== 0 || !Array.isArray(runLog?.stages?.final?.doc?.findings),
       retries: 0, failovers: runLog?.failovers?.length || 0, partialSteps: totals.partialSteps,
       ...(runLog?.incremental ? { incrementalActive: Boolean(runLog.incremental.active), incrementalFallback: runLog.incremental.fallbackReason ?? null } : {}),
     };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
+}
+
+/** The trial's own review findings for the round, read from the run the trial left in its debate home. */
+function planTrialFindings(trialOut, round) {
+  const runsDir = path.join(trialOut, 'debate-home', 'runs');
+  const runIds = fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : [];
+  if (runIds.length > 1) throw new Error(`expected one plan run in ${runsDir}, found ${runIds.length}`);
+  const run = runIds.length ? readJsonIfExists(path.join(runsDir, runIds[0], 'run.json')) : null;
+  // Seeded replays also hold the earlier history rounds; only the replayed round's review counts.
+  const findings = run?.rounds?.find(r => r.round === round)?.review?.findings;
+  return Array.isArray(findings) ? findings : null;
 }
 
 function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
@@ -1061,15 +1165,14 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
       .filter(({ dir }) => dir && fs.existsSync(dir))
       .map(({ agent, dir }) => ({ implementer: agent.implementer, dir }));
     const totals = sumRelayDirs(relayDirs);
-    const expected = JSON.parse(fs.readFileSync(assertInside(suiteDir, path.join(suiteDir, 'fixtures', item.fixtureId, 'expected.json')), 'utf8'));
-    const roundBlockers = (expected.knownBlockers || []).filter(b => b.round === item.round);
-    const actualFindings = doc?.findings || [];
+    const findings = planTrialFindings(trialOut, item.round);
     return {
       fixtureId: item.fixtureId, round: item.round, repeat: item.repeat, arm: spec.name,
       exitCode: proc.status, elapsedSec, rating: doc?.rating ?? null,
       inputTokens: totals.inputTokens, outputTokens: totals.outputTokens,
-      blockersExpected: roundBlockers.length, blockersMatched: matchPlanBlockers(roundBlockers, actualFindings),
-      invalidOutput: proc.status !== 0 || doc?.runStatus !== 'awaiting_verdict',
+      ...scorePlanTrial(loadExpected(suiteDir, item.fixtureId), item.round, findings ?? []),
+      // Valid only when the replayed round's review was recorded, so live scoring and rescore agree.
+      invalidOutput: proc.status !== 0 || doc?.runStatus !== 'awaiting_verdict' || !findings,
       retries: 0, failovers: doc?.failovers?.length || 0, partialSteps: totals.partialSteps,
     };
   } finally {
@@ -1077,12 +1180,44 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
   }
 }
 
-export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats = 1, minRound = 1, alternate = true, only = null, kindFilter = null, timeout = '30m', dryRun = false, cliPath = CLI }) {
+function trialDirName(trial, arm) {
+  return `${validateFixtureId(trial.fixtureId)}-r${trial.round}-rep${trial.repeat ?? 1}-${arm}`;
+}
+
+/** Re-score a saved replay's trials from their recorded outputs against the suite's current expected blockers. */
+export function rescoreReplay({ suiteDir, resultsFile }) {
+  const saved = JSON.parse(fs.readFileSync(resultsFile, 'utf8'));
+  const outDir = path.dirname(resultsFile);
+  const results = structuredClone(saved.results);
+  for (const arm of ['baseline', 'variant']) {
+    // A trial recorded as valid must still have its review on disk; scoring a lost one would report zero matches.
+    for (const row of results[arm]?.code || []) {
+      const trialDir = assertInside(outDir, path.join(outDir, trialDirName(row, arm)));
+      const runLog = readJsonIfExists(path.join(trialDir, 'run.json'));
+      if (!row.invalidOutput && !Array.isArray(runLog?.stages?.final?.doc?.findings)) {
+        throw new Error(`cannot rescore ${trialDir}: no readable final findings in run.json`);
+      }
+      Object.assign(row, scoreCodeTrial(loadExpected(suiteDir, row.fixtureId), row.round, runLog));
+    }
+    for (const row of results[arm]?.plan || []) {
+      const trialDir = assertInside(outDir, path.join(outDir, trialDirName(row, arm)));
+      const findings = planTrialFindings(trialDir, row.round);
+      if (!row.invalidOutput && !findings) throw new Error(`cannot rescore ${trialDir}: no recorded review for round ${row.round}`);
+      Object.assign(row, scorePlanTrial(loadExpected(suiteDir, row.fixtureId), row.round, findings ?? []));
+    }
+  }
+  return { ...saved, results, comparison: compareReplayResults(results), rescoredAt: nowIso() };
+}
+
+export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats = 1, minRound = 1, maxRound = Infinity, alternate = true, only = null, kindFilter = null, timeout = '30m', dryRun = false, cliPath = CLI }) {
   if (!Number.isInteger(repeats) || repeats < 1) {
     throw new Error(`repeats must be a positive integer (got ${JSON.stringify(repeats)})`);
   }
   if (!Number.isInteger(minRound) || minRound < 1) {
     throw new Error(`--min-round must be a positive integer (got ${JSON.stringify(minRound)})`);
+  }
+  if (maxRound !== Infinity && (!Number.isInteger(maxRound) || maxRound < minRound)) {
+    throw new Error(`--max-round must be an integer no lower than --min-round (got ${JSON.stringify(maxRound)})`);
   }
   const suite = JSON.parse(fs.readFileSync(path.join(suiteDir, 'suite.json'), 'utf8'));
   const seen = new Set();
@@ -1095,7 +1230,7 @@ export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats
     if (only && !only.includes(id)) continue;
     const doc = loadFixtureDoc(suiteDir, id);
     for (const rd of doc.rounds) {
-      if (rd.round < minRound) continue;
+      if (rd.round < minRound || rd.round > maxRound) continue;
       items.push({ fixtureId: id, kind: f.kind, round: rd.round });
     }
   }
@@ -1123,7 +1258,7 @@ export function runReplay({ suiteDir, outDir, baselineSpec, variantSpec, repeats
   for (const trial of schedule) {
     for (const arm of trial.order) {
       const spec = arm === 'baseline' ? baselineSpec : variantSpec;
-      const trialOut = assertInside(outDir, path.join(outDir, `${trial.fixtureId}-r${trial.round}-rep${trial.repeat}-${arm}`));
+      const trialOut = assertInside(outDir, path.join(outDir, trialDirName(trial, arm)));
       if (fs.existsSync(trialOut)) throw new Error(`trial output directory already exists: ${trialOut}`);
       ensurePrivateDir(trialOut);
       if (trial.kind === 'code') {
@@ -1146,7 +1281,7 @@ function main(argv) {
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
     booleans: ['alternate', 'dryRun', 'help'],
-    values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'repeats', 'minRound', 'only', 'kind', 'timeout'],
+    values: ['manifest', 'out', 'home', 'suite', 'results', 'format', 'variant', 'baseline', 'repeats', 'minRound', 'maxRound', 'only', 'kind', 'timeout'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
 
@@ -1171,6 +1306,15 @@ function main(argv) {
     else process.stdout.write(`${JSON.stringify(analysis, null, 2)}\n`);
     return 0;
   }
+  if (cmd === 'rescore') {
+    if (!flags.suite || !flags.results) throw new Error('rescore requires --suite <dir> and --results <file>');
+    const resultsFile = path.resolve(flags.results);
+    const rescored = rescoreReplay({ suiteDir: path.resolve(flags.suite), resultsFile });
+    writeJson(flags.out ? path.resolve(flags.out) : path.join(path.dirname(resultsFile), 'results.rescored.json'), rescored);
+    if (flags.format === 'markdown') process.stdout.write(renderComparisonMarkdown(rescored.comparison, { baselineName: rescored.baseline?.name, variantName: rescored.variant?.name }));
+    else process.stdout.write(`${JSON.stringify(rescored.comparison, null, 2)}\n`);
+    return 0;
+  }
   if (cmd === 'run') {
     if (!flags.suite || !flags.out || !flags.variant) throw new Error('run requires --suite <dir> --out <dir> --variant <json|file>');
     const res = runReplay({
@@ -1180,6 +1324,7 @@ function main(argv) {
       variantSpec: loadSpec(flags.variant),
       repeats: flags.repeats !== undefined ? Number(flags.repeats) : 1,
       minRound: flags.minRound !== undefined ? Number(flags.minRound) : 1,
+      maxRound: flags.maxRound !== undefined ? Number(flags.maxRound) : Infinity,
       alternate: Boolean(flags.alternate),
       only: flags.only ? flags.only.split(',').map(s => s.trim()).filter(Boolean) : null,
       kindFilter: flags.kind || null,
