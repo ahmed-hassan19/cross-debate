@@ -841,6 +841,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
           cwd: worktree,
           outDir,
           timeout: opts.timeout,
+          web: opts.local ? 'full' : 'search',
           inheritStderr: !quiet,
         });
       } catch (err) {

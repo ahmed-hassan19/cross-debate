@@ -297,10 +297,10 @@ export function requireFinishDecision(run) {
 }
 
 export const REVIEW_TOOLING = {
-  claude: 'Read, Glob, Grep (plan mode, no shell)',
+  claude: 'Read, Glob, Grep, plus WebSearch and WebFetch when offered (plan mode, no shell)',
   codex: 'Codex read-only sandbox: shell commands that only read (cat, sed -n, rg, git log/diff/show)',
   opencode: 'OpenCode plan agent in read-only mode: inspect files with the available read/search tools; do not request edit or execution permissions',
-  agy: 'Antigravity file viewing and search tools only: commands, edits, URLs and MCP are denied',
+  agy: 'Antigravity file viewing, file search and web search tools only: commands, edits, URLs and MCP are denied',
 };
 // Other delegate-skills implementers are accepted when their relay offers --read-only; that probe is the real guard.
 export function reviewTooling(implementer) {

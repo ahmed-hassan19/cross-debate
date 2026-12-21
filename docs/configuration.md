@@ -65,6 +65,7 @@ a broken seat override fails preflight instead of falling back to the shared lan
 | `config.json` `options.reviewContextIndex` (`DEBATE_REVIEW_CONTEXT_INDEX`) | Precompute `.debate-review/context-index.txt` (touched symbols, bounded direct callers, and matching tests) for code reviews (`true` by default; set `false` or `DEBATE_REVIEW_CONTEXT_INDEX=0` to disable) |
 | `config.json` `options.planSessionReuse` (`DEBATE_PLAN_SESSION_REUSE`) | Reuse each plan reviewer's prior CLI session across rounds (`true` by default; set `false` or `DEBATE_PLAN_SESSION_REUSE=0` to start fresh every round) |
 | `config.json` `options.incrementalCodeReview` (`DEBATE_INCREMENTAL_CODE_REVIEW`) | Review small non-contract Round 2+ code amendments incrementally with `.debate-review/round-delta.patch` (`true` by default; set `false` or `DEBATE_INCREMENTAL_CODE_REVIEW=0` to disable) |
+| `config.json` `options.webLookup` (`DEBATE_WEB_LOOKUP`) | Let reviewers check outside facts online ([what each may do](../skills/cross-debate/references/operations.md#web-lookup); `true` by default; set `false` or `DEBATE_WEB_LOOKUP=0` to disable) |
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
 | `~/.cache/debate-review/` | Standalone PR and local review artifacts |
 

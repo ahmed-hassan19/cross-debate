@@ -35,7 +35,7 @@ const TOP_LEVEL_KEYS = new Set([
   'options',
 ]);
 
-const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview']);
+const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup']);
 
 export function globalConfigPath() {
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
@@ -246,6 +246,7 @@ export function materializeConfig(doc) {
     ...(doc?.options?.reviewContextIndex !== undefined ? { reviewContextIndex: doc.options.reviewContextIndex } : {}),
     ...(doc?.options?.planSessionReuse !== undefined ? { planSessionReuse: doc.options.planSessionReuse } : {}),
     ...(doc?.options?.incrementalCodeReview !== undefined ? { incrementalCodeReview: doc.options.incrementalCodeReview } : {}),
+    ...(doc?.options?.webLookup !== undefined ? { webLookup: doc.options.webLookup } : {}),
   };
 
   return { lanes: { ...lanes }, settings };

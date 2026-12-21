@@ -55,15 +55,38 @@ export function buildOpenCodeArgv({ model, variant, session, isolated, version }
   return argv;
 }
 
-function prepareOpenCodeEnv(baseEnv, cwd, isolated, keepPlugins) {
+/** The plan agent allows everything but edits. Its shell has no sandbox, so denying page fetches alone would leave curl.
+ * Its subagents may edit, even outside the checkout, unless edits are denied for every agent. */
+const DENIED_TOOLS = { full: [], search: ['edit', 'webfetch', 'shell'], off: ['edit', 'webfetch', 'websearch', 'shell'] };
+
+/** Add the denials to an OpenCode 1.x permission value, last because the last matching rule wins. */
+function denyLast(rules, denials) {
+  const own = typeof rules === 'string' ? { '*': rules } : rules ?? {};
+  return { ...Object.fromEntries(Object.entries(own).filter(([tool]) => !(tool in denials))), ...denials };
+}
+
+function prepareOpenCodeEnv(baseEnv, cwd, isolated, keepPlugins, web) {
   const env = { ...baseEnv, PWD: cwd };
-  if (!isolated) return { env, cleanup: () => {} };
+  const denied = DENIED_TOOLS[web];
+  if (!isolated) {
+    if (denied.length) {
+      // Subagents follow their own rules, so they are denied as well.
+      const denials = Object.fromEntries(['task', ...denied].map(tool => [tool === 'shell' ? 'bash' : tool, 'deny']));
+      env.OPENCODE_PERMISSION = JSON.stringify(denyLast(JSON.parse(env.OPENCODE_PERMISSION || '{}'), denials));
+      // A plan-agent rule in the user's own config outranks that; the inline config outranks both.
+      const inline = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}');
+      const plan = inline.agent?.plan;
+      env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...inline, agent: { ...inline.agent, plan: { ...plan, permission: denyLast(plan?.permission, denials) } } });
+    }
+    return { env, cleanup: () => {} };
+  }
   for (const key of Object.keys(env)) {
     if (INHERITED_CONFIG_VARS.has(key.toUpperCase())) delete env[key];
   }
   const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-isolated-'));
   const cleanup = () => { try { fs.rmSync(configDir, { recursive: true, force: true }); } catch { /* best effort */ } };
   try {
+    if (denied.length) fs.writeFileSync(path.join(configDir, 'opencode.json'), JSON.stringify({ permissions: denied.map(action => ({ action, resource: '*', effect: 'deny' })) }));
     if (keepPlugins.length > 0) fs.mkdirSync(path.join(configDir, 'plugins'), { mode: 0o700 });
     for (const file of keepPlugins) {
       fs.copyFileSync(file, path.join(configDir, 'plugins', path.basename(file)));
@@ -91,6 +114,7 @@ export async function runOpenCode({
   outDir,
   timeout = null,
   extraArgs = [],
+  web = 'off',
   isolated: isolatedOption = null,
   keepPlugins: keepPluginsOption = null,
   env = process.env,
@@ -224,7 +248,7 @@ export async function runOpenCode({
   }
 
   const argv = buildOpenCodeArgv({ model, variant, session, isolated, version: probe.version });
-  const prepared = prepareOpenCodeEnv(env, cwd, isolated, keepPlugins);
+  const prepared = prepareOpenCodeEnv(env, cwd, isolated, keepPlugins, web);
 
   let sessionId = session || null;
   let totalCost = 0;

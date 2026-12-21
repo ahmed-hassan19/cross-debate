@@ -664,6 +664,34 @@ test('unconfigured installation classifies Codex events-only usage limit as rate
 
 // ---------- 3. dispatch.mjs / review.mjs / code.mjs ----------
 
+test('a GitHub pull request review gets web search only, in every role', () => {
+  const origin = makeRepo('repo-pr-origin');
+  const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const baseSha = git(origin, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(origin, 'app.js'), 'export const value = 2;\n');
+  git(origin, 'commit', '-qam', 'feat: update value');
+  const head = git(origin, 'rev-parse', 'HEAD');
+  git(origin, 'update-ref', 'refs/pull/7/head', head);
+  git(SCRATCH, 'clone', '-q', origin, path.join(USER_HOME, '.cache', 'debate-review', 'clones', 'github__github.com__up__r'));
+  const gh = path.join(BIN, 'gh');
+  const pr = JSON.stringify({ title: 'feat: update value', body: '', url: 'https://github.com/up/r/pull/7', headRefOid: head, headRefName: 'topic', baseRefName: 'main' });
+  fs.writeFileSync(gh, `#!/bin/sh\ncase "$*" in *"pr view"*) echo '${pr}';; *.base.sha*) echo ${baseSha};; esac\n`, { mode: 0o755 });
+  const logFile = path.join(SCRATCH, 'pr-calls.jsonl');
+  const scenarioFile = path.join(SCRATCH, 'pr-scenario.json');
+  fs.writeFileSync(scenarioFile, JSON.stringify({ logFile, counterFile: path.join(SCRATCH, 'pr-counts.json'), rules: {
+    'claude:fallback-claude': [{ finalMessage: oneMainFinding(head) }, { finalMessage: finalAgreed(head) }],
+    'claude:primary-claude': { finalMessage: debateDispute(head) },
+  } }));
+  writeGlobalLanes({ 'review-main': { implementer: 'claude', model: 'fallback-claude' }, 'review-debate': { implementer: 'claude', model: 'primary-claude' } });
+  try {
+    const review = runCli(['review', 'https://github.com/up/r/pull/7', '--dry-run', '--out-dir', path.join(SCRATCH, 'pr-out')], { FAKE_RELAY_SCENARIO: scenarioFile });
+    assert.equal(review.status, 0, review.stderr + review.stdout);
+  } finally { fs.rmSync(gh); }
+  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(calls.length, 3);
+  for (const call of calls) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch'), call.argv.join(' '));
+});
+
 test('code + review failover: main fails over to fallback #1, final starts on winner, both agents ingested, and round 2 resets to primary', () => {
   const repo = makeRepo('repo-code-failover');
   fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
@@ -722,6 +750,7 @@ test('code + review failover: main fails over to fallback #1, final starts on wi
     'claude:primary-claude',
     'claude:fallback-claude',
   ]);
+  for (const call of calls.filter(c => c.impl === 'claude')) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch,WebFetch'), 'reviewers of a local commit may open pages');
   const stored = common.loadRun(HOME, runId);
   const attempt = stored.rounds[0].attempts[0];
   const superseded = attempt.agents.filter(a => a.supersededByFailover);
@@ -995,7 +1024,8 @@ test('plan parallel failover: primary fails over independently without rerunning
   assert.equal(calls.filter(c => c.model === 'plan-claude').length, 1);
   const fallbackCall = calls.find(c => c.model === 'alt-claude');
   assert.ok(fallbackCall);
-  assert.match(fs.readFileSync(fallbackCall.briefPath, 'utf8'), /Read, Glob, Grep \(plan mode, no shell\)/);
+  assert.match(fs.readFileSync(fallbackCall.briefPath, 'utf8'), /Read, Glob, Grep, plus WebSearch and WebFetch when offered \(plan mode, no shell\)/);
+  for (const call of calls.filter(c => c.impl === 'claude')) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch,WebFetch'), 'plan reviewers may open pages');
 
   const stored = common.loadRun(HOME, doc.runId);
   assert.equal(stored.rounds[0].attempts[0].reviewerSessionId, 'pri-fallback-winner-sess');

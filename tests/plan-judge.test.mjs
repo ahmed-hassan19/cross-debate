@@ -148,6 +148,7 @@ if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
 const brief = fs.readFileSync(0, 'utf8');
 const judging = brief.includes('DISPUTES AND OPPOSING POSITIONS');
 fs.writeFileSync(${JSON.stringify(root)} + '/argv-opencode' + (judging ? '-judge' : '') + '.json', JSON.stringify(args));
+if (judging) fs.writeFileSync(${JSON.stringify(root)} + '/judge-denials', process.env.OPENCODE_PERMISSION || 'none');
 console.log(JSON.stringify({ type: 'text', sessionID: 'ses-oc', part: { id: 'p1', type: 'text', text: JSON.stringify(judging ? ${JSON.stringify(report())} : ${JSON.stringify(review(1))}) } }));
 console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-oc', part: {} }));
 console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-oc', part: { cost: 0.01 } }));
@@ -177,6 +178,7 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-oc', part: { c
   const call = (...args) => { const r = spawnSync(process.execPath, [cli, 'plan', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
   call('judge', '--run', id, '--disputes', disputes, '--detach');
   assert.equal(call('wait', '--run', id, '--max-wait', '5s').runStatus, 'awaiting_verdict');
+  assert.equal(fs.readFileSync(path.join(root, 'judge-denials'), 'utf8'), 'none', 'a judge gets the same web access as a plan reviewer');
   assert.deepEqual(dialsOf('opencode', argv('opencode-judge')), { lane: false, model: 'stub/model', effort: undefined, variant: 'high' });
 
   const { reviewerReadiness } = await import('../skills/cross-debate/scripts/setup.mjs');

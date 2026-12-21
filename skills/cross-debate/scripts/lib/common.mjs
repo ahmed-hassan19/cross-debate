@@ -1065,6 +1065,15 @@ export function planSessionReuseEnabled(_home, env = process.env) {
   return fromEnv !== null ? fromEnv : readSettings().planSessionReuse !== false;
 }
 /**
+ * What a reviewer may look up online: 'full' (search and open pages), 'search', or 'off'. Reviewers can read any local
+ * file, so text planted in someone else's pull request could make one send a file to a URL it opens; those reviews ask
+ * for 'search'. DEBATE_WEB_LOOKUP env overrides config.json options (default true).
+ */
+export function reviewerWebAccess(requested = 'search', env = process.env) {
+  const fromEnv = parseBoolEnv('DEBATE_WEB_LOOKUP', env);
+  return (fromEnv !== null ? fromEnv : readSettings().webLookup !== false) ? requested : 'off';
+}
+/**
  * OpenCode 2.x reviewers run isolated: a private server with no user or project config, plugins or instructions,
  * apart from the plugins kept in config.json (a provider such as agent-platform is itself a plugin). 1.x has no
  * private server, so its reviewers keep today's environment.
@@ -1193,6 +1202,7 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
 }
 /** Run one native read-only reviewer asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
 export async function runRelayAsync(options) {
+  const web = reviewerWebAccess(options.web);
   if (options.implementer === 'codex') {
     const { runCodex } = await import('./reviewers/codex.mjs');
     const iso = prepareCodexIsolation({
@@ -1210,6 +1220,7 @@ export async function runRelayAsync(options) {
         outDir: options.outDir,
         timeout: options.timeout,
         extraArgs: options.extraArgs,
+        web,
         env: iso.env,
         inheritStderr: Boolean(options.inheritStderr),
       });
@@ -1227,6 +1238,7 @@ export async function runRelayAsync(options) {
       outDir: options.outDir,
       timeout: options.timeout,
       extraArgs: options.extraArgs,
+      web,
       env: childEnv(options.env),
       inheritStderr: Boolean(options.inheritStderr),
     });
@@ -1243,6 +1255,7 @@ export async function runRelayAsync(options) {
       outDir: options.outDir,
       timeout: options.timeout,
       extraArgs: options.extraArgs,
+      web,
       isolated: iso,
       keepPlugins: keep,
       env: childEnv(options.env),
@@ -1251,10 +1264,14 @@ export async function runRelayAsync(options) {
   }
   if (options.implementer === 'agy') {
     const { runAgy } = await import('./reviewers/agy.mjs');
+    // Its web search cannot be denied, so the brief is the only place to turn it off.
+    const brief = web === 'off'
+      ? `Web lookup is turned off. Do not use web search or any other network tool.\n\n${options.brief ?? fs.readFileSync(options.briefPath, 'utf8')}`
+      : options.brief;
     return await runAgy({
       dials: options.dials,
       briefPath: options.briefPath,
-      brief: options.brief,
+      brief,
       cwd: options.cwd,
       outDir: options.outDir,
       geminiDir: path.join(debateHome(), 'agy-home'),

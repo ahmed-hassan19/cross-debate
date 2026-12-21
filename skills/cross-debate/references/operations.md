@@ -192,6 +192,28 @@ The flags are sent on every attempt, including retries and resumed sessions. Cod
 checkout quarantine and standards supplied from the base commit. Plan reviews use the project directory
 without quarantine; put required project guidance in the review input.
 
+### Web lookup
+
+Reviewers may check outside facts, such as a library's behaviour or a standard, online. They can also read any file your
+account can, so text planted in someone else's pull request could try to make one send a file to a URL. Reviews of
+GitHub pull requests therefore cannot open pages.
+
+| Reviewer | Plans, judges and local code reviews | GitHub pull requests | `webLookup: false` |
+|---|---|---|---|
+| Claude | WebSearch and WebFetch | WebSearch | no web tools |
+| Codex | the CLI's default search, from OpenAI's cached index | the same, pinned to the cached index | no web search |
+| OpenCode | search and page fetches | search; page fetches, the shell and edits are denied | search is denied too |
+| Antigravity | search | search | search; `agy` 1.6.1 cannot turn it off |
+
+A local review counts as your own code. If you checked out someone else's branch, set `DEBATE_WEB_LOOKUP=0` for it.
+Queries go to the reviewer's search provider. Reviewers never install packages or call APIs for a test; they name the
+check in the finding, and your agent runs it.
+
+On pull requests and with web lookup off, OpenCode reviewers also lose their shell and file edits. The shell has no
+sandbox, so `curl` would still work, and a subagent could otherwise write files anywhere your account can. OpenCode 1.x
+reviewers are not isolated: if your own config gives the `plan` agent a `"*": "allow"` rule, that rule can still win, so
+use 2.x to review other people's pull requests.
+
 ### OpenCode isolation
 
 Every OpenCode 2.x reviewer launch (plan, judge and code reviews) runs isolated (`--standalone` with a private
@@ -207,8 +229,7 @@ would refuse. On 1.x, where `--standalone` isolation is unavailable, doctor warn
 ### Antigravity reviewers
 
 An `agy` reviewer may read files. Deny rules block edits, commands, URLs and MCP tools, for its subagents too.
-`agy` 1.6.1 has no rule that blocks its web search or image generation, so a reviewer can still send text from the
-repository in a search query.
+`agy` 1.6.1 has no rule that blocks its web search or image generation ([Web lookup](#web-lookup)).
 It keeps its own config and conversations in `agy-home` under `DEBATE_HOME`, so your `~/.gemini` hooks, MCP servers,
 skills and `GEMINI.md` do not load. Your Antigravity sign-in still applies on macOS, where it lives in the
 keychain; Linux is untested. Later plan rounds resume the reviewer's
