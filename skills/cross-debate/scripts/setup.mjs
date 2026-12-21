@@ -10,8 +10,9 @@ import {
   CLI, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, LANE_NAME_RE, MAX_FALLBACK_LANES, IMPLEMENTER_BY_KEY,
   validateFallbackLanes, validateFallbackByImplementer, onPath, planLaneNames,
   usage, parseArgs, debateHome, probeWritable, findScript, skillRoots, VENDOR_SKILLS_DIR,
-  loadLaneConfig, sleepMs, skillVersion, repositoryScope, opencodeMajor, readSettings, settingsPath,
+  loadLaneConfig, skillVersion, repositoryScope, opencodeMajor, readSettings, settingsPath,
 } from './lib/common.mjs';
+import { terminalAsk, confirmSync, CANCEL } from './lib/prompt.mjs';
 import { resolveReviewOverride, diagnostic } from './lib/recovery.mjs';
 import { discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
 import { codexHookStatus } from './lib/codex-hooks.mjs';
@@ -25,8 +26,7 @@ Usage:
   setup hooks --agent claude|codex|cursor|opencode [--write]
   setup doctor [--agent claude|codex|cursor|opencode] [--cwd <dir>]
 
-init walks you through reviewer lanes (CLI, model, effort), host hooks and the optional skills (ponytail,
-babysit-pr), then runs doctor. Run it once after installing, in your own terminal.
+init walks you through reviewer lanes (CLI, model, effort) and host hooks, then runs doctor. Run it once after installing, in your own terminal.
 Automatic reviews run in every Git repository by default and use reviewer-provider quota. Use scope disable --cwd <dir> to opt out.
 The Lead reviewer finds code issues and makes the final call; the Challenger questions those findings and adds missed
 issues. On plans, each gives an independent opinion. Use your most capable model for the Lead and a different family for the Challenger.
@@ -68,27 +68,6 @@ function requireTty(what = '--write') {
 
 // ---------- prompts ----------
 
-let pending = '';
-/** One line from stdin, synchronously (no readline, so it never competes with readSync); null at end of input. */
-function readLine() {
-  while (!pending.includes('\n')) {
-    const buf = Buffer.alloc(256);
-    let n = 0;
-    try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === 'EAGAIN') { sleepMs(20); continue; } n = 0; }
-    if (!n) { const rest = pending; pending = ''; return rest || null; }
-    pending += buf.toString('utf8', 0, n);
-  }
-  const i = pending.indexOf('\n');
-  const line = pending.slice(0, i);
-  pending = pending.slice(i + 1);
-  return line.replace(/\r$/, '');
-}
-/** The production ask: print the question, numbered choices and the default, then read one line. */
-function terminalAsk(question, { choices = [], def = '' } = {}) {
-  const list = choices.map((c, i) => `  ${i + 1}) ${c}\n`).join('');
-  process.stdout.write(`${question}\n${list}${def ? `[${def}] ` : ''}> `);
-  return readLine();
-}
 /** Ask until the answer passes: a choice number, a listed choice, free text when allowed, or Enter for the default. */
 function pick(ask, question, { choices = [], def = '', free = false, check = () => null } = {}) {
   for (;;) {
@@ -104,9 +83,9 @@ function pick(ask, question, { choices = [], def = '', free = false, check = () 
   }
 }
 function confirm(ask, question, def = false) {
-  const raw = ask(`${question} [${def ? 'Y/n' : 'y/N'}]`);
-  if (raw === null || raw === undefined) throw usage('input ended; stopped before writing anything further');
-  return raw.trim() ? /^y(es)?$/i.test(raw.trim()) : def;
+  const answer = confirmSync(ask, question, def);
+  if (answer === CANCEL) throw usage('input ended; stopped before writing anything further');
+  return answer;
 }
 
 /** Show the change, require a human y, back up, then write. Without an injected ask it needs a terminal. */
@@ -716,36 +695,6 @@ async function doctorCommand(flags) {
 
 // ---------- init ----------
 
-const OPTIONAL_SKILLS = ['ponytail', 'babysit-pr'];
-
-/** Where each optional skill is installed, or null. Reads only plugin manifests and skill directories. */
-export function detectOptional(env = process.env) {
-  const home = env.HOME || os.homedir();
-  const claude = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
-  const codex = env.CODEX_HOME || path.join(home, '.codex');
-  const skillDir = (name) => [path.join(home, '.agents', 'skills'), path.join(claude, 'skills'), path.join(codex, 'skills')]
-    .map(root => path.join(root, name)).find(dir => fs.existsSync(path.join(dir, 'SKILL.md'))) ?? null;
-  let claudePlugin = null;
-  try {
-    const manifest = path.join(claude, 'plugins', 'installed_plugins.json');
-    if (Object.keys(JSON.parse(fs.readFileSync(manifest, 'utf8')).plugins || {}).some(k => k.startsWith('ponytail@'))) claudePlugin = manifest;
-  } catch { claudePlugin = null; }
-  const codexCache = path.join(codex, 'plugins', 'cache', 'ponytail');
-  return {
-    ponytail: claudePlugin ?? (fs.existsSync(codexCache) ? codexCache : null) ?? skillDir('ponytail-review'),
-    'babysit-pr': skillDir('babysit-pr'),
-  };
-}
-
-/** Install commands per optional skill, for the hosts on PATH. Upstream READMEs: DietrichGebert/ponytail, amElnagdy/review-skills. */
-export function installCommands(skill, available) {
-  if (skill === 'babysit-pr') return [{ host: 'skills', argv: [['npx', 'skills', 'add', 'amElnagdy/review-skills', '--skill', 'babysit-pr', '-g']] }];
-  return [
-    ...(available.includes('claude') ? [{ host: 'Claude Code', argv: [['claude', 'plugin', 'marketplace', 'add', 'DietrichGebert/ponytail'], ['claude', 'plugin', 'install', 'ponytail@ponytail']] }] : []),
-    ...(available.includes('codex') ? [{ host: 'Codex', argv: [['codex', 'plugin', 'marketplace', 'add', 'DietrichGebert/ponytail'], ['codex', 'plugin', 'add', 'ponytail@ponytail']], note: 'run codex, open /hooks, and trust the two ponytail hooks' }] : []),
-  ];
-}
-
 /** A lane from the wizard's answers. The same CLI keeps the lane's other dials; a different CLI starts clean. */
 export function buildLane({ base = {}, implementer, model = 'default', dial = null, value = 'none' }) {
   const lane = base.implementer === implementer ? { ...base } : { implementer };
@@ -830,27 +779,8 @@ async function fleetStep(ask, available) {
   confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => config.writeAtomic(f, parsed.document), ask, changes.join('\n'));
 }
 
-function optionalStep(ask, available, runner) {
-  const out = process.stdout;
-  const found = detectOptional();
-  out.write('\nOptional skills:\n');
-  for (const skill of OPTIONAL_SKILLS) out.write(`  ${skill}: ${found[skill] ? `installed (${found[skill]})` : 'missing'}\n`);
-  for (const skill of OPTIONAL_SKILLS.filter(s => !found[s])) {
-    const targets = installCommands(skill, available);
-    if (!targets.length) { out.write(`  ${skill}: needs claude or codex on PATH to install; skipped\n`); continue; }
-    if (!confirm(ask, `Install ${skill}?`)) continue;
-    for (const { host, argv, note } of targets) {
-      const failed = argv.find(cmd => { out.write(`$ ${cmd.join(' ')}\n`); return runner(cmd) !== 0; });
-      if (failed) out.write(`  failed: ${failed.join(' ')}; run it yourself later\n`);
-      else out.write(`  ${skill} installed for ${host}${note ? `; ${note}` : ''}\n`);
-    }
-  }
-}
-
-const defaultRunner = (argv) => spawnSync(argv[0], argv.slice(1), { stdio: 'inherit' }).status;
-
-/** The first-run wizard. ask and runner are injected so tests can script it; production needs a terminal. */
-export async function runInit({ ask = terminalAsk, runner = defaultRunner } = {}) {
+/** The first-run wizard. ask is injected so tests can script it; production needs a terminal. */
+export async function runInit({ ask = terminalAsk } = {}) {
   const out = process.stdout;
   const available = REVIEWER_CLIS.filter(onPath);
   // Read before discovery: probing a CLI can create its home folder.
@@ -867,7 +797,6 @@ export async function runInit({ ask = terminalAsk, runner = defaultRunner } = {}
     if (!confirm(ask, `Install hooks for ${agent}?`, true)) continue;
     try { hooksCommand({ agent, write: true }, ask); out.write(`if the hooks were written, restart ${agent} to load them\n`); } catch (e) { out.write(`hooks for ${agent} skipped: ${e.message}\n`); }
   }
-  optionalStep(ask, available, runner);
   out.write('\nInstall check:\n');
   return doctorCommand({});
 }

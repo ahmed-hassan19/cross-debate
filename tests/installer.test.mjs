@@ -137,20 +137,6 @@ for (const format of ['JSON', 'TOML']) test(`malformed ${format} is rejected bef
   assert.equal(read(file), before); assert.equal(fs.existsSync(target), false); assert.equal(fs.existsSync(config), false);
 });
 
-test('legacy symlink migration preserves its checkout and keeps old runtime commands accessible', () => {
-  const checkout = path.join(home, 'checkout'); const legacy = path.join(home, '.agents/skills/debate');
-  write(path.join(checkout, 'SKILL.md'), '---\nname: debate\n---\n');
-  write(path.join(checkout, 'scripts/debate.mjs'), 'console.log("old checkout");\n');
-  write(path.join(checkout, 'scripts/lib/common.mjs'), "export const schema = 'debate.run.v1';\n");
-  fs.mkdirSync(path.dirname(legacy), { recursive: true }); fs.symlinkSync(checkout, legacy);
-  const originals = ['SKILL.md', 'scripts/debate.mjs', 'scripts/lib/common.mjs'].map(name => [name, read(path.join(checkout, name))]);
-  applyInstall(plan());
-  for (const [name, text] of originals) assert.equal(read(path.join(checkout, name)), text);
-  assert.equal(fs.existsSync(path.join(legacy, 'SKILL.md')), false);
-  const help = spawnSync(process.execPath, [path.join(legacy, 'scripts/debate.mjs'), '--help'], { encoding: 'utf8' });
-  assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /plan <command>/);
-});
-
 test('a shared catalog parent stays linked and is installed only once', () => {
   const shared = path.dirname(target); const claudeSkills = path.join(home, '.claude/skills');
   fs.mkdirSync(shared, { recursive: true }); fs.mkdirSync(path.dirname(claudeSkills), { recursive: true });
@@ -159,14 +145,6 @@ test('a shared catalog parent stays linked and is installed only once', () => {
   assert.equal(fs.readlinkSync(claudeSkills), shared);
   assert.equal(fs.lstatSync(target).isDirectory(), true);
   assert.equal(fs.realpathSync(path.join(claudeSkills, 'cross-debate')), target);
-});
-
-test('an unselected host keeps its shared legacy registration', () => {
-  const shared = path.join(home, '.agents/skills/debate'); const legacy = path.join(home, '.claude/skills/debate');
-  fs.mkdirSync(path.dirname(shared), { recursive: true }); fs.mkdirSync(path.dirname(legacy), { recursive: true });
-  fs.symlinkSync(path.resolve('skills/cross-debate'), shared); fs.symlinkSync(shared, legacy);
-  const pending = plan({ hosts: ['codex'] }); assert.deepEqual(pending.retainedHosts, ['Claude Code']); applyInstall(pending);
-  assert.equal(fs.existsSync(path.join(legacy, 'SKILL.md')), true); assert.equal(fs.readlinkSync(legacy), shared);
 });
 
 test('reviewer settings changed during the wizard are not overwritten', async () => {
@@ -406,14 +384,21 @@ test('Codex merge handles dotted keys and inline features, rejecting unsupported
 
 test('an apply failure restores original settings and removes newly installed paths', () => {
   const original = '{"theme":"dark"}\n'; write(settings, original); write(config, JSON.stringify(fleet));
-  const legacy = path.join(home, '.agents/skills/debate');
-  const relative = path.relative(path.dirname(legacy), path.resolve('skills/cross-debate'));
-  fs.mkdirSync(path.dirname(legacy), { recursive: true }); fs.symlinkSync(relative, legacy);
   const beforeConfig = read(config); const pending = plan(); const blocker = path.join(home, 'not-a-directory');
   write(blocker, 'keep');
   pending.changes.push({ file: path.join(blocker, 'child'), kind: 'text', value: 'fail', before: '', previous: null });
   assert.throws(() => applyInstall(pending), /ENOTDIR/);
   assert.equal(read(settings), original); assert.equal(read(config), beforeConfig); assert.equal(read(blocker), 'keep');
-  assert.equal(fs.readlinkSync(legacy), relative);
   for (const file of [target, hooks, toml, path.join(home, '.claude/skills/cross-debate')]) assert.equal(fs.existsSync(file), false);
+});
+
+test('native prompt UI supports select, multiselect, text validation, confirm, and cancel', async () => {
+  const { createPrompt } = await import('../skills/cross-debate/scripts/lib/prompt.mjs');
+  const queue = ['1,2', '2', 'bad value', 'good', 'y', 'q'];
+  const ui = createPrompt({ read: () => queue.shift() ?? null, write: () => {}, tty: false });
+  assert.deepEqual(await ui.multiselect({ message: 'Hosts', options: [{ value: 'claude', label: 'Claude' }, { value: 'codex', label: 'Codex' }], required: true }), ['claude', 'codex']);
+  assert.equal(await ui.select({ message: 'Mode', options: [{ value: 'default', label: 'Default' }, { value: 'custom', label: 'Custom' }] }), 'custom');
+  assert.equal(await ui.text({ message: 'Model', validate: v => (v.includes(' ') ? 'no spaces' : undefined) }), 'good');
+  assert.equal(await ui.confirm({ message: 'Apply?', initialValue: false }), true);
+  assert.equal(ui.isCancel(await ui.select({ message: 'Abort', options: [{ value: 'a', label: 'A' }] })), true);
 });

@@ -5,9 +5,9 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import * as p from '@clack/prompts';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import { hookEntries, mergeHooks, opencodePlugin, buildLane, reviewerReadiness } from '../skills/cross-debate/scripts/setup.mjs';
+import { createPrompt } from '../skills/cross-debate/scripts/lib/prompt.mjs';
 import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { globalConfigPath, parseConfigDocument } from '../skills/cross-debate/vendor/delegate-skills/delegate-setup/scripts/config.mjs';
 import { CLAUDE_EFFORT } from '../skills/cross-debate/vendor/delegate-skills/delegate-setup/scripts/implementers.mjs';
@@ -176,22 +176,10 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
       add(file, 'text', mergeCodex(read(file), debateHome()));
     }
   }
-  // Old commands keep working, but the old name no longer appears as a second skill.
-  const sharedLegacy = path.join(path.dirname(target), 'debate');
-  const retainedHosts = fs.existsSync(sharedLegacy) ? Object.entries(homes).filter(([host, home]) => {
-    const legacy = path.join(home, 'skills', 'debate');
-    return !hosts.includes(host) && fs.existsSync(legacy) && physicalPath(legacy) === physicalPath(sharedLegacy);
-  }).map(([host]) => labels[host]) : [];
-  const catalogs = new Set([path.dirname(target), ...hosts.map(host => path.join(homes[host], 'skills'))]);
-  for (const catalog of catalogs) {
-    const legacy = path.join(catalog, 'debate');
-    if (retainedHosts.length && slot(legacy) === slot(sharedLegacy)) continue;
-    if (stat(legacy) && ownedSkill(legacy)) add(legacy, 'compat', target);
-  }
-  return { changes, cwd, target, retainedHosts, codexCommands };
+  return { changes, cwd, target, codexCommands };
 }
 
-/** Back up entries themselves (never symlink referents); restore files if applying fails. */
+/** Back up user settings/config (never the owned skill dir or symlink referents); restore files if applying fails. */
 export function applyInstall(plan) {
   const backupRoot = path.join(debateHome(), 'install-backups', randomUUID());
   const applied = [];
@@ -202,9 +190,10 @@ export function applyInstall(plan) {
       if (current?.ino !== previous?.ino || current?.mtimeMs !== previous?.mtimeMs || (kind === 'text' && read(file) !== before)) {
         throw new Error(`${file} changed while the installer was open; rerun to review the new settings`);
       }
-      const backup = path.join(backupRoot, String(applied.length));
+      const shouldBackup = Boolean(previous) && kind !== 'copy';
+      const backup = shouldBackup ? path.join(backupRoot, String(applied.length)) : null;
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      if (previous) {
+      if (shouldBackup) {
         fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
         fs.cpSync(file, backup, { recursive: true, verbatimSymlinks: true });
       }
@@ -217,24 +206,22 @@ export function applyInstall(plan) {
           writeAtomic(path.join(file, 'VERSION'), `${version}\n`);
         }
         else if (kind === 'link') fs.symlinkSync(value, file, 'dir');
-        else {
-          fs.mkdirSync(file);
-          for (const name of ['scripts', 'references', 'assets', 'vendor']) fs.symlinkSync(path.join(value, name), path.join(file, name), 'dir');
-        }
       }
     }
   } catch (error) {
     for (const { file, backup, previous } of applied.reverse()) {
       try {
+        if (!backup && previous) continue;
         fs.rmSync(file, { recursive: true, force: true });
-        if (previous?.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(backup), file, 'dir');
-        else if (previous) fs.cpSync(backup, file, { recursive: true, verbatimSymlinks: true });
+        if (previous?.isSymbolicLink() && backup) fs.symlinkSync(fs.readlinkSync(backup), file, 'dir');
+        else if (previous && backup) fs.cpSync(backup, file, { recursive: true, verbatimSymlinks: true });
       } catch (restore) { error.message += `\nRestore ${file} from ${backup}: ${restore.message}`; }
     }
     throw error;
   }
-  if (fs.existsSync(backupRoot)) {
-    writeAtomic(path.join(backupRoot, 'manifest.json'), json(applied.map(({ file, backup }) => ({ file, backup }))));
+  const backedUp = applied.filter(({ backup }) => Boolean(backup));
+  if (backedUp.length && fs.existsSync(backupRoot)) {
+    writeAtomic(path.join(backupRoot, 'manifest.json'), json(backedUp.map(({ file, backup }) => ({ file, backup }))));
     return backupRoot;
   }
   return null;
@@ -253,7 +240,7 @@ export function backupCodexConfig(backupRoot) {
   return root;
 }
 
-export async function install(ui = p, cwd = process.cwd()) {
+export async function install(ui = createPrompt(), cwd = process.cwd()) {
   const ask = async (type, options) => {
     const answer = await ui[type](options);
     if (ui.isCancel(answer)) throw new Error('cancelled');
@@ -363,7 +350,6 @@ export async function install(ui = p, cwd = process.cwd()) {
         ...(lanes[`plan-debate-${h}`] ? [`${labels[h]} plans: second opinion from ${describe(lanes[`plan-debate-${h}`])}`] : []),
       ]),
       ...(sameModel.length ? [`The Lead reviewer and Challenger use the same model (${sameModel.join(', ')}), so they'll tend to make the same mistakes. Pick different families if you can.`] : []),
-      ...(plan.retainedHosts.length ? [`Keeping the legacy debate registration for ${plan.retainedHosts.join(', ')}. Select those hosts on a later run to finish migration.`] : []),
       `Current directory: ${scope.identity ? `${compact(scope.identity.worktreeRoot)} (${scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? 'automatic reviews on' : 'explicit opt-out'})` : 'not a Git repository; no automatic reviews here'}`,
       'Automatic reviews run in every Git project by default and consume reviewer-provider usage.',
       'Updating activates existing Git projects unless they already have an explicit opt-out.',
