@@ -128,7 +128,7 @@ export function dispatch({ role, who, brief, cwd, outDir, timeout }) {
  * Run an ordered candidate chain `[primary, ...fallbacks]` for a role, failing over ONLY on verified
  * terminal `rate_limited` failures. Preserves failed attempts inside `<outDir>/<role>.failovers/`.
  */
-export function dispatchWithFallback({ role, chain, brief, cwd, outDir, timeout }) {
+export function dispatchWithFallback({ role, chain, brief, buildBriefForCandidate, cwd, outDir, timeout }) {
   if (!Array.isArray(chain) || !chain.length) throw new Error(`${role}: at least one reviewer candidate is required`);
   const dir = path.join(outDir, role);
   const archiveRoot = path.join(outDir, `${role}.failovers`);
@@ -139,9 +139,12 @@ export function dispatchWithFallback({ role, chain, brief, cwd, outDir, timeout 
   const failovers = [];
   for (let i = 0; i < chain.length; i++) {
     const candidate = chain[i];
-    const outcome = runSingleCandidate({ role, who: candidate, brief, cwd, dir, timeout });
+    const built = typeof buildBriefForCandidate === 'function' ? buildBriefForCandidate(candidate) : null;
+    const candidateBrief = built && typeof built === 'object' ? built.brief : (built ?? brief);
+    const candidateMeta = built && typeof built === 'object' ? built.meta : undefined;
+    const outcome = runSingleCandidate({ role, who: candidate, brief: candidateBrief, cwd, dir, timeout });
     if (outcome.ok) {
-      return { text: outcome.text, seconds: outcome.seconds, who: stripRoleFallbacks(candidate), candidateIndex: i, failovers };
+      return { text: outcome.text, seconds: outcome.seconds, who: stripRoleFallbacks(candidate), candidateIndex: i, failovers, meta: candidateMeta };
     }
     const details = failureDetails(outcome.result || {}, outcome.failure, outcome.error, role);
     const eligible = isRateLimitedFailoverEligible({ result: outcome.result, failure: outcome.failure, failureDetails: details });
@@ -171,6 +174,7 @@ export function dispatchWithFallback({ role, chain, brief, cwd, outDir, timeout 
     err.failovers = failovers;
     err.seconds = outcome.seconds;
     err.failureDetails = details;
+    err.meta = candidateMeta;
     throw err;
   }
   throw new Error(`${role}: fallback chain exhausted`);
