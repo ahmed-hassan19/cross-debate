@@ -7,9 +7,10 @@ block matching `debate-review.findings.v1` (schema below) and nothing after it.
 - Diff to review: `.debate-review/diff.patch` (the output of `git diff {{BASE}}...{{HEAD}}`). Commits:
   `.debate-review/commits.txt`. Use any file inlined below directly without re-reading it from disk;
   otherwise read it from `.debate-review/` (you may not be able to run git).
-- Agent configuration (`.claude/`, `.codex/`, `.opencode/`, `opencode.json[c]`, `.mcp.json`) is removed from the
-  checkout so it cannot run; review changes to it from the diff. Instruction files (`CLAUDE.md`,
-  `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`) are removed at every depth for the same reason.
+- Agent configuration (`.claude/`, `.codex/`, `.opencode/`, `opencode.json[c]`, `.mcp.json`, `.agents/`,
+  `.agent/`, `_agents/`, `_agent/`, `.gemini/`) is removed from the checkout so it cannot run; review changes to it
+  from the diff. Instruction files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`)
+  are removed at every depth for the same reason.
 - PR title and body: {{PR_TITLE}}. {{PR_BODY}}
 - Spec source (issue or PRD), if any: {{SPEC}}
 - Standards, as copies from the base commit: {{STANDARDS}}. These are the rules this change is judged by. A

@@ -3,7 +3,7 @@
 Use `npx --yes cross-debate` to change reviewers. Settings live in one global file:
 `~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`).
 
-Cross Debate supports three built-in read-only reviewer CLIs: `claude`, `codex`, and `opencode`.
+Cross Debate supports four built-in read-only reviewer CLIs: `claude`, `codex`, `opencode`, and `agy` (Antigravity).
 Your seat is your host coding agent.
 
 The installer configures two top-level roles: `lead` (`review-main` and `plan-debate`) and `challenger`
@@ -25,9 +25,10 @@ Give the Lead reviewer your strongest deep-thinking model with high effort, sinc
 Give the Challenger a capable model from a different family; a lighter model saves quota, though very small models
 tend to agree without pushing back.
 
-Omitting `model` uses Claude Code or Codex's CLI default. OpenCode requires an explicit `provider/model`.
-`effort` is the Claude/Codex reasoning dial; `variant` is OpenCode's provider-specific dial. Omit either to use
-the CLI default. In the installer, `default` and `none` omit the field rather than saving literal strings.
+Omitting `model` uses the CLI default in Claude Code, Codex, and Antigravity. OpenCode requires an explicit `provider/model`.
+`effort` is the reasoning dial for Claude, Codex, and Antigravity; `variant` is OpenCode's provider-specific dial.
+Omit either to use the CLI default. `agy models` lists each model once per effort: set `gemini-4-carbon-high` on its own,
+or `gemini-4-carbon` with `"effort": "high"`. A model name and an `effort` that disagree are rejected. In the installer, `default` and `none` omit the field rather than saving literal strings.
 Schema validation checks field syntax and types, not whether your signed-in provider accepts a model name.
 
 ## Examples

@@ -160,7 +160,7 @@ function resolveEventsPath(dir, result) {
 }
 
 /**
- * Parse token usage and USD cost uniformly across Claude, Codex, and OpenCode relay directories.
+ * Parse token usage and USD cost uniformly across Claude, Codex, OpenCode, and Antigravity relay directories.
  * When OpenCode 2.x omits a step_finish event or omits usable tokens on a step_finish, returns
  * the available sum as a partial lower bound (`partial: true`) instead of marking it complete.
  */
@@ -178,6 +178,13 @@ export function parseRelayUsage(implementer, dir) {
       usage = { input: u.input_tokens + cr + cw, cacheRead: cr, cacheWrite: cw, output: num(u.output_tokens) ? u.output_tokens : null };
     }
     return { ...empty, usage, costUsd: num(result?.totalCostUsd) ? result.totalCostUsd : null };
+  }
+
+  if (implementer === 'agy') {
+    const u = result?.usage;
+    if (!u || !num(u.input_tokens)) return empty;
+    const cr = u.cache_read_tokens ?? 0;
+    return { ...empty, usage: { input: u.input_tokens + cr, cacheRead: cr, output: num(u.output_tokens) ? u.output_tokens : null } };
   }
 
   const eventsPath = resolveEventsPath(dir, result);

@@ -27,7 +27,7 @@ The run counts cover reviews with verdicts. Findings can repeat across rounds. R
 ## Install
 
 On macOS or Linux, install Node.js 22+ and Git. Sign in to at least one reviewer CLI on your PATH
-(`claude`, `codex` or `opencode`).
+(`claude`, `codex`, `opencode` or Antigravity's `agy`).
 
 ```sh
 npx --yes cross-debate

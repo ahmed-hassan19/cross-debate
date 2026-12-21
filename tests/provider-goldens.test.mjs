@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runRelay, runRelayAsync, resetOpencodeMajor } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { runRelay, runRelayAsync, resetOpencodeMajor, usageFromRelayDir } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { dispatch } from '../skills/cross-debate/scripts/lib/reviewers/index.mjs';
+import { agyWorkspaceLaunchers } from '../skills/cross-debate/scripts/lib/reviewers/agy.mjs';
 import { failureDetails, isRateLimitedFailoverEligible } from '../skills/cross-debate/scripts/lib/recovery.mjs';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-goldens-')));
@@ -125,6 +126,25 @@ fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({
 console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-oc-1', part: {} }));
 console.log(JSON.stringify({ type: 'text', sessionID: 'ses-oc-1', part: { id: 'p1', type: 'text', text: '{"ok":true}' } }));
 console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-oc-1', part: { cost: 0.05, tokens: { input: 300, output: 20, reasoning: 10, cache: { read: 100, write: 0 } } } }));
+`, { mode: 0o755 });
+
+// Fake Antigravity CLI: replays a trimmed real stream, or prints FAKE_AGY_RESULT as its result event.
+fs.writeFileSync(path.join(bin, 'agy'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('1.6.1'); process.exit(0); }
+fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({
+  argv: args,
+  stdin: fs.readFileSync(0, 'utf8'),
+  settings: JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8')),
+  child: process.env.DEBATE_CHILD ?? null,
+}));
+if (process.env.FAKE_AGY_RESULT) {
+  const result = JSON.parse(process.env.FAKE_AGY_RESULT);
+  console.log(JSON.stringify({ event: 'result', result }));
+  process.exit(result.status === 'SUCCESS' ? 0 : 1);
+}
+process.stdout.write(fs.readFileSync(${JSON.stringify(new URL('fixtures/agy-stream.jsonl', import.meta.url).pathname)}, 'utf8'));
 `, { mode: 0o755 });
 
 function makeRepo(name) {
@@ -339,4 +359,90 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
   assert.equal(cap1.argv[cap1.argv.indexOf('--model') + 1], 'prov/mod');
   assert.equal(cap1.argv[cap1.argv.indexOf('--variant') + 1], 'low');
   assert.equal(cap1.argv.includes('--auto'), false);
+});
+
+async function relayAgy(name, cwd, options = {}) {
+  const outDir = path.join(scratch, `out-agy-${name}`);
+  fs.mkdirSync(outDir, { recursive: true });
+  const briefPath = path.join(outDir, 'brief.md');
+  fs.writeFileSync(briefPath, 'Review "this"\nplan.');
+  process.env.CAPTURE_FILE = path.join(scratch, `cap-agy-${name}.json`);
+  const run = await runRelayAsync({ implementer: 'agy', dials: {}, briefPath, cwd, outDir, timeout: '10s', ...options });
+  return { run, outDir, capture: JSON.parse(fs.readFileSync(process.env.CAPTURE_FILE, 'utf8')) };
+}
+
+test('Antigravity golden: stream-json brief, deny rules, own config directory, and usage summed from this run\'s steps', async () => {
+  const { run, outDir, capture } = await relayAgy('fresh', makeRepo('agy-repo'), { dials: { model: 'gemini-4-carbon', effort: 'high' } });
+  assert.equal(run.exitCode, 0, run.stderrTail);
+  assert.deepEqual(capture.argv, [
+    '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
+    '--settings', path.join(outDir, 'profile.json'), `--gemini_dir=${path.join(process.env.DEBATE_HOME, 'agy-home')}`,
+    '--model', 'gemini-4-carbon', '--effort', 'high',
+  ]);
+  assert.deepEqual(capture.stdin.split('\n').filter(Boolean).map(line => JSON.parse(line)), [{ event: 'user', message: { content: 'Review "this"\nplan.' } }]);
+  assert.equal(capture.child, '1', 'the reviewer must be exempt from cross-debate hooks');
+  for (const tool of ['write_file', 'command', 'unsandboxed', 'read_url', 'execute_url', 'download_url', 'mcp']) assert.ok(capture.settings.permissions.deny.includes(`${tool}(*)`), tool);
+  assert.deepEqual(capture.settings.permissions.allow, ['read_file(*)']);
+  assert.equal(run.result.status, 'completed');
+  assert.equal(run.result.readOnlyViolation, false);
+  assert.equal(run.result.finalMessage, '{"ok":true}\n');
+  const usage = usageFromRelayDir('agy', outDir);
+  assert.equal(usage.sessionId, '6d3b93fd-7a39-4799-a0bc-62cff690cec2');
+  assert.deepEqual(usage.usage, { input: 2240 + 18338 + 2151 + 18531, cacheRead: 18338 + 18531, output: 45 + 144 }, 'the result event also counts earlier rounds');
+});
+
+test('Antigravity golden: a session resumes as a conversation in the same config directory', async () => {
+  const repo = makeRepo('agy-resume-repo');
+  const first = await relayAgy('round1', repo);
+  const second = await relayAgy('round2', repo, { extraArgs: ['--session', first.run.result.sessionId] });
+  assert.deepEqual(second.capture.argv.slice(-2), ['--conversation', first.run.result.sessionId]);
+  const geminiDir = ({ capture }) => capture.argv.find(arg => arg.startsWith('--gemini_dir='));
+  assert.equal(geminiDir(first), geminiDir(second));
+  assert.equal(second.run.result.resumed, true);
+});
+
+test('Antigravity golden: only a quota error is eligible for failover, and an empty answer is a failure', async () => {
+  const repo = makeRepo('agy-error-repo');
+  const base = { conversation_id: '', status: 'ERROR', response: '' };
+  const classify = async (name, result) => {
+    process.env.FAKE_AGY_RESULT = JSON.stringify(result);
+    try {
+      const { run } = await relayAgy(name, repo);
+      assert.equal(run.result.status, 'failed', name);
+      const details = failureDetails(run.result, 'relay', run.result.error, 'main');
+      return { error: run.result.error, eligible: isRateLimitedFailoverEligible({ result: run.result, failure: 'relay', failureDetails: details }) };
+    } finally { delete process.env.FAKE_AGY_RESULT; }
+  };
+  assert.equal((await classify('quota-text', { ...base, error: 'quota exceeded for this model' })).eligible, true);
+  assert.equal((await classify('quota-object', { ...base, error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'try again later' } })).eligible, true);
+  const model = await classify('bad-model', { ...base, error: 'invalid model selection (--model "nope"): model nope is not recognized' });
+  assert.equal(model.eligible, false);
+  assert.match(model.error, /agy returned status ERROR: invalid model selection/);
+  const empty = await classify('empty', { ...base, status: 'SUCCESS', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] });
+  assert.equal(empty.eligible, false);
+  assert.match(empty.error, /empty response; denied actions: read_file$/);
+});
+
+test('Antigravity refuses a checkout whose own hooks, MCP servers or plugins it would start', async () => {
+  const repo = makeRepo('agy-hooks-repo');
+  const nested = path.join(repo, 'pkg', 'src');
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.agents', 'skills'), { recursive: true });
+  assert.equal((await relayAgy('skills-only', nested)).run.result.status, 'completed', 'skills start nothing');
+  for (const rel of ['.agents/hooks.json', '_agent/mcp_config.json', 'pkg/.agent/plugins/p/plugin.json']) {
+    const file = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{}');
+    await assert.rejects(relayAgy('refused', nested), /agy refused: .*no way to turn them off/, rel);
+    fs.rmSync(file);
+    if (rel.includes('plugins')) fs.rmSync(path.join(repo, 'pkg/.agent'), { recursive: true });
+  }
+
+  const broken = path.join(scratch, 'agy-broken-repo');
+  fs.mkdirSync(path.join(broken, 'pkg'), { recursive: true });
+  fs.mkdirSync(path.join(broken, '.agents'));
+  fs.writeFileSync(path.join(broken, '.agents/hooks.json'), '{}');
+  assert.deepEqual(agyWorkspaceLaunchers(path.join(broken, 'pkg')), [], 'agy reads nothing above cwd outside a repository');
+  fs.writeFileSync(path.join(broken, '.git'), '');
+  assert.equal(agyWorkspaceLaunchers(path.join(broken, 'pkg')).length, 1, 'a repository git cannot open is still searched to its root');
 });

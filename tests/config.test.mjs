@@ -50,6 +50,14 @@ test('parseConfigDocument validates cross-debate.config.v1 schema and rejects un
   }
 });
 
+test('agy reviewers take a model and effort, but not an effort that contradicts the model name', () => {
+  const parse = lead => parseConfigDocument(JSON.stringify({ version: CONFIG_VERSION, lead }), 'test');
+  for (const lead of [{ cli: 'agy' }, { cli: 'agy', model: 'gemini-4-carbon', effort: 'high' }, { cli: 'agy', model: 'gemini-4-carbon-high', effort: 'high' }]) assert.equal(parse(lead).ok, true, JSON.stringify(lead));
+  assert.match(parse({ cli: 'agy', model: 'gemini-4-carbon-low', effort: 'high' }).error, /already sets effort low; use gemini-4-carbon with effort high/);
+  assert.match(parse({ cli: 'agy', model: 'x', variant: 'high' }).error, /unsupported field "variant" for agy/);
+  assert.match(parse({ cli: 'agy', model: '-x' }).error, /unsupported characters for agy/);
+});
+
 test('materializeConfig expands lead/challenger into effective lanes, honors explicit lane overrides, and merges inline fallbacks', () => {
   const { lanes, settings } = materializeConfig({
     version: CONFIG_VERSION,

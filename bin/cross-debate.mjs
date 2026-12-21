@@ -191,7 +191,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
   try {
     if (!onPath('git')) throw new Error('Install Git, then rerun cross-debate.');
     const available = reviewerCLIs.filter(onPath);
-    if (!available.length) throw new Error('Install and sign in to Claude Code, Codex, or OpenCode first, then rerun cross-debate.');
+    if (!available.length) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-debate.');
     const homes = hostHomes();
     const detected = Object.keys(labels).filter(host => fs.existsSync(homes[host]) || onPath(host === 'cursor' ? 'cursor-agent' : host));
     const hosts = await ask('multiselect', {

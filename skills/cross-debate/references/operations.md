@@ -97,8 +97,8 @@ One automatic retry is allowed per run across all rounds. A rate-limited failure
 You can configure ordered fallback chains in `~/.config/cross-debate/config.json` (or under `$XDG_CONFIG_HOME/cross-debate/config.json`) via inline `fallbacks` on `lead`/`challenger`/lane entries, per lane under `fallbackLanes`, or per CLI under `fallbackByCli` (up to 5 global targets per key, each a named lane or inline `{ cli, model?, effort?|variant? }`). Run `setup doctor` to validate every configured fallback binding, flag same-CLI entries in `fallbackByCli`, and check isolated OpenCode model reachability.
 
 - **Resolution precedence:** the first matching tier wins (replace, not append): (1) explicit `fallbackLanes[primaryLane]` (or inline `fallbacks` on that lane), (2) seat-base `fallbackLanes[seatBaseLane]` for `plan-main-<seat>` / `plan-debate-<seat>` when not manually overridden, (3) `fallbackByCli[cli]`, which applies regardless of lane name, model, manual `--main-lane` / `--debate-lane` / `--reviewer-lane` override, or direct `review --main <cli>` / `--debate <cli>` usage. Setting an entry to `[]` explicitly opts that key out and suppresses lower tiers. The optional `plan-judge` lane stays excluded from automatic failover.
-- **Global-only bindings and CLI validation:** every target in `fallbackLanes` or `fallbackByCli` must resolve from global `config.json` and use a built-in read-only reviewer CLI (`claude`, `codex`, or `opencode`). Project-local `.delegate/config.json` and `.cross-debate/config.json` files are ignored. A fallback targeting the same CLI is allowed (for example across independent providers in `opencode`), with self-lane loops stripped and a warning surfaced by `setup doctor`.
-- **Strict trigger rules:** automatic failover runs only on a verified terminal `rate_limited` failure (`status: "failed"`, `signal: null`, no read-only violation). It never triggers on `read_only_violation`, `sandbox_denied`, `timeout`, `stalled`, `aborted`, `*_unavailable`, `bad_output`, `worker_died`, or preflight errors. Terminal structured error events in `events.jsonl` take precedence over stderr; when no terminal error event is emitted, a rate-limit match in the runner error or non-retry stderr also triggers failover. OpenCode rate-limit failover remains unverified against a live OpenCode rate-limit trace.
+- **Global-only bindings and CLI validation:** every target in `fallbackLanes` or `fallbackByCli` must resolve from global `config.json` and use a built-in read-only reviewer CLI (`claude`, `codex`, `opencode`, or `agy`). Project-local `.delegate/config.json` and `.cross-debate/config.json` files are ignored. A fallback targeting the same CLI is allowed (for example across independent providers in `opencode`), with self-lane loops stripped and a warning surfaced by `setup doctor`.
+- **Strict trigger rules:** automatic failover runs only on a verified terminal `rate_limited` failure (`status: "failed"`, `signal: null`, no read-only violation). It never triggers on `read_only_violation`, `sandbox_denied`, `timeout`, `stalled`, `aborted`, `*_unavailable`, `bad_output`, `worker_died`, or preflight errors. Terminal structured error events in `events.jsonl` take precedence over stderr; when no terminal error event is emitted, a rate-limit match in the runner error or non-retry stderr also triggers failover. OpenCode and Antigravity rate-limit failover remain unverified against a live rate-limit trace.
 - **No cross-round stickiness:** every round starts at the configured primary lane. When neither `fallbackLanes` nor `fallbackByCli` matches, no automatic switching happens. Rate-limit detection still reads terminal structured error events from the tail of `events.jsonl` globally, so events-only usage limits are classified as `rate_limited` even without configured fallbacks.
 - **Exhaustion and privacy:** if every fallback in a chain hits `rate_limited`, the automatic retry is spent immediately and the run stops for user decision with all reported reset hints. Failover history and any reduced-diversity warning stay in local run artifacts and are never written into GitHub PR bodies or finished plan files.
 
@@ -201,6 +201,20 @@ load. `setup doctor` lists the models an isolated server reaches with those plug
 would refuse. On 1.x, where `--standalone` isolation is unavailable, doctor warns that reviewers are not isolated. When
 `opencode --version` cannot be read, reviewers still request isolation; the runner probes again and refuses it on 1.x.
 
+### Antigravity reviewers
+
+An `agy` reviewer may read files. Deny rules block edits, commands, URLs and MCP tools, for its subagents too.
+It keeps its own config and conversations in `agy-home` under `DEBATE_HOME`, so your `~/.gemini` hooks, MCP servers,
+skills and `GEMINI.md` do not load. Your Antigravity sign-in still applies on macOS, where it lives in the
+keychain; Linux is untested. Later plan rounds resume the reviewer's
+conversation from that directory.
+
+`agy` always starts hooks, MCP servers and plugins it finds in a repository's `.agents`, `.agent`, `_agents` or `_agent`
+directory, and has no setting to stop that. Plan reviews and judges run in your real checkout, so they refuse to
+launch `agy` when one of those directories, from the working directory up to the repository root, contains `hooks.json`,
+`mcp_config.json` or `plugins`. `setup doctor` warns about it. Use another reviewer for plans there. Code reviews still
+work, because their disposable checkout has those directories removed.
+
 Review child processes set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` so Claude reviewers do not add advisor calls
 inside a cross-debate pass. This covers plan reviews, judges, and code/PR reviews, including retries. The
 parent process and saved Claude advisor preference are unchanged.
@@ -238,4 +252,4 @@ Then close your agent sessions and remove the following entries in your editor. 
 
 Custom `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_CONFIG_HOME` change those locations. If upgrading left a `skills/debate` compatibility directory, remove it only after checking no other host still uses it. In Codex's `config.toml`, remove this skill's state path from `sandbox_workspace_write.writable_roots` if nothing else uses it; leave other roots and the shared `features.hooks` setting intact.
 
-Remove `~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`) if you no longer need reviewer configuration. Keep `~/.local/share/debate` (or `DEBATE_HOME`) and `~/.cache/debate-review` if you want review history and installer backups; deleting them is optional. Restart the agent after removal.
+Remove `~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`) if you no longer need reviewer configuration. Keep `~/.local/share/debate` (or `DEBATE_HOME`) and `~/.cache/debate-review` if you want review history, Antigravity reviewer conversations and installer backups; deleting them is optional. Restart the agent after removal.
