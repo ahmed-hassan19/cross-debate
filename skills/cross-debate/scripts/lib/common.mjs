@@ -14,6 +14,7 @@ import {
   CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES,
   globalConfigPath, loadGlobalConfig, validateFallbackLanes, validateFallbackByCli,
 } from './config.mjs';
+import { runCodex } from './reviewers/codex.mjs';
 
 export { CLI_REGISTRY as IMPLEMENTER_BY_KEY, CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes, validateFallbackByCli };
 
@@ -1217,8 +1218,37 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
 export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [], relay = findScript(`${implementer}-delegate`, 'relay.mjs') }) {
   return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...isolationArgs(implementer), ...extraArgs];
 }
-/** Run one relay read-only asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
-export function runRelayAsync(options) {
+function hasRelayOverride(implementer) {
+  const dir = process.env.DELEGATE_SKILLS_DIR;
+  if (!dir) return false;
+  return fs.existsSync(path.join(dir, `${implementer}-delegate`, 'scripts', 'relay.mjs'));
+}
+
+/** Run one reviewer read-only asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
+export async function runRelayAsync(options) {
+  if (options.implementer === 'codex' && !hasRelayOverride('codex')) {
+    const iso = prepareCodexIsolation({
+      implementer: 'codex',
+      extraArgs: options.extraArgs,
+      env: childEnv(options.env),
+      codexHomeDir: options.codexHomeDir,
+    });
+    try {
+      return await runCodex({
+        dials: options.dials,
+        briefPath: options.briefPath,
+        brief: options.brief,
+        cwd: options.cwd,
+        outDir: options.outDir,
+        timeout: options.timeout,
+        extraArgs: options.extraArgs,
+        env: iso.env,
+        inheritStderr: Boolean(options.inheritStderr),
+      });
+    } finally {
+      iso.cleanup();
+    }
+  }
   const started = Date.now();
   return new Promise((resolve, reject) => {
     let iso = null;
