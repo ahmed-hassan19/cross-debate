@@ -569,7 +569,7 @@ test('review routing follows lane bindings and code preflight accepts the config
   assert.equal(recovery.orchestratorModel(HOME, run), null);
 });
 
-test('--help never launches a model and exits 0; helper imports have no CLI side effects', () => {
+test('--help never launches a model and exits 0; helper imports have no CLI side effects', async () => {
   const beforeRuns = fs.readdirSync(path.join(HOME, 'runs'));
   const helps = [[], ['plan'], ['code'], ['review'], ['hook'], ['setup']];
   for (const args of helps) {
@@ -610,7 +610,7 @@ test('--help never launches a model and exits 0; helper imports have no CLI side
   process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '0';
   try {
     for (const implementer of ['codex', 'opencode', 'claude']) {
-      const relay = common.runRelay({ implementer, lane: 'test', briefPath: plan.TEMPLATE_PATH, cwd: SCRATCH, outDir: path.join(SCRATCH, `args-${implementer}`), timeout: '1s' });
+      const relay = await common.runRelay({ implementer, lane: 'test', briefPath: plan.TEMPLATE_PATH, cwd: SCRATCH, outDir: path.join(SCRATCH, `args-${implementer}`), timeout: '1s' });
       assert.equal(relay.exitCode, 0);
       assert.equal(relay.result.advisorDisabled, '1');
       assert.equal(process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL, '0');

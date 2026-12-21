@@ -1,11 +1,10 @@
 // Send a brief to an implementer through its delegate-skills relay, read-only, and get the JSON back.
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './shell.mjs';
 import {
   findScript, loadLaneConfig, readSettings, debateHome, nowIso, relaySupportsReadOnly,
-  childEnv, cliCommand, laneDials, relayArgs, isolationHint, prepareCodexIsolation,
+  cliCommand, laneDials, isolationHint, runRelayAsync,
   extractJson as extractJsonDocument, writeJson, relocateResultPaths,
 } from './common.mjs';
 import { failureDetails, isRateLimitedFailoverEligible, resolveFallbackChain } from './recovery.mjs';
@@ -65,7 +64,7 @@ export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, hom
 
 // ---------- dispatch ----------
 
-function runSingleCandidate({ role, who, brief, cwd, dir, timeout }) {
+async function runSingleCandidate({ role, who, brief, cwd, dir, timeout }) {
   const relay = findScript(`${who.implementer}-delegate`, 'relay.mjs');
   if (!relaySupportsReadOnly(relay)) {
     throw new Error(`${who.implementer}-delegate has no --read-only mode; choose another ${role} implementer`);
@@ -76,24 +75,25 @@ function runSingleCandidate({ role, who, brief, cwd, dir, timeout }) {
   const briefPath = path.join(dir, 'brief.md');
   fs.writeFileSync(briefPath, brief);
 
-  const args = relayArgs({ implementer: who.implementer, dials: who.dials, briefPath, cwd, outDir: dir, timeout, relay });
-
   log(`${role}: ${who.implementer}${who.lane ? ` (lane ${who.lane})` : ''} …`);
-  const started = Date.now();
-  const iso = prepareCodexIsolation({ implementer: who.implementer, env: childEnv(NO_PROJECT_INSTRUCTIONS) });
-  let proc;
-  try {
-    proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'], env: iso.env });
-  } finally {
-    iso.cleanup();
-  }
-  const seconds = Math.round((Date.now() - started) / 1000);
+  const run = await runRelayAsync({
+    implementer: who.implementer,
+    dials: who.dials,
+    briefPath,
+    cwd,
+    outDir: dir,
+    timeout,
+    relay,
+    env: NO_PROJECT_INSTRUCTIONS,
+    inheritStderr: true,
+  });
+  const seconds = run.seconds;
 
   const resultPath = path.join(dir, 'result.json');
   if (!fs.existsSync(resultPath)) {
-    return { ok: false, seconds, result: null, failure: 'relay', error: `${role}: relay exited ${proc.status} without writing result.json` };
+    return { ok: false, seconds, result: null, failure: 'relay', error: `${role}: relay exited ${run.exitCode} without writing result.json` };
   }
-  const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  const result = run.result ?? JSON.parse(fs.readFileSync(resultPath, 'utf8'));
   if (result.readOnlyViolation === true) {
     return { ok: false, seconds, result, failure: 'read_only_violation', error: `${role}: relay reported a read-only violation; its output is discarded (inspect ${dir})` };
   }
@@ -110,9 +110,9 @@ function runSingleCandidate({ role, who, brief, cwd, dir, timeout }) {
  * Run one implementer on a brief, read-only, inside `cwd`. Artifacts land in `<outDir>/<role>/`.
  * Returns { text, seconds } where text is the implementer's final message.
  */
-export function dispatch({ role, who, brief, cwd, outDir, timeout }) {
+export async function dispatch({ role, who, brief, cwd, outDir, timeout }) {
   const dir = path.join(outDir, role);
-  const outcome = runSingleCandidate({ role, who, brief, cwd, dir, timeout });
+  const outcome = await runSingleCandidate({ role, who, brief, cwd, dir, timeout });
   if (!outcome.ok) throw new Error(outcome.error);
   return { text: outcome.text, seconds: outcome.seconds };
 }
@@ -121,7 +121,7 @@ export function dispatch({ role, who, brief, cwd, outDir, timeout }) {
  * Run an ordered candidate chain `[primary, ...fallbacks]` for a role, failing over ONLY on verified
  * terminal `rate_limited` failures. Preserves failed attempts inside `<outDir>/<role>.failovers/`.
  */
-export function dispatchWithFallback({ role, chain, brief, buildBriefForCandidate, cwd, outDir, timeout }) {
+export async function dispatchWithFallback({ role, chain, brief, buildBriefForCandidate, cwd, outDir, timeout }) {
   if (!Array.isArray(chain) || !chain.length) throw new Error(`${role}: at least one reviewer candidate is required`);
   const dir = path.join(outDir, role);
   const archiveRoot = path.join(outDir, `${role}.failovers`);
@@ -135,7 +135,7 @@ export function dispatchWithFallback({ role, chain, brief, buildBriefForCandidat
     const built = typeof buildBriefForCandidate === 'function' ? buildBriefForCandidate(candidate) : null;
     const candidateBrief = built && typeof built === 'object' ? built.brief : (built ?? brief);
     const candidateMeta = built && typeof built === 'object' ? built.meta : undefined;
-    const outcome = runSingleCandidate({ role, who: candidate, brief: candidateBrief, cwd, dir, timeout });
+    const outcome = await runSingleCandidate({ role, who: candidate, brief: candidateBrief, cwd, dir, timeout });
     if (outcome.ok) {
       return { text: outcome.text, seconds: outcome.seconds, who: stripRoleFallbacks(candidate), candidateIndex: i, failovers, meta: candidateMeta };
     }

@@ -1217,21 +1217,7 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
 export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [], relay = findScript(`${implementer}-delegate`, 'relay.mjs') }) {
   return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...isolationArgs(implementer), ...extraArgs];
 }
-/** Run one relay read-only. Returns { result, seconds, exitCode } where result is result.json or null. */
-export function runRelay(options) {
-  const started = Date.now();
-  const args = relayArgs(options);
-  const iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env), codexHomeDir: options.codexHomeDir });
-  let proc;
-  try {
-    proc = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: iso.env });
-  } finally {
-    iso.cleanup();
-  }
-  const seconds = Math.round((Date.now() - started) / 1000);
-  const result = readJsonIfExists(path.join(options.outDir, 'result.json'));
-  return { exitCode: proc.status, signal: proc.signal, stderrTail: String(proc.stderr || '').split('\n').slice(-20).join('\n'), result, seconds };
-}
+/** Run one relay read-only asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
 export function runRelayAsync(options) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
@@ -1239,18 +1225,36 @@ export function runRelayAsync(options) {
     try {
       const args = relayArgs(options);
       iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env), codexHomeDir: options.codexHomeDir });
-      const child = execFile(process.execPath, args, { maxBuffer: 64 * 1024 * 1024, env: iso.env }, (error, stdout, stderr) => {
-        iso.cleanup();
-        resolve({ exitCode: error ? (Number.isInteger(error.code) ? error.code : 1) : 0,
-          stderrTail: (stderr || '').split('\n').slice(-20).join('\n'), seconds: Math.round((Date.now() - started) / 1000) });
+      const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env: iso.env });
+      const stderrChunks = [];
+      child.stdout?.resume();
+      child.stderr?.on('data', (chunk) => {
+        if (options.inheritStderr) process.stderr.write(chunk);
+        stderrChunks.push(chunk);
       });
-      child.stdin.end();
+      child.on('error', (err) => {
+        iso?.cleanup();
+        reject(err);
+      });
+      child.on('close', (code, signal) => {
+        iso?.cleanup();
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        const result = readJsonIfExists(path.join(options.outDir, 'result.json'));
+        resolve({
+          exitCode: code,
+          signal: signal ?? null,
+          stderrTail: stderr.split('\n').slice(-20).join('\n'),
+          result,
+          seconds: Math.round((Date.now() - started) / 1000),
+        });
+      });
     } catch (err) {
       iso?.cleanup();
       reject(err);
     }
   });
 }
+export function runRelay(options) { return runRelayAsync(options); }
 export function spawnDetached(script, args, logPath, env) {
   fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
   const fd = fs.openSync(logPath, 'a', 0o600);

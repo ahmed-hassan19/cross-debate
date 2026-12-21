@@ -821,10 +821,10 @@ export async function main(argv) {
       if (!list?.length) return;
       warn(list.map(f => `${f.stage}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`));
     };
-    const runStage = (stage, roleKey, buildStageBrief, parseAndValidate) => {
+    const runStage = async (stage, roleKey, buildStageBrief, parseAndValidate) => {
       let stageRun;
       try {
-        stageRun = dispatchWithFallback({ role: stage, chain: chains[roleKey], buildBriefForCandidate: buildStageBrief, cwd: worktree, outDir, timeout: opts.timeout });
+        stageRun = await dispatchWithFallback({ role: stage, chain: chains[roleKey], buildBriefForCandidate: buildStageBrief, cwd: worktree, outDir, timeout: opts.timeout });
       } catch (err) {
         if (err && (err.who || err.failovers?.length || err.meta)) {
           if (err.meta) runLog.inlinedInputs[stage] = { totalBytes: err.meta.totalBytes, files: err.meta.files };
@@ -856,7 +856,7 @@ export async function main(argv) {
     const spec = opts.local ? 'none found, skip the Spec axis' : fetchSpec(target, pr, commits);
 
     const mainRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'main' });
-    const findings = runStage('main', 'main', (candidate) => {
+    const findings = await runStage('main', 'main', (candidate) => {
       const inlined = inlineForRole(true, true, candidate.implementer);
       return {
         brief: buildBrief('main', {
@@ -879,7 +879,7 @@ export async function main(argv) {
 
     const findingsJson = JSON.stringify(findings);
     const debateRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'debate' });
-    const debate = runStage('debate', 'debate', (candidate) => {
+    const debate = await runStage('debate', 'debate', (candidate) => {
       const inlined = inlineForRole(false, true, candidate.implementer);
       return {
         brief: buildBrief('debate', {
@@ -916,7 +916,7 @@ export async function main(argv) {
       const hasStandardsFinding = [...findings.findings, ...debate.new_findings].some(f => f.axis === 'standards');
       const finalRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'final' });
       const debateJson = JSON.stringify(debate);
-      finalDoc = runStage('final', chains.final ? 'final' : 'main', (candidate) => {
+      finalDoc = await runStage('final', chains.final ? 'final' : 'main', (candidate) => {
         const inlined = inlineForRole(false, hasStandardsFinding, candidate.implementer);
         return {
           brief: buildBrief('final', {

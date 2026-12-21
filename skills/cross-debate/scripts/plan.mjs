@@ -1213,7 +1213,7 @@ function waitCommand(flags) {
   printJson(doc, flags.compact);
   return 0;
 }
-function judgeCommand(flags) {
+async function judgeCommand(flags) {
   const home = debateHome(); requireWritableHome(home);
   let payload;
   if (flags.disputes) {
@@ -1234,7 +1234,7 @@ function judgeCommand(flags) {
     printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 180s --compact`) }));
   } else {
     setJudgePid(home, run.runId, roundNo, attempt.attempt, process.pid);
-    printJson(reviewDoc(runJudgeAttempt(home, run.runId, roundNo, attempt.attempt)));
+    printJson(reviewDoc(await runJudgeAttempt(home, run.runId, roundNo, attempt.attempt)));
   }
   return 0;
 }
@@ -1274,7 +1274,7 @@ async function workerCommand(flags) {
   return 0;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
@@ -1293,7 +1293,7 @@ export function main(argv) {
     case 'finish': return finishCommand(flags);
     case 'stats': return statsCommand(flags, debateHome());
     case '_worker': return workerCommand(flags);
-    case '_judge-worker': runJudgeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt)); return 0;
+    case '_judge-worker': await runJudgeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt)); return 0;
     default: throw usage(`unknown command ${cmd}`);
   }
 }

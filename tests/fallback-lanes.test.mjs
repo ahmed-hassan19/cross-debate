@@ -825,7 +825,7 @@ test('review: stage 3 (final) fails over cleanly while renderBody names stage-1 
   assert.equal(runLog.failovers[0].stage, 'final');
 });
 
-test('dispatchWithFallback: same-head rerun clears <role>.failovers without colliding or deleting unrelated sibling dirs; non-rate-limit failures never fail over', () => {
+test('dispatchWithFallback: same-head rerun clears <role>.failovers without colliding or deleting unrelated sibling dirs; non-rate-limit failures never fail over', async () => {
   const repo = makeRepo('repo-dispatch-rerun');
   const outDir = path.join(SCRATCH, 'custom-dispatch-out');
   const unrelatedDir = path.join(outDir, 'main-failover-notes');
@@ -852,13 +852,13 @@ test('dispatchWithFallback: same-head rerun clears <role>.failovers without coll
   process.env.DELEGATE_SKILLS_DIR = FAKE_SKILLS;
   process.env.FAKE_RELAY_SCENARIO = scenarioFile;
   try {
-    const first = dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
+    const first = await dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
     assert.equal(first.who.lane, 'review-lite');
     assert.equal(first.failovers.length, 1);
     assert.ok(fs.existsSync(path.join(outDir, 'main.failovers', 'attempt-1-review-main', 'result.json')));
 
     // Rerun on same outDir must not collide and must preserve unrelated sibling directory.
-    const second = dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
+    const second = await dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
     assert.equal(second.who.lane, 'review-lite');
     assert.equal(fs.readFileSync(path.join(unrelatedDir, 'keep.txt'), 'utf8'), 'keep me');
 
@@ -876,7 +876,7 @@ test('dispatchWithFallback: same-head rerun clears <role>.failovers without coll
           'claude:fallback-claude': { status: 'completed', finalMessage: '{"shouldNotRun":true}' },
         },
       }));
-      assert.throws(() => dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' }), Error, label);
+      await assert.rejects(() => dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' }), Error, label);
       const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
       assert.equal(calls.length, 1, `${label} must not invoke fallback`);
     }

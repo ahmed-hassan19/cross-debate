@@ -635,7 +635,7 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     return run;
   });
 }
-export function runCodeAttempt(home, runId, roundNo, attemptNo) {
+export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const run = loadRun(home, runId);
   const round = run.rounds[roundNo - 1];
   const attempt = round && round.attempts[attemptNo - 1];
@@ -677,7 +677,7 @@ export function waitForCodeRun(home, runId, maxWaitMs) {
   return waitForReview(home, runId, maxWaitMs);
 }
 
-function reviewCommand(flags) {
+async function reviewCommand(flags) {
   if ((flags.mainLane !== undefined || flags.debateLane !== undefined || flags.finalLane !== undefined) && !flags.resume) throw usage('lane overrides require a user-authorized resume');
   const home = debateHome();
   requireWritableHome(home);
@@ -729,7 +729,7 @@ function reviewCommand(flags) {
     printJson(codeDoc(loadRun(home, run.runId), { status: 'running', pid, wait: cliCommand(`code wait --run ${run.runId} --max-wait 180s --compact`) }));
     return 0;
   }
-  printJson(codeDoc(runCodeAttempt(home, run.runId, round.round, attempt.attempt)));
+  printJson(codeDoc(await runCodeAttempt(home, run.runId, round.round, attempt.attempt)));
   return 0;
 }
 function waitCommand(flags) {
@@ -1143,12 +1143,12 @@ function approveDeleteCommand(flags) {
     return 0;
   }, home);
 }
-function workerCommand(flags) {
-  runCodeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt));
+async function workerCommand(flags) {
+  await runCodeAttempt(debateHome(), validateRunId(flags.run), Number(flags.round), Number(flags.attempt));
   return 0;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {

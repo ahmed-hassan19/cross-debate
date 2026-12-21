@@ -356,7 +356,7 @@ fs.writeFileSync(a[a.indexOf('--out-dir') + 1] + '/result.json', JSON.stringify(
   process.env.DELEGATE_SKILLS_DIR = skills;
   try {
     const outDir = fs.mkdtempSync(path.join(SCRATCH, 'dispatch-'));
-    assert.throws(() => dispatch({ role: 'main', who: { implementer: 'claude' }, brief: 'b', cwd: SCRATCH, outDir, timeout: '1m' }), /read-only violation; its output is discarded/);
+    await assert.rejects(() => dispatch({ role: 'main', who: { implementer: 'claude' }, brief: 'b', cwd: SCRATCH, outDir, timeout: '1m' }), /read-only violation; its output is discarded/);
   } finally { delete process.env.DELEGATE_SKILLS_DIR; }
 });
 
@@ -459,7 +459,7 @@ test('dispatch never accepts a result.json left by an earlier run on the same he
   const { dispatch } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
   process.env.DELEGATE_SKILLS_DIR = skills;
   try {
-    assert.throws(() => dispatch({ role: 'main', who: { implementer: 'codex' }, brief: 'b', cwd: SCRATCH, outDir, timeout: 'x' }), /relay exited 2 without writing result\.json/);
+    await assert.rejects(() => dispatch({ role: 'main', who: { implementer: 'codex' }, brief: 'b', cwd: SCRATCH, outDir, timeout: 'x' }), /relay exited 2 without writing result\.json/);
   } finally { delete process.env.DELEGATE_SKILLS_DIR; }
 });
 
@@ -503,7 +503,7 @@ fs.writeFileSync(a[a.indexOf('--out-dir') + 1] + '/result.json', JSON.stringify(
 `);
   process.env.DELEGATE_SKILLS_DIR = skills;
   try {
-    dispatch({ role: 'main', who, brief: 'b', cwd: SCRATCH, outDir: fs.mkdtempSync(path.join(SCRATCH, 'argv-')), timeout: '1m' });
+    await dispatch({ role: 'main', who, brief: 'b', cwd: SCRATCH, outDir: fs.mkdtempSync(path.join(SCRATCH, 'argv-')), timeout: '1m' });
   } finally { delete process.env.DELEGATE_SKILLS_DIR; }
   const argv = JSON.parse(fs.readFileSync(record, 'utf8'));
   assert.equal(argv.includes('--lane'), false);

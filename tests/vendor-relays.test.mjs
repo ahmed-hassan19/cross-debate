@@ -48,7 +48,7 @@ fs.mkdirSync(cfgDir, { recursive: true });
 fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [keptPlugin] }));
 
 for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
-  test(`bundled Codex: ${shape} suppresses project docs and stays read-only`, () => {
+  test(`bundled Codex: ${shape} suppresses project docs and stays read-only`, async () => {
     const dir = fs.mkdtempSync(path.join(scratch, 'codex-'));
     const repo = path.join(dir, 'repo');
     fs.mkdirSync(repo);
@@ -58,7 +58,7 @@ for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
     const outDir = path.join(dir, 'output');
     let result;
     if (shape === 'dispatch') {
-      const response = dispatch({ role: 'main', who: { implementer: 'codex', dials: { model: 'review-model', effort: 'high' } },
+      const response = await dispatch({ role: 'main', who: { implementer: 'codex', dials: { model: 'review-model', effort: 'high' } },
         brief: 'Review only.', cwd: repo, outDir, timeout: '10s' });
       assert.equal(response.text, 'review complete');
       result = JSON.parse(fs.readFileSync(path.join(outDir, 'main', 'result.json')));
@@ -66,7 +66,7 @@ for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
       const briefPath = path.join(dir, 'brief.md');
       fs.writeFileSync(briefPath, 'Review only.');
       const dials = shape === 'judge' ? { model: 'judge-model', effort: 'medium' } : { model: 'review-model', effort: 'high' };
-      const response = runRelay({ implementer: 'codex', dials, briefPath, cwd: repo, outDir,
+      const response = await runRelay({ implementer: 'codex', dials, briefPath, cwd: repo, outDir,
         timeout: '10s', extraArgs: shape === 'resume' ? ['--session', 'thread-test'] : [] });
       assert.equal(response.exitCode, 0, response.stderrTail);
       result = response.result;
@@ -100,7 +100,7 @@ test('only a confirmed OpenCode 1.x drops isolation; an unreadable version still
   resetOpencodeMajor();
 });
 
-test('bundled OpenCode reports a summed cost only when every started step finished', () => {
+test('bundled OpenCode reports a summed cost only when every started step finished', async () => {
   const dir = fs.mkdtempSync(path.join(scratch, 'cost-'));
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo);
@@ -115,7 +115,7 @@ test('bundled OpenCode reports a summed cost only when every started step finish
     for (const [events, cost] of [[[...step(0.25), ...step(0.5)], 0.75], [[...step(0.25), { type: 'step_start', part: {} }], null]]) {
       process.env.FAKE_STEPS = JSON.stringify(events);
       const outDir = fs.mkdtempSync(path.join(dir, 'out-'));
-      const response = runRelay({ implementer: 'opencode', dials: { model }, briefPath, cwd: repo, outDir, timeout: '10s' });
+      const response = await runRelay({ implementer: 'opencode', dials: { model }, briefPath, cwd: repo, outDir, timeout: '10s' });
       assert.equal(response.exitCode, 0, response.stderrTail);
       assert.equal(response.result.cost, cost);
     }
@@ -123,7 +123,7 @@ test('bundled OpenCode reports a summed cost only when every started step finish
 });
 
 for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge', 'dispatch']) {
-  test(`bundled OpenCode ${version}: ${shape} dials and read-only completion`, () => {
+  test(`bundled OpenCode ${version}: ${shape} dials and read-only completion`, async () => {
     const dir = fs.mkdtempSync(path.join(scratch, 'case-'));
     const repo = path.join(dir, 'repo');
     fs.mkdirSync(repo);
@@ -143,14 +143,14 @@ for (const version of ['1.17.13', '2.2.5']) for (const shape of ['plan', 'judge'
     const outDir = path.join(dir, 'output');
     let result;
     if (shape === 'dispatch') {
-      const response = dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model, variant } },
+      const response = await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model, variant } },
         brief: 'Review only.', cwd: repo, outDir, timeout: '10s' });
       assert.equal(response.text, 'review complete');
       result = JSON.parse(fs.readFileSync(path.join(outDir, 'main', 'result.json')));
     } else {
       const briefPath = path.join(dir, 'brief.md');
       fs.writeFileSync(briefPath, 'Review only.');
-      const response = runRelay({ implementer: 'opencode', dials: { model, variant }, briefPath, cwd: repo, outDir, timeout: '10s' });
+      const response = await runRelay({ implementer: 'opencode', dials: { model, variant }, briefPath, cwd: repo, outDir, timeout: '10s' });
       assert.equal(response.exitCode, 0, response.stderrTail);
       result = response.result;
     }

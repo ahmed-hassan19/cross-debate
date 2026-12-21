@@ -190,14 +190,14 @@ test('Claude golden: plan keeps CLAUDE.md while dispatch suppresses it; plan mod
   // Dispatch (code/PR) path: MUST set CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
   process.env.CAPTURE_FILE = captureDispatch;
   const outDispatch = path.join(scratch, 'out-claude-dispatch');
-  const disp = dispatch({ role: 'main', who: { implementer: 'claude', dials: { model: 'claude-fable-5-2' } }, brief: 'Review code.', cwd: repo, outDir: outDispatch, timeout: '10s' });
+  const disp = await dispatch({ role: 'main', who: { implementer: 'claude', dials: { model: 'claude-fable-5-2' } }, brief: 'Review code.', cwd: repo, outDir: outDispatch, timeout: '10s' });
   assert.equal(disp.text, '{"ok":true}');
   const capDisp = JSON.parse(fs.readFileSync(captureDispatch, 'utf8'));
   assert.equal(capDisp.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, '1', 'code/PR dispatch must disable CLAUDE.md');
   assert.equal(capDisp.env.DEBATE_CHILD, '1');
 });
 
-test('Claude golden: dirty-worktree fingerprinting detects mutation of an already-dirty file and classifies error results', () => {
+test('Claude golden: dirty-worktree fingerprinting detects mutation of an already-dirty file and classifies error results', async () => {
   const repo = makeRepo('claude-dirty-repo');
   const dirtyFile = path.join(repo, 'app.js');
   fs.writeFileSync(dirtyFile, 'export const x = 2; // already dirty\n');
@@ -208,7 +208,7 @@ test('Claude golden: dirty-worktree fingerprinting detects mutation of an alread
   process.env.CAPTURE_FILE = path.join(scratch, 'cap-claude-dirty.json');
   process.env.MUTATE_FILE = dirtyFile;
   try {
-    const r = runRelay({ implementer: 'claude', dials: {}, briefPath, cwd: repo, outDir, timeout: '10s' });
+    const r = await runRelay({ implementer: 'claude', dials: {}, briefPath, cwd: repo, outDir, timeout: '10s' });
     assert.equal(r.result.readOnlyViolation, true, 'mutating an already-dirty file must trip readOnlyViolation');
   } finally {
     delete process.env.MUTATE_FILE;
@@ -221,7 +221,7 @@ test('Claude golden: dirty-worktree fingerprinting detects mutation of an alread
   fs.writeFileSync(errBrief, 'Review.');
   process.env.CLAUDE_ERROR_RESULT = '1';
   try {
-    const r = runRelay({ implementer: 'claude', dials: {}, briefPath: errBrief, cwd: repo, outDir: errDir, timeout: '10s' });
+    const r = await runRelay({ implementer: 'claude', dials: {}, briefPath: errBrief, cwd: repo, outDir: errDir, timeout: '10s' });
     assert.equal(r.result.status, 'failed');
     assert.match(r.result.error, /^claude returned an error result\b/);
     const details = failureDetails(r.result, 'relay', r.result.error, 'main');
@@ -232,7 +232,7 @@ test('Claude golden: dirty-worktree fingerprinting detects mutation of an alread
   }
 });
 
-test('Codex golden: fresh and resume argv order, isolation, ignore-user-config, and conditional skip-git-repo-check', () => {
+test('Codex golden: fresh and resume argv order, isolation, ignore-user-config, and conditional skip-git-repo-check', async () => {
   const repo = makeRepo('codex-repo');
   const nonRepo = path.join(scratch, 'codex-nonrepo');
   fs.mkdirSync(nonRepo, { recursive: true });
@@ -244,7 +244,7 @@ test('Codex golden: fresh and resume argv order, isolation, ignore-user-config, 
   fs.writeFileSync(briefFresh, 'Review repo.');
   const capFreshFile = path.join(scratch, 'cap-codex-fresh.json');
   process.env.CAPTURE_FILE = capFreshFile;
-  const rFresh = runRelay({ implementer: 'codex', dials: { model: 'gpt-6.2-sol', effort: 'high' }, briefPath: briefFresh, cwd: repo, outDir: outFresh, timeout: '10s' });
+  const rFresh = await runRelay({ implementer: 'codex', dials: { model: 'gpt-6.2-sol', effort: 'high' }, briefPath: briefFresh, cwd: repo, outDir: outFresh, timeout: '10s' });
   assert.equal(rFresh.exitCode, 0, rFresh.stderrTail);
   const capFresh = JSON.parse(fs.readFileSync(capFreshFile, 'utf8'));
   assert.equal(capFresh.env.DEBATE_CHILD, '1');
@@ -261,7 +261,7 @@ test('Codex golden: fresh and resume argv order, isolation, ignore-user-config, 
   fs.writeFileSync(briefResume, 'Delta review.');
   const capResumeFile = path.join(scratch, 'cap-codex-resume.json');
   process.env.CAPTURE_FILE = capResumeFile;
-  const rRes = runRelay({
+  const rRes = await runRelay({
     implementer: 'codex',
     dials: { model: 'gpt-6.2-sol', effort: 'medium' },
     briefPath: briefResume,
@@ -284,7 +284,7 @@ test('Codex golden: fresh and resume argv order, isolation, ignore-user-config, 
   assert.ok(capRes.argv.includes('--skip-git-repo-check'));
 });
 
-test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCODE_DISABLE_CLAUDE_CODE; 1.x uses --variant & dispatch disables project config', () => {
+test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCODE_DISABLE_CLAUDE_CODE; 1.x uses --variant & dispatch disables project config', async () => {
   const repo = makeRepo('oc-repo');
   const kept = path.join(scratch, 'kept-provider.js');
   fs.writeFileSync(kept, 'export default { id: "prov" };\n');
@@ -304,7 +304,7 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
     fs.mkdirSync(out2, { recursive: true });
     const brief2 = path.join(out2, 'brief.md');
     fs.writeFileSync(brief2, 'Review.');
-    const r2 = runRelay({ implementer: 'opencode', dials: { model: 'prov/mod', variant: 'high' }, briefPath: brief2, cwd: repo, outDir: out2, timeout: '10s' });
+    const r2 = await runRelay({ implementer: 'opencode', dials: { model: 'prov/mod', variant: 'high' }, briefPath: brief2, cwd: repo, outDir: out2, timeout: '10s' });
     assert.equal(r2.exitCode, 0, r2.stderrTail);
     const cap2 = JSON.parse(fs.readFileSync(cap2File, 'utf8'));
     assert.equal(cap2.env.DEBATE_CHILD, '1');
@@ -330,7 +330,7 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
   process.env.FAKE_OC_VERSION = '1.17.13';
   resetOpencodeMajor();
   const out1 = path.join(scratch, 'out-oc-1');
-  const d1 = dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'prov/mod', variant: 'low' } }, brief: 'Review.', cwd: repo, outDir: out1, timeout: '10s' });
+  const d1 = await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'prov/mod', variant: 'low' } }, brief: 'Review.', cwd: repo, outDir: out1, timeout: '10s' });
   assert.equal(d1.text, '{"ok":true}');
   const cap1 = JSON.parse(fs.readFileSync(cap1File, 'utf8'));
   assert.equal(cap1.env.PWD, repo);
