@@ -1006,18 +1006,29 @@ export function childEnv(extra = {}) { return { ...process.env, DEBATE_CHILD: '1
 export function loadLaneConfig(_cwd) {
   return loadGlobalConfig();
 }
-let opencodeMajorProbe;
-/** Major version of the opencode on PATH, or null when `opencode --version` cannot be read. Probed once per process. */
-export function opencodeMajor() {
-  if (opencodeMajorProbe === undefined) {
+let opencodeVersionProbe;
+/** [major, minor, patch] of the opencode on PATH, or null when `opencode --version` cannot be read. Probed once per process. */
+export function opencodeVersion() {
+  if (opencodeVersionProbe === undefined) {
     const r = spawnSync('opencode', ['--version'], { encoding: 'utf8', timeout: 60_000 });
-    const match = /(\d+)\.\d+\.\d+/.exec(r.stdout || '');
-    opencodeMajorProbe = match ? Number(match[1]) : null;
+    const match = /(\d+)\.(\d+)\.(\d+)/.exec(r.stdout || '');
+    opencodeVersionProbe = match ? match.slice(1).map(Number) : null;
   }
-  return opencodeMajorProbe;
+  return opencodeVersionProbe;
+}
+export const opencodeMajor = () => opencodeVersion()?.[0] ?? null;
+/** The first OpenCode release with the session hooks (prompt, context, experimental.idle) that full host gating needs. */
+export const OPENCODE_SESSION_HOOKS_MIN = '2.2.1';
+/** Whether the opencode on PATH has the session hooks; null when its version cannot be read. */
+export function opencodeHasSessionHooks() {
+  const version = opencodeVersion();
+  if (!version) return null;
+  const min = OPENCODE_SESSION_HOOKS_MIN.split('.').map(Number);
+  const at = version.findIndex((part, i) => part !== min[i]);
+  return at === -1 || version[at] > min[at];
 }
 /** Forget the probed version; for tests that swap the opencode binary within one process. */
-export function resetOpencodeMajor() { opencodeMajorProbe = undefined; }
+export function resetOpencodeMajor() { opencodeVersionProbe = undefined; }
 /** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
 export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant' };
 export function laneDials(entry) {

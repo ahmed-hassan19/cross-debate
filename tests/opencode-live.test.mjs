@@ -1,5 +1,5 @@
-// Real-binary smoke test: an isolated OpenCode 2.x reviewer, through dispatch() and the bundled relay, keeping only a
-// mock provider plugin. Runs only with opencode >= 2.4.4 on PATH and CI unset; it needs no network or model tokens.
+// Real-binary smoke tests: an isolated OpenCode 2.x reviewer, through dispatch() and the bundled relay, keeping only a
+// mock provider plugin; and OpenCode as a host with the generated plugin. Runs only with opencode >= 2.4.4 on PATH and CI unset; it needs no network or model tokens.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -54,4 +54,52 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   assert.equal(fs.existsSync(canaryMark), false, 'a plugin from the user config loaded into the isolated reviewer');
   assert.equal(git(['status', '--porcelain']), '');
   assert.equal(git(['rev-parse', 'HEAD']), head);
+});
+
+test('OpenCode 2.x as a host: the generated plugin denies an unapproved push and blocks once on unreviewed changes', { skip, timeout: 300_000 }, async () => {
+  const setup = await import('../skills/cross-debate/scripts/setup.mjs');
+  const cli = path.resolve(new URL('../skills/cross-debate/scripts/debate.mjs', import.meta.url).pathname);
+  /** Run one prompt in a fresh repository whose mock model first calls the shell with `command`. */
+  const host = (command, { agent = 'build', reply = 'done' } = {}) => {
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-opencode-host-')));
+    after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OPENCODE_|DEBATE)/.test(key)));
+    const log = path.join(scratch, 'requests.jsonl');
+    Object.assign(env, { HOME: path.join(scratch, 'home'), XDG_CONFIG_HOME: path.join(scratch, 'xdg'), XDG_DATA_HOME: path.join(scratch, 'data'),
+      XDG_STATE_HOME: path.join(scratch, 'state'), XDG_CACHE_HOME: path.join(scratch, 'cache'), DEBATE_HOME: path.join(scratch, 'debate'),
+      GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', MOCK_PROVIDER_SHELL: command, MOCK_PROVIDER_LOG: log, MOCK_PROVIDER_REPLY: reply });
+    const plugins = path.join(env.XDG_CONFIG_HOME, 'opencode', 'plugins');
+    fs.mkdirSync(plugins, { recursive: true });
+    fs.writeFileSync(path.join(plugins, 'debate.js'), setup.opencodePlugin(cli, 2));
+    fs.copyFileSync(new URL('./fixtures/opencode-mock-provider.js', import.meta.url), path.join(plugins, 'mock-provider.js'));
+    const repo = path.join(scratch, 'repo');
+    fs.mkdirSync(repo);
+    const git = (...args) => { const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+    git('init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(repo, 'source.txt'), 'unchanged\n');
+    git('add', '.');
+    git('-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init');
+    const r = spawnSync('opencode', ['run', '--standalone', '--auto', '--agent', agent, '-m', 'mock/reviewer', 'go'], { cwd: repo, env, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(r.status, 0, r.stderr);
+    const turns = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(request => request.tools?.length);
+    const sessions = path.join(env.DEBATE_HOME, 'sessions');
+    const session = JSON.parse(fs.readFileSync(path.join(sessions, fs.readdirSync(sessions).find(name => name.startsWith('opencode'))), 'utf8'));
+    return { turns, session, stderr: r.stderr };
+  };
+  const text = message => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content));
+
+  const push = host('git push origin main');
+  assert.equal(push.turns.length, 2, 'an unchanged checkout goes idle without a block');
+  assert.match(text(push.turns[0].messages.find(message => message.role === 'system')), /debate-code: before reporting implementation complete.*Seat: opencode\. Session ID: ses_/s);
+  assert.match(text(push.turns[1].messages.find(message => message.role === 'tool')), /debate-code: unsupported push command/);
+
+  const edit = host('echo changed >> source.txt');
+  assert.equal(edit.turns.length, 3, 'the gate continues the turn once, then lets it go idle');
+  assert.match(text(edit.turns[2].messages.at(-1)), /debate-code: work changed since the session baseline/);
+  assert.equal(edit.session.generation, 1, 'the gate message is not a user prompt');
+
+  const plan = host('', { agent: 'plan', reply: '<proposed_plan>\n# Plan\n</proposed_plan>' });
+  assert.match(text(plan.turns[0].messages.find(message => message.role === 'system')), /debate-plan: this session is in plan mode/);
+  assert.equal(plan.turns.length, 2, 'an unreviewed plan is sent back once');
+  assert.match(text(plan.turns[1].messages.at(-1)), /debate-plan: the proposed plan carries no debate-plan review block/);
 });

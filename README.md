@@ -42,7 +42,7 @@ One CLI works. Try different model families if you have them. Restart your agent
 
 ### Your first review
 
-In Claude Code or Codex, enter plan mode in a Git repo and try this prompt.
+In Claude Code, Codex or OpenCode 2.2.1+, enter plan mode in a Git repo and try this prompt.
 
 ```text
 Plan a fix for duplicate orders when a customer retries checkout after a timeout.
@@ -58,11 +58,11 @@ If the right fix depends on a product decision, your agent can ask you before re
 - **Other changes**, including fixes for issues both reviewers missed, go back for review. The limit is **three rounds** in total.
 - **No edits or round three reached.** Review stops even if the score is below 8. Check the final report for unresolved concerns.
 
-In Cursor or OpenCode (experimental), ask explicitly with `Use cross-debate to review this plan.`
+In Cursor (experimental) or an older OpenCode, ask explicitly with `Use cross-debate to review this plan.`
 
 ### Check the commit
 
-Claude Code and Codex also review local commits before finishing implementation.
+Claude Code, Codex and OpenCode 2.2.1+ also review local commits before finishing implementation.
 To start that workflow manually, ask your agent directly.
 
 ```text

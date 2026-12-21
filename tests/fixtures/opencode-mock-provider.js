@@ -1,5 +1,8 @@
 // OpenCode 2.x provider plugin for tests/opencode-live.test.mjs: serves an OpenAI-compatible endpoint on a local port
 // and registers provider mock with model mock/reviewer, which streams a canned reply. No network or model tokens.
+// MOCK_PROVIDER_SHELL makes the model first call the shell tool with that command, once per session.
+// MOCK_PROVIDER_LOG appends each request body to that file as a JSON line.
+import fs from 'node:fs';
 import http from 'node:http';
 import { Integration, Model, Plugin, Provider } from '@opencode/plugin';
 
@@ -18,7 +21,14 @@ export default Plugin.define({
       req.on('end', () => {
         if (req.method !== 'POST') { res.writeHead(404).end(); return; }
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.end(chunk({ role: 'assistant', content: REPLY }) + chunk({}, 'stop')
+        if (process.env.MOCK_PROVIDER_LOG) fs.appendFileSync(process.env.MOCK_PROVIDER_LOG, `${body}\n`);
+        const { messages, tools } = JSON.parse(body);
+        const command = process.env.MOCK_PROVIDER_SHELL;
+        const callsShell = command && tools?.length && !messages.some(message => message.role === 'tool');
+        const answer = callsShell
+          ? chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'shell', arguments: JSON.stringify({ command, description: 'mock' }) } }] }) + chunk({}, 'tool_calls')
+          : chunk({ role: 'assistant', content: REPLY }) + chunk({}, 'stop');
+        res.end(answer
           + `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model: 'reviewer', choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\ndata: [DONE]\n\n`);
       });
     });

@@ -1542,6 +1542,25 @@ test('Codex Stop plan gate: no proposed_plan passes, missing block blocks once, 
   assert.equal(hook('claude', 'Stop', hookPayload(sid, repo, { permission_mode: 'default' })).output.decision, 'block');
 });
 
+test('OpenCode idle plan gate: a finished tagged plan passes, and a changed one blocks', () => {
+  const sid = 'ses_plan_gate';
+  const repo = makeRepo();
+  const base = { sessionID: sid, directory: repo, agent: 'plan' };
+  assert.match(hook('opencode', 'session.prompt', base).output.context, /debate-plan: .*Seat: opencode\. Session ID: ses_plan_gate/);
+  const runId = newPlanRun({ seat: 'opencode', sessionId: sid, cwd: repo });
+  runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
+  plan.applyVerdict(HOME, runId, 1, PLAN_BODY, readFix('verdict-round1-nochange.json'));
+  const finished = cli('plan', ['finish', '--run', runId, '--plan', '-'], { input: PLAN_BODY }).json;
+  const lastMessage = `<proposed_plan>\n${finished.finishedBody}\n</proposed_plan>`;
+  const passed = hook('opencode', 'session.idle', { ...base, lastMessage });
+  assert.equal(passed.output, null);
+  assert.match(passed.note, /receipt ok/);
+  const changed = hook('opencode', 'session.idle', { ...base, lastMessage: lastMessage.replace('Step 1', 'Step X') }).output;
+  assert.equal(changed.block, true);
+  assert.match(changed.reason, /differs/);
+  assert.equal(hook('opencode', 'session.idle', { ...base, stopHookActive: true, lastMessage: lastMessage.replace('Step 1', 'Step X') }).output, null);
+});
+
 // ---------- hooks: code side ----------
 
 test('code Stop: no baseline blocks (dirty and clean) without registering; explicit baseline audited; dirty-at-start passes until an edit', () => {

@@ -179,7 +179,7 @@ async function opencodePluginModule(name, major) {
   fs.writeFileSync(file, setup.opencodePlugin(CLI, major));
   return import(pathToFileURL(file).href);
 }
-/** Load the 2.x plugin against a minimal ctx and return its tool and shell hooks. */
+/** Load the 2.x plugin against a minimal ctx without session hooks and return its tool and shell hooks. */
 async function opencode2Hooks(name, directory) {
   const registered = {};
   const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
@@ -195,13 +195,128 @@ async function opencode2Shell(name, directory) {
   };
 }
 
+/**
+ * The 2.x plugin's session hooks against fake sessions: { id: { directory, agent?, parentID? } }. `turn` sends a prompt
+ * and `idle` ends the turn with an assistant message; `sent` collects the messages the plugin admitted.
+ */
+async function opencode2Sessions(name, sessions) {
+  const registered = {}, sent = [], reads = [], messages = {};
+  const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
+  await (await opencodePluginModule(name, 2)).default.setup({
+    location: { directory: SCRATCH }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') },
+    session: {
+      hook: hook('session'),
+      get: async ({ sessionID }) => ({ id: sessionID, agent: sessions[sessionID].agent, parentID: sessions[sessionID].parentID, location: { directory: sessions[sessionID].directory } }),
+      context: async ({ sessionID }) => { reads.push(sessionID); return messages[sessionID] ?? []; },
+      synthetic: async (message) => { sent.push(message); },
+    },
+  });
+  const prompt = (sessionID, text, extra = {}) => registered['session.prompt']({ sessionID, messageID: 'msg_1', prompt: { text }, delivery: 'queue', ...extra });
+  const idle = (sessionID, text = 'done', { background = [], ...message } = {}) => {
+    messages[sessionID] = [...(messages[sessionID] ?? []), { type: 'assistant', agent: sessions[sessionID]?.agent ?? 'build', content: [{ type: 'reasoning', text: 'hm' }, { type: 'text', text }], finish: 'stop', ...message }, { type: 'idle' }];
+    return registered['session.experimental.idle']({ sessionID, background });
+  };
+  const reminder = async (sessionID) => { const system = []; await registered['session.context']({ sessionID, system }); return system.map(part => part.text).join('\n'); };
+  const generation = (sessionID) => common.loadSession(HOME, 'opencode', sessionID)?.generation;
+  return { prompt, idle, reminder, generation, sent, reads, registered };
+}
+
+test('the OpenCode 2.x plugin reminds at each prompt and blocks unreviewed changes once per user prompt', async () => {
+  const repo = enrolledRepo('oc-idle');
+  const oc = await opencode2Sessions('plugin-v2-idle', { ses_idle: { directory: repo } });
+  await oc.prompt('ses_idle', 'go');
+  assert.match(await oc.reminder('ses_idle'), /debate-code: .*Seat: opencode\. Session ID: ses_idle\. cwd: .*oc-idle/);
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 0, 'an unchanged checkout goes idle');
+
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'x\n');
+  await oc.idle('ses_idle', 'done', { background: [{ kind: 'subagent', sessionID: 'ses_idle', childSessionID: 'ses_child' }] });
+  assert.equal(oc.sent.length, 0, 'a running subagent wakes the session again');
+  for (const stopped of [{ finish: 'error' }, { finish: undefined, error: { type: 'aborted', message: 'stopped' } }]) await oc.idle('ses_idle', '', stopped);
+  assert.equal(oc.sent.length, 0, 'a stopped or failed turn is not restarted');
+
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 1);
+  assert.equal(oc.sent[0].sessionID, 'ses_idle');
+  assert.match(oc.sent[0].text, /debate-code: work changed since the session baseline/);
+  // whether or not OpenCode passes the gate's message through the prompt hook, it is not a user prompt
+  await oc.prompt('ses_idle', oc.sent[0].text);
+  await oc.prompt('ses_idle', 'rewritten by another plugin', { metadata: oc.sent[0].metadata });
+  assert.equal(oc.generation('ses_idle'), 1);
+  await oc.idle('ses_idle');
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 1, 'one block per user prompt');
+
+  await oc.prompt('ses_idle', 'go on');
+  assert.equal(oc.generation('ses_idle'), 2);
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 2, 'the next user prompt is gated again');
+  await oc.prompt('ses_idle', 'a prompt sent before the session went idle again');
+  assert.equal(oc.generation('ses_idle'), 3);
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 3);
+
+  await oc.prompt('ses_idle', 'once more');
+  const checking = oc.idle('ses_idle');
+  await oc.prompt('ses_idle', 'typed while the gate was checking');
+  await checking;
+  assert.equal(oc.sent.length, 3, 'the newer prompt gets its own idle check');
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 4);
+});
+
+test('the OpenCode 2.x plugin gates each session in its own repository and leaves subagents alone', async () => {
+  const [changed, clean] = [enrolledRepo('oc-changed'), enrolledRepo('oc-clean')];
+  const oc = await opencode2Sessions('plugin-v2-two', { ses_changed: { directory: changed }, ses_clean: { directory: clean }, ses_sub: { directory: changed, parentID: 'ses_changed' } });
+  for (const id of ['ses_changed', 'ses_clean', 'ses_sub']) await oc.prompt(id, 'go');
+  assert.match(await oc.reminder('ses_changed'), /cwd: .*oc-changed/);
+  assert.match(await oc.reminder('ses_clean'), /cwd: .*oc-clean/);
+  assert.equal(await oc.reminder('ses_sub'), '');
+  fs.writeFileSync(path.join(changed, 'new.txt'), 'x\n');
+  for (const id of ['ses_sub', 'ses_clean', 'ses_changed']) await oc.idle(id);
+  assert.deepEqual(oc.sent.map(message => message.sessionID), ['ses_changed']);
+  assert.deepEqual(oc.reads, ['ses_clean', 'ses_changed'], 'a subagent is skipped before its context is read');
+});
+
+test('the OpenCode plan agent is told to tag its plan, and an unreviewed tagged plan is sent back once', async () => {
+  const repo = enrolledRepo('oc-plan');
+  const oc = await opencode2Sessions('plugin-v2-plan', { ses_plan: { directory: repo, agent: 'plan' } });
+  await oc.prompt('ses_plan', 'plan it');
+  assert.match(await oc.reminder('ses_plan'), /debate-plan: .*<proposed_plan> tags/);
+  await oc.idle('ses_plan', '# Plan without the tag');
+  assert.equal(oc.sent.length, 0, 'an untagged plan passes: a documented limit');
+  await oc.idle('ses_plan', '<proposed_plan>\n# Plan\n</proposed_plan>');
+  assert.match(oc.sent[0].text, /debate-plan: the proposed plan carries no debate-plan review block/);
+  await oc.idle('ses_plan', '<proposed_plan>\n# Plan\n</proposed_plan>');
+  assert.equal(oc.sent.length, 1);
+});
+
+test('the OpenCode 2.x Git gate survives when session hooks are missing, refuse to register, or fail', async () => {
+  const repo = enrolledRepo('oc-no-hooks');
+  const push = (registered) => {
+    registered['tool.execute.before']({ tool: 'shell', sessionID: 'ses_1', input: { command: 'git push origin main' } });
+    return () => registered['shell.create.before']({ command: 'git push origin main', cwd: repo, timeout: 0, shell: '/bin/sh', env: {} });
+  };
+  for (const session of [undefined, { hook: async (name) => { throw new Error(`unknown hook ${name}`); } }]) {
+    const registered = {};
+    const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
+    await (await opencodePluginModule('plugin-v2-old', 2)).default.setup({ location: { directory: repo }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') }, session });
+    assert.throws(push(registered), /unsupported push command/);
+  }
+  const oc = await opencode2Sessions('plugin-v2-failing', {}); // session.get throws for an unknown session
+  await oc.prompt('ses_1', 'go');
+  await oc.idle('ses_1');
+  assert.equal(oc.sent.length, 0);
+  assert.throws(push(oc.registered), /unsupported push command/);
+});
+
 test('the OpenCode plugin shape follows the installed major version and defaults to 2.x when unknown', () => {
   assert.equal(setup.opencodePluginMajor(setup.opencodePlugin(CLI, 1)), 1);
   for (const major of [2, 3, null]) assert.equal(setup.opencodePluginMajor(setup.opencodePlugin(CLI, major)), 2, String(major));
 });
 
 test('unmapped events pass through for every host, and an unknown agent is a usage error', () => {
-  for (const [agent, event] of [['cursor', 'stop'], ['opencode', 'session.idle'], ['claude', 'Notification'], ['codex', 'PostToolUse']]) {
+  for (const [agent, event] of [['cursor', 'stop'], ['opencode', 'session.compacted'], ['claude', 'Notification'], ['codex', 'PostToolUse']]) {
     const r = hooks.handleHook(agent, event, { session_id: 's1' }, { home: HOME });
     assert.equal(r.output, null);
     assert.match(r.note, /unmapped event/);
