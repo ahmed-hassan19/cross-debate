@@ -2,7 +2,7 @@
 name: cross-debate
 description: Cross-agent debate review for coding plans and code. Cross-review final plans before they are presented, review a local candidate commit before completion with an explicit-approval push gate, and run two-model reviews of GitHub PRs or working trees. Automatic in Git repositories by default; anywhere on explicit request.
 license: MIT
-compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex, opencode or agy); gh for PR review and branch-delete approval. Claude Code, Codex and OpenCode 2.2.1+ are fully gated; OpenCode 1.x, 2.x builds without session hooks, and Cursor (experimental) get the Git gate only.
+compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex, opencode or agy); gh for PR review and branch-delete approval. Claude Code, Codex, OpenCode 2.2.1+ and Antigravity's agy (experimental) are fully gated; OpenCode 1.x, 2.x builds without session hooks, and Cursor (experimental) get the Git gate only.
 ---
 # cross-debate
 
@@ -48,7 +48,7 @@ A hook reminder or denial names the workflow to follow; obey it rather than work
 
 ## Host execution rule
 
-Your seat is your host: `claude`, `codex`, `cursor` or `opencode`. Claude runs review commands as a Bash call
+Your seat is your host: `claude`, `codex`, `cursor`, `opencode` or `agy`. Claude runs review commands as a Bash call
 with `run_in_background: true`; on completion it reads the result with `wait --run "<run>" --max-wait 1s --compact` (the
 task output file is not pure JSON), or the printed output for `review`. For `plan` and `code` reviews every other host
 adds `--detach` and polls with `wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion);

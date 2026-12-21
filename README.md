@@ -42,7 +42,7 @@ One CLI works. Try different model families if you have them. Restart your agent
 
 ### Your first review
 
-In Claude Code, Codex or OpenCode 2.2.1+, enter plan mode in a Git repo and try this prompt.
+In Claude Code, Codex, OpenCode 2.2.1+ or Antigravity's `agy` (experimental), enter plan mode in a Git repo and try this prompt.
 
 ```text
 Plan a fix for duplicate orders when a customer retries checkout after a timeout.
@@ -62,7 +62,7 @@ In Cursor (experimental) or an older OpenCode, ask explicitly with `Use cross-de
 
 ### Check the commit
 
-Claude Code, Codex and OpenCode 2.2.1+ also review local commits before finishing implementation.
+Claude Code, Codex, OpenCode 2.2.1+ and `agy` also review local commits before finishing implementation.
 To start that workflow manually, ask your agent directly.
 
 ```text
@@ -136,7 +136,7 @@ The hook can still block unsupported push commands. Restore the gate with `scope
 <details>
 <summary>Check your installation</summary>
 
-Run from your project. Replace `codex` with `claude`, `cursor` or `opencode` as needed.
+Run from your project. Replace `codex` with `claude`, `cursor`, `opencode` or `agy` as needed.
 
 ```sh
 npx --yes cross-debate setup doctor --agent codex

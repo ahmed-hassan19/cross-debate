@@ -8,7 +8,7 @@ import path from 'node:path';
 import {
   SESSION_RE, SHELLS, SKILL_DIR, CLI, usage, nowIso, log, newEventId, debateHome, ensureHome, automationOff, readStdin, cliCommand,
   loadRun, loadSession, updateSession, loadLedger, updateLedger, auditEvent, sessionKey, ownsCandidate, repoIdentity, headSha, emptyTreeSha, branchOf,
-  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, checkReceipt, planPathFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
+  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, checkReceipt, planPathFromTranscript, agyTurnFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
   repositoryScope, worktreeRoots, gitCommonDir, treeOf, remoteContains, git, appendAuditRow,
 } from './lib/common.mjs';
 import { gitlinkEntries } from './lib/local.mjs';
@@ -23,7 +23,8 @@ const TERMINAL = new Set(['passed', 'waived']);
 
 // ---------- host adapters ----------
 // parse(payload) → { sessionId, cwd, permissionMode, tool: 'shell'|'exit_plan'|null, command, toolCwd, transcriptPath,
-// subagent, stopHookActive, lastMessage }. render(event, { kind: 'deny'|'block'|'context', text }) → host output.
+// subagent, stopHookActive, lastMessage }, plus prompt (null: no new user prompt) from hosts whose reminder event fires
+// per model call, and unsettled when a Stop is not the end of a turn. render(event, { kind: 'deny'|'block'|'context', text }) → host output.
 
 function commandFromToolInput(input) {
   if (typeof input === 'string') return input;
@@ -74,6 +75,24 @@ export const HOSTS = {
     parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: p.agent === 'plan' ? 'plan' : null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: Boolean(p.parentID), stopHookActive: p.stopHookActive === true, lastMessage: str(p.lastMessage) }),
     render: (_event, { kind, text }) => (kind === 'deny' ? { deny: true, reason: text } : kind === 'block' ? { block: true, reason: text } : { context: text }),
   },
+  // Experimental. PreInvocation runs before every model call and its counter also restarts when a subagent reports back,
+  // so the transcript names the prompt. Plan mode only shows as a /plan prefix on the prompt.
+  agy: {
+    events: { SessionStart: 'SessionStart', PreInvocation: 'UserPromptSubmit', PreToolUse: 'PreToolUse', Stop: 'Stop' },
+    planGate: 'stop', remindAlways: true,
+    parse: p => {
+      const subagent = Boolean(p.rootConversationId) && p.rootConversationId !== p.conversationId;
+      const { prompt, lastMessage, delegated } = !subagent && (p.hookEventName === 'PreInvocation' || p.hookEventName === 'Stop') ? agyTurnFromTranscript(p.transcriptPath) : {};
+      return {
+        sessionId: p.conversationId, cwd: str(p.cwd) || str(p.workspacePaths?.[0]), permissionMode: /^\/plan(?:\s|$)/.test(p.lastUserInput ?? '') ? 'plan' : null,
+        tool: p.toolCall?.name === 'run_command' ? 'shell' : null, command: str(p.toolCall?.args?.CommandLine), toolCwd: str(p.toolCall?.args?.Cwd), transcriptPath: str(p.transcriptPath),
+        subagent, stopHookActive: p.continuationActive === true,
+        // agy stops again when background work ends, but a dev server never does: only a subagent's work is waited for.
+        unsettled: (p.fullyIdle === false && delegated === true) || Boolean(p.error) || ['ERROR', 'USER_CANCELED'].includes(p.terminationReason), prompt, lastMessage: lastMessage ?? null,
+      };
+    },
+    render: (_event, { kind, text }) => (kind === 'deny' ? { decision: 'deny', reason: text } : kind === 'block' ? { decision: 'continue', reason: text } : { injectSteps: [{ systemMessage: { systemMessage: text } }] }),
+  },
 };
 const deny = (text) => ({ kind: 'deny', text });
 const block = (text) => ({ kind: 'block', text });
@@ -105,7 +124,8 @@ function codeReminder(seat, sessionId, cwd, active) {
   return `debate-code: before reporting implementation complete, review the local candidate commit by following ${CODE_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}.${active ? ` This session owns active candidate run ${active.runId} (base ${active.baseSha.slice(0, 12)}); corrections must amend that candidate.` : ''} Command: ${code('<subcommand>')}. Never push without explicit user approval.`;
 }
 function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, gitOpts }) {
-  const session = updateSession(home, seat, sessionId, (s) => { s.generation += 1; s.transcriptPath = input.transcriptPath || s.transcriptPath; s.cwd = cwd; return s; });
+  if (input.prompt !== undefined && (input.prompt === null || loadSession(home, seat, sessionId)?.prompt === input.prompt)) return { output: null, note: 'no new user prompt' };
+  const session = updateSession(home, seat, sessionId, (s) => { s.generation += 1; if (input.prompt) s.prompt = input.prompt; s.transcriptPath = input.transcriptPath || s.transcriptPath; s.cwd = cwd; return s; });
   const scope = repositoryScope(cwd, { home, ...gitOpts });
   if (!scope.effective) return { output: null, note: 'outside automatic scope' };
   const key = sessionKey(seat, sessionId);
@@ -484,6 +504,7 @@ function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts, identity = n
   return { output: block(`debate-code: work changed since the session baseline ${baseline.headSha.slice(0, 12)} and HEAD ${head.slice(0, 12)} has no passed/waived review receipt${clean ? '' : ' (worktree is dirty)'}.${untrackedHint} ${active ? '' : `Follow ${CODE_GUIDE}: begin (or adopt) → git add -A → git commit → review → verdict → finish, with session ${sessionId} and cwd ${JSON.stringify(root)}.${promotionHint} `}${observerHint} ${deferHint}`), note: 'blocked: unreviewed changes' };
 }
 function onStop(ctx) {
+  if (ctx.input.unsettled) return { output: null, note: 'turn failed, was cancelled, or still has a subagent running' };
   const scope = repositoryScope(ctx.cwd, { home: ctx.home, ...ctx.gitOpts });
   if (!scope.effective) return { output: null, note: 'outside automatic scope' };
   if (ctx.input.permissionMode === 'plan') return ctx.host.planGate === 'stop' ? planStopGate(ctx) : { output: null, note: 'plan mode: ExitPlanMode is the gate' };

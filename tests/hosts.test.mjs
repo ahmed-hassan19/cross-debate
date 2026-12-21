@@ -315,8 +315,97 @@ test('the OpenCode plugin shape follows the installed major version and defaults
   for (const major of [2, 3, null]) assert.equal(setup.opencodePluginMajor(setup.opencodePlugin(CLI, major)), 2, String(major));
 });
 
+/** An Antigravity conversation: a growing transcript plus the payload each hook event sends. */
+function agySession(id, repo) {
+  const transcriptPath = path.join(SCRATCH, `${id}.jsonl`);
+  let index = 0;
+  const step = (source, type, content) => fs.appendFileSync(transcriptPath, `${JSON.stringify({ step_index: index++, source, type, status: 'DONE', created_at: '2026-12-21T19:48:04Z', content })}\n`);
+  let lastUserInput = '';
+  const hook = (hookEventName, extra = {}) => hooks.handleHook('agy', hookEventName, { hookEventName, conversationId: id, rootConversationId: id, cwd: repo, workspacePaths: [repo], transcriptPath, lastUserInput, ...extra }, { home: HOME, env: {} });
+  return {
+    step, hook, transcriptPath,
+    user: (text) => { lastUserInput = text; step('USER_EXPLICIT', 'USER_INPUT', `<USER_REQUEST>\n${text}\n</USER_REQUEST>`); },
+    answer: (text) => step('MODEL', 'PLANNER_RESPONSE', text),
+    stop: (extra = {}) => hook('Stop', { fullyIdle: true, continuationActive: false, terminationReason: 'NO_TOOL_CALL', error: '', ...extra }),
+    generation: () => common.loadSession(HOME, 'agy', id)?.generation ?? 0,
+  };
+}
+
+test('Antigravity reminds once per user prompt, even an identical one, and not when a subagent wakes the session', () => {
+  const agy = agySession('agy-prompts', enrolledRepo('agy-prompts'));
+  agy.user('go');
+  const first = agy.hook('PreInvocation', { invocationNum: 0 });
+  assert.match(first.output.injectSteps[0].systemMessage.systemMessage, /^debate-code: .*Seat: agy\. Session ID: agy-prompts\./);
+  agy.answer('');
+  assert.equal(agy.hook('PreInvocation', { invocationNum: 1 }).output, null, 'a later model call of the same turn');
+  agy.answer('Waiting for the subagent.');
+  agy.step('SYSTEM', 'SYSTEM_MESSAGE', 'The subagent finished.');
+  assert.equal(agy.hook('PreInvocation', { invocationNum: 0 }).output, null, 'a subagent woke the session');
+  assert.equal(agy.generation(), 1);
+  agy.user('go');
+  assert.ok(agy.hook('PreInvocation', { invocationNum: 0 }).output);
+  assert.equal(agy.generation(), 2);
+  assert.match(agy.hook('PreInvocation', { transcriptPath: '/nonexistent' }).note, /no new user prompt/);
+  agy.user('/plan add a flag');
+  const reminder = agy.hook('PreInvocation', { invocationNum: 0 }).output.injectSteps[0].systemMessage.systemMessage;
+  assert.match(reminder, /^debate-plan: .*inside <proposed_plan> tags/);
+});
+
+test('Antigravity passes an unchanged unpublished checkout and blocks a later edit once per turn', () => {
+  const repo = enrolledRepo('agy-stop');
+  const agy = agySession('agy-stop', repo);
+  agy.user('fix it');
+  assert.equal(agy.hook('SessionStart').note, 'baseline recorded');
+  assert.equal(agy.stop().output, null);
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'x\n');
+  const blocked = agy.stop();
+  assert.equal(blocked.output.decision, 'continue');
+  assert.match(blocked.output.reason, /^debate-code: work changed since the session baseline/);
+  assert.equal(agy.stop({ continuationActive: true }).output, null);
+  assert.equal(agy.stop({ fullyIdle: false }).output.decision, 'continue', 'a dev server left running does not hold the gate back');
+  for (const unsettled of [{ terminationReason: 'USER_CANCELED' }, { terminationReason: 'ERROR' }, { error: 'model overloaded' }]) assert.match(agy.stop(unsettled).note, /cancelled, or still has a subagent running/, JSON.stringify(unsettled));
+  agy.step('MODEL', 'GENERIC', 'Created At: x\nCreated the following subagent:\n{\n  "conversationId": "d33be5ef-2953"\n}\nThe subagent will send you a message when it has completed its task.');
+  agy.answer('delegated');
+  assert.match(agy.stop({ fullyIdle: false }).note, /still has a subagent running/);
+  agy.step('SYSTEM', 'SYSTEM_MESSAGE', '<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=agy-stop/task-2 priority=HIGH content=Task finished\n</SYSTEM_MESSAGE>');
+  assert.match(agy.stop({ fullyIdle: false }).note, /still has a subagent running/, 'only a command has finished');
+  agy.step('SYSTEM', 'SYSTEM_MESSAGE', '<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=d33be5ef-2953 priority=HIGH content=Done\n</SYSTEM_MESSAGE>');
+  assert.equal(agy.stop({ fullyIdle: false }).output.decision, 'continue', 'the subagent has reported back and a dev server is still running');
+  assert.equal(agy.stop({ rootConversationId: 'agy-parent' }).note, 'subagent');
+  for (const rootConversationId of [undefined, '']) assert.equal(agy.stop({ rootConversationId }).output.decision, 'continue', 'older versions name no root conversation');
+});
+
+test('Antigravity gates the tagged plan of the current turn only', () => {
+  const agy = agySession('agy-plan', enrolledRepo('agy-plan'));
+  agy.user('/plan add a flag');
+  agy.answer('<proposed_plan>\n# Plan\n</proposed_plan>');
+  const blocked = agy.stop();
+  assert.equal(blocked.output.decision, 'continue');
+  assert.match(blocked.output.reason, /^debate-plan: the proposed plan carries no debate-plan review block/);
+  assert.match(agy.stop({ continuationActive: true }).note, /already blocked once/);
+  agy.answer('Which flag name do you want?');
+  assert.match(agy.stop().note, /no proposed_plan/, 'an untagged answer');
+  agy.answer('<proposed_plan>\n# Plan\n</proposed_plan>');
+  agy.user('/plan never mind, what does the flag do?');
+  assert.match(agy.stop().note, /no proposed_plan/, 'the tagged plan belongs to an earlier prompt');
+  assert.match(agy.stop({ transcriptPath: '/nonexistent' }).note, /no proposed_plan/);
+});
+
+test('Antigravity hooks merge as one named entry beside the user\'s own', () => {
+  const entries = setup.hookEntries('agy', CLI);
+  assert.equal(entries.file, path.join(process.env.HOME, '.gemini', 'config', 'hooks.json'));
+  const mine = { lint: { Stop: [{ type: 'command', command: 'lint' }] } };
+  const merged = setup.mergeHooks('agy', mine, entries);
+  assert.deepEqual(merged.lint, mine.lint);
+  assert.deepEqual(Object.keys(merged), ['lint', 'cross-debate']);
+  assert.deepEqual(Object.keys(merged['cross-debate']), ['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop']);
+  assert.equal(merged['cross-debate'].PreToolUse[0].matcher, 'run_command');
+  assert.match(merged['cross-debate'].Stop[0].command, /hook agy Stop$/);
+  assert.deepEqual(setup.mergeHooks('agy', merged, entries), merged, 'idempotent');
+});
+
 test('unmapped events pass through for every host, and an unknown agent is a usage error', () => {
-  for (const [agent, event] of [['cursor', 'stop'], ['opencode', 'session.compacted'], ['claude', 'Notification'], ['codex', 'PostToolUse']]) {
+  for (const [agent, event] of [['cursor', 'stop'], ['opencode', 'session.compacted'], ['claude', 'Notification'], ['codex', 'PostToolUse'], ['agy', 'PostInvocation']]) {
     const r = hooks.handleHook(agent, event, { session_id: 's1' }, { home: HOME });
     assert.equal(r.output, null);
     assert.match(r.note, /unmapped event/);
@@ -400,7 +489,7 @@ test('setup hooks prints entries through the invoked symlink path, and --write r
   assert.ok(r.stdout.includes(`Bash(node ${JSON.stringify(linked)}:*)`));
   assert.ok(r.stdout.includes(`Bash(node ${JSON.stringify(fs.realpathSync(CLI))}:*)`));
   assert.ok(r.stdout.includes(`node ${JSON.stringify(linked).replace(/"/g, '\\"')} hook claude Stop`));
-  for (const agent of ['codex', 'cursor', 'opencode']) {
+  for (const agent of ['codex', 'cursor', 'opencode', 'agy']) {
     const printed = run(['setup', 'hooks', '--agent', agent], { cli: linked, env: { CODEX_HOME: path.join(SCRATCH, 'codex-home') } });
     assert.equal(printed.status, 0, printed.stderr);
     assert.ok(printed.stdout.includes('hook'), agent);
@@ -764,11 +853,12 @@ test('all native adapters guard first commits and amends by effective owner and 
   const invoke = (seat, sid, cwd, command, toolCwd) => {
     const payload = seat === 'cursor' ? { conversation_id: sid, cwd: toolCwd || cwd, command }
       : seat === 'opencode' ? { sessionID: sid, directory: cwd, tool: 'bash', args: { command, workdir: toolCwd } }
+      : seat === 'agy' ? { conversationId: sid, rootConversationId: sid, cwd, toolCall: { name: 'run_command', args: { CommandLine: command, Cwd: toolCwd } } }
       : { session_id: sid, cwd, tool_name: 'Bash', tool_input: { command, cwd: toolCwd } };
     const event = seat === 'cursor' ? 'beforeShellExecution' : seat === 'opencode' ? 'tool.execute.before' : 'PreToolUse';
     return hooks.handleHook(seat, event, payload, { home: HOME });
   };
-  for (const seat of ['claude', 'codex', 'cursor', 'opencode']) {
+  for (const seat of ['claude', 'codex', 'cursor', 'opencode', 'agy']) {
     const repo = enrolledRepo(`caller-${seat}`), elsewhere = enrolledRepo(`elsewhere-${seat}`);
     const owner = 'owner-native', foreign = 'foreign-native';
     const begun = run(['code', 'begin', '--seat', seat, '--session', owner, '--cwd', repo]);

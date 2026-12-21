@@ -26,8 +26,8 @@ const HELP = `debate.mjs setup — configure reviewers and host hooks, then chec
 Usage:
   setup                                          interactive setup wizard (manual clones)
   setup reviewers [--opencode-model <p/m>] [--write]
-  setup hooks --agent claude|codex|cursor|opencode [--write]
-  setup doctor [--agent claude|codex|cursor|opencode] [--cwd <dir>]
+  setup hooks --agent claude|codex|cursor|opencode|agy [--write]
+  setup doctor [--agent claude|codex|cursor|opencode|agy] [--cwd <dir>]
 
 Recommended installer: npx --yes cross-debate (Node 22+) in your own terminal.
 Global reviewer config lives at ~/.config/cross-debate/config.json (or $XDG_CONFIG_HOME/cross-debate/config.json).
@@ -37,12 +37,13 @@ review-final, or workflow options), then run "setup doctor" to validate it.
 doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in.
 `;
 
-export const AGENTS = ['claude', 'codex', 'cursor', 'opencode'];
+export const AGENTS = ['claude', 'codex', 'cursor', 'opencode', 'agy'];
 export const HOST_LABELS = {
   claude: 'Claude Code',
   codex: 'Codex',
   cursor: 'Cursor (experimental)',
   opencode: 'OpenCode',
+  agy: 'Antigravity (experimental)',
 };
 /** Reviewer names, kept apart from the hosts the installer offers. */
 const REVIEWER_LABELS = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity' };
@@ -99,7 +100,12 @@ export function hostHomes(env = process.env) {
     codex: env.CODEX_HOME || path.join(home, '.codex'),
     cursor: path.join(home, '.cursor'),
     opencode: path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode'),
+    agy: path.join(home, '.gemini', 'config'),
   };
+}
+/** Where a host finds the skill. Antigravity reads the shared ~/.agents/skills itself, so a link would list it twice. */
+export function hostSkillDir(host) {
+  return path.join(host === 'agy' ? path.join(os.homedir(), '.agents') : hostHomes()[host], 'skills', 'cross-debate');
 }
 const claudeHome = () => hostHomes().claude;
 const codexHome = () => hostHomes().codex;
@@ -448,12 +454,26 @@ export function hookEntries(agent, cli) {
   }
   if (agent === 'cursor') return { file: path.join(os.homedir(), '.cursor', 'hooks.json'), events: { beforeShellExecution: [{ command: cmd('beforeShellExecution') }] } };
   if (agent === 'opencode') return { file: path.join(opencodeHome(), 'plugins', 'debate.js'), events: Object.fromEntries(['session.start', 'session.prompt', 'tool.execute.before', 'session.idle'].map(event => [event, [{ command: cmd(event) }]])) };
+  if (agent === 'agy') {
+    return {
+      file: path.join(hostHomes().agy, 'hooks.json'),
+      events: { SessionStart: [{ command: cmd('SessionStart') }], PreInvocation: [{ command: cmd('PreInvocation') }], PreToolUse: [{ matcher: 'run_command', command: cmd('PreToolUse') }], Stop: [{ command: cmd('Stop') }] },
+    };
+  }
   throw usage(`--agent must be one of ${AGENTS.join('|')}`);
 }
 
 /** Merge our entries into a host hook document, replacing earlier debate entries for that agent. Idempotent. */
 export function mergeHooks(agent, doc, entries) {
   const out = JSON.parse(JSON.stringify(doc || {}));
+  if (agent === 'agy') {
+    // One named entry per tool; only tool events take a matcher group.
+    out['cross-debate'] = Object.fromEntries(Object.entries(entries.events).map(([event, list]) => [event, list.map(({ matcher, command }) => {
+      const hook = { type: 'command', command, timeout: HOOK_TIMEOUT };
+      return matcher ? { matcher, hooks: [hook] } : hook;
+    })]));
+    return out;
+  }
   const ours = (command) => typeof command === 'string' && command.includes(marker(agent));
   out.hooks = out.hooks && typeof out.hooks === 'object' ? out.hooks : {};
   if (agent === 'cursor') {
@@ -614,7 +634,7 @@ export function hooksCommand(flags, ask = null) {
   const real = realCli(cli);
   const entries = hookEntries(agent, cli);
   const out = process.stdout;
-  out.write(`agent: ${agent}${agent === 'cursor' ? ' (experimental: Git commit/push gate only)' : agent === 'opencode' && opencodeHasSessionHooks() === false ? ` (${OPENCODE_GIT_GATE_ONLY})` : ''}\nentrypoint as invoked: ${cli}\n`);
+  out.write(`agent: ${agent}${agent === 'cursor' ? ' (experimental: Git commit/push gate only)' : agent === 'agy' ? ' (experimental)' : agent === 'opencode' && opencodeHasSessionHooks() === false ? ` (${OPENCODE_GIT_GATE_ONLY})` : ''}\nentrypoint as invoked: ${cli}\n`);
   if (real !== cli) out.write(`realpath: ${real} (allowlists match literally; the hook commands use the invoked path)\n`);
   out.write(`file: ${entries.file}\n`);
   let before = '';
@@ -828,7 +848,7 @@ export async function doctorCommand(flags) {
 export async function runSetup(ui = createPrompt()) {
   const available = REVIEWER_CLIS.filter(onPath);
   const homes = hostHomes();
-  const bins = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode' };
+  const bins = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode', agy: 'agy' };
   const detected = AGENTS.filter(a => fs.existsSync(homes[a]) || onPath(bins[a]));
   ui.intro('cross-debate setup');
   try {

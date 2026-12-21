@@ -3,7 +3,7 @@
 Only you communicate with the user. Verify every source finding, including withdrawn findings.
 Never push without explicit candidate-and-destination approval; never amend published history.
 Keep the candidate local throughout review; do not bypass project checks or use --no-verify.
-Commands use your seat (`claude`, `codex`, `cursor` or `opencode`) and a stable session ID.
+Commands use your seat (`claude`, `codex`, `cursor`, `opencode` or `agy`) and a stable session ID.
 Prefer the native hook-provided ID. Manual workflow tokens on any seat require an explicit originating-session
 binding to the native ID before guarded commits, as described in [operations](operations.md#session-identities).
 `<cross-debate-dir>` and the scope rules are defined in the skill's SKILL.md. Outside automatic scope, invoke only on
@@ -44,7 +44,7 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s --compac
 
    When using a manual workflow token, bind it once to this same originating session's native hook ID:
    node "<cross-debate-dir>/scripts/debate.mjs" code bind-session --run "<run>" --seat "<seat>" --session "<workflow-id>" --hook-session "<native-id>" --reason "<basis these are the same originating session>"
-   This works on all four seats. Native-ID workflows need no binding. If the native ID is unknown (Cursor,
+   This works on every seat. Native-ID workflows need no binding. If the native ID is unknown (Cursor,
    OpenCode 1.x, or no reminder was sent), the first denied commit supplies it and the exact command. Never bind an unrelated session.
    Binding preserves the original workflow IDs for review/resume and is removed when the candidate closes.
 

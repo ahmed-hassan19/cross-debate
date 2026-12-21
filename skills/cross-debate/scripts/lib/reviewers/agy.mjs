@@ -101,9 +101,11 @@ export async function runAgy({
   geminiDir,
   timeout = null,
   extraArgs = [],
-  env = process.env,
+  env: hostEnv = process.env,
   inheritStderr = false,
 }) {
+  // An Antigravity host hands its own session's ID and server access to the commands it runs; a reviewer starts apart.
+  const env = Object.fromEntries(Object.entries(hostEnv).filter(([name]) => !name.startsWith('ANTIGRAVITY_')));
   const started = Date.now();
   const startedAt = new Date().toISOString();
   const { session } = parseExtraArgs(extraArgs);
