@@ -16,6 +16,7 @@ import {
 } from './config.mjs';
 import { runCodex } from './reviewers/codex.mjs';
 import { runClaude } from './reviewers/claude.mjs';
+import { runOpenCode } from './reviewers/opencode.mjs';
 
 export { CLI_REGISTRY as IMPLEMENTER_BY_KEY, CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes, validateFallbackByCli };
 
@@ -1259,6 +1260,23 @@ export async function runRelayAsync(options) {
       outDir: options.outDir,
       timeout: options.timeout,
       extraArgs: options.extraArgs,
+      env: childEnv(options.env),
+      inheritStderr: Boolean(options.inheritStderr),
+    });
+  }
+  if (options.implementer === 'opencode' && !hasRelayOverride('opencode')) {
+    const iso = opencodeMajor() !== 1;
+    const keep = iso ? (readSettings().opencodeKeepPlugins || []) : [];
+    return await runOpenCode({
+      dials: options.dials,
+      briefPath: options.briefPath,
+      brief: options.brief,
+      cwd: options.cwd,
+      outDir: options.outDir,
+      timeout: options.timeout,
+      extraArgs: options.extraArgs,
+      isolated: iso,
+      keepPlugins: keep,
       env: childEnv(options.env),
       inheritStderr: Boolean(options.inheritStderr),
     });
