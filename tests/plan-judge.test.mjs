@@ -16,11 +16,11 @@ beforeEach(() => {
   for (const k of Object.keys(process.env)) if (/^(DEBATE|DELEGATE_|CODEX_|CLAUDE_|GIT_)/.test(k)) delete process.env[k];
   Object.assign(process.env, { HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), DEBATE_HOME: home, PATH: path.join(root, 'bin'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
   write(path.join(root, 'bin/opencode'), '#!/bin/sh\nexit 99\n'); fs.chmodSync(path.join(root, 'bin/opencode'), 0o755);
-  file = path.join(root, 'config/delegate-skills/config.json'); fleet(); common.ensureHome(home);
+  file = path.join(root, 'config/cross-debate/config.json'); fleet(); common.ensureHome(home);
 });
 afterEach(() => { for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k]; Object.assign(process.env, env); fs.rmSync(root, { recursive: true, force: true }); });
-function fleet(entry = { implementer: 'opencode', model: 'stub/model', variant: 'high' }) {
-  write(file, { version: 'delegate-fleet.v1', lanes: { 'plan-main': { implementer: 'codex' }, 'plan-debate': { implementer: 'claude' }, ...(entry ? { 'plan-judge': entry } : {}) } });
+function fleet(entry = { cli: 'opencode', model: 'stub/model', variant: 'high' }) {
+  write(file, { version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' }, ...(entry ? { lanes: { 'plan-judge': entry } } : {}) });
 }
 function result(dir, doc, extra = {}) { write(path.join(dir, 'result.json'), { status: 'completed', model: 'stub/model', variant: 'high', cost: 0.02, readOnlyViolation: null, finalMessage: JSON.stringify(doc), ...extra }); }
 const review = n => ({ schema: 'debate-plan.review.v1', round: n, plan_rating: 8, summary: 'Reviewed', findings: [{ id: `F${n}`, severity: 'non-blocking', axis: 'correctness', confidence: 0.9, where: 'plan', claim: 'Missing empty input', evidence: 'app:1', recommendation: 'Handle empty input' }], assumptions: [], contests: [] });
@@ -40,9 +40,9 @@ test('no judge preserves old runs/verdicts and both review pairs with absent/una
   fleet(null); assert.deepEqual(plan.planLanes('codex', cwd), ['plan-main', 'plan-debate']);
   const id = ready(); common.updateRun(home, id, r => { delete r.judgeRetryUsed; return r; });
   plan.applyVerdict(home, id, 1, body, verdict()); assert.equal(plan.finishPlan(home, id).outcome, 'completed');
-  fleet({ implementer: 'claude' }); assert.equal(judge.judgeReadiness(cwd).ok, false);
+  fleet({ cli: 'claude' }); assert.equal(judge.judgeReadiness(cwd).ok, false);
   assert.deepEqual(plan.planLanes('claude', cwd), ['plan-main', 'plan-debate']);
-  fleet({ implementer: 'unknown' }); assert.throws(() => plan.planLanes('codex', cwd), /implementer/);
+  fleet({ cli: 'unknown' }); assert.throws(() => plan.planLanes('codex', cwd), /\.cli must be one of/);
 });
 test('validation precedes recording and replay cannot change the batch', () => {
   const id = ready(); for (const change of [p => p.round++, p => p.disputes.push(p.disputes[0]), p => p.disputes[0].findingIds.push('F99'), p => p.disputes[0].positions.pop()]) { const p = payload(); change(p); assert.throws(() => judge.prepareJudge(home, id, { payload: p })); assert.equal(get(id).rounds[0].judge, undefined); }
@@ -109,9 +109,13 @@ fs.writeFileSync(path.join(get('--out-dir'), 'result.json'), JSON.stringify({sta
   call('verdict', '--run', id, '--round', '1', '--plan', path.join(root, 'plan.md'), '--verdicts', path.join(root, 'verdict.json'));
   assert.equal(call('finish', '--run', id).outcome, 'completed');
 });
-test('an agents fleet overriding shared plan lanes leaves plan, judge, readiness and doctor on the shared dials', async () => {
-  const shared = { 'plan-main': { implementer: 'codex', model: 'shared-main', effort: 'high' }, 'plan-debate': { implementer: 'claude', model: 'shared-debate', effort: 'low' }, 'plan-judge': { implementer: 'opencode', model: 'stub/model', variant: 'high' } };
-  write(file, { version: 'delegate-fleet.v1', lanes: shared, agents: { claude: { lanes: { 'plan-main': { implementer: 'codex', model: 'agent-main' }, 'plan-judge': { implementer: 'opencode', model: 'agent/model' } } } } });
+test('native config dials reach plan, judge, readiness and doctor cleanly without --lane', async () => {
+  write(file, {
+    version: 'cross-debate.config.v1',
+    lead: { cli: 'claude', model: 'shared-debate', effort: 'low' },
+    challenger: { cli: 'codex', model: 'shared-main', effort: 'high' },
+    lanes: { 'plan-judge': { cli: 'opencode', model: 'stub/model', variant: 'high' } },
+  });
   for (const who of ['codex', 'claude']) { write(path.join(root, 'bin', who), '#!/bin/sh\nexit 99\n'); fs.chmodSync(path.join(root, 'bin', who), 0o755); }
   const override = path.join(root, 'delegates');
   for (const who of ['codex', 'claude', 'opencode']) write(path.join(override, `${who}-delegate/scripts/relay.mjs`), `import fs from 'node:fs'; import path from 'node:path';
@@ -155,7 +159,7 @@ test('failed preflight during recovery preserves the saved request and free resu
 });
 test('stale review identity and changed lane bindings cannot launch recovery', () => {
   const id = ready(); judge.prepareJudge(home, id, { payload: payload() }); ingest(id, {});
-  fleet({ implementer: 'opencode', model: 'different/model', variant: 'high' });
+  fleet({ cli: 'opencode', model: 'different/model', variant: 'high' });
   let run = judge.prepareJudge(home, id, { retry: true });
   assert.equal(run.status, 'judging'); assert.equal(run.judgeRetryUsed, false); assert.equal(run.rounds[0].judge.attempts.length, 1);
   assert.match(run.rounds[0].judge.preflight.reason, /binding changed/);

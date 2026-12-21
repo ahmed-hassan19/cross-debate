@@ -43,8 +43,9 @@ const model = 'cloudflare/@cf/meta/llama';
 const keptPlugin = path.join(scratch, 'plugins', 'provider.js');
 fs.mkdirSync(path.dirname(keptPlugin), { recursive: true });
 fs.writeFileSync(keptPlugin, 'export default { id: "provider" };\n');
-fs.mkdirSync(process.env.DEBATE_HOME, { recursive: true });
-fs.writeFileSync(path.join(process.env.DEBATE_HOME, 'settings.json'), JSON.stringify({ opencodeKeepPlugins: [keptPlugin] }));
+const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+fs.mkdirSync(cfgDir, { recursive: true });
+fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [keptPlugin] }));
 
 for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
   test(`bundled Codex: ${shape} suppresses project docs and stays read-only`, () => {

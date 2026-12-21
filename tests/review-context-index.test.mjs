@@ -30,14 +30,16 @@ function commitAll(dir, msg) {
   return git(dir, 'rev-parse', 'HEAD');
 }
 
-test('reviewContextIndexEnabled defaults on, validates settings.json, honors env override, and is preserved by setup.mjs', async () => {
+test('reviewContextIndexEnabled defaults on, validates config.json options, honors env override, and is preserved by setup.mjs', async () => {
   const { readSettings, reviewContextIndexEnabled } = await import('../skills/cross-debate/scripts/lib/common.mjs');
-  const { lanesCommand } = await import('../skills/cross-debate/scripts/setup.mjs');
+  const { applyReviewerPairs } = await import('../skills/cross-debate/scripts/setup.mjs');
   const dir = makeTmp('debate-ctx-settings-');
-  const prevDebateHome = process.env.DEBATE_HOME;
+  const xdg = path.join(dir, 'xdg');
+  const cfgFile = path.join(xdg, 'cross-debate', 'config.json');
   const prevXdg = process.env.XDG_CONFIG_HOME;
-  const prevPath = process.env.PATH;
+  const writeCfg = (doc) => { fs.mkdirSync(path.dirname(cfgFile), { recursive: true }); fs.writeFileSync(cfgFile, JSON.stringify(doc)); };
   try {
+    process.env.XDG_CONFIG_HOME = xdg;
     assert.equal(reviewContextIndexEnabled(dir, {}), true);
     assert.equal(reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: '' }), true);
     assert.equal(reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: '0' }), false);
@@ -46,35 +48,21 @@ test('reviewContextIndexEnabled defaults on, validates settings.json, honors env
     assert.equal(reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: 'true' }), true);
     assert.throws(() => reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: 'yes' }), /DEBATE_REVIEW_CONTEXT_INDEX/);
 
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ reviewContextIndex: false }));
-    assert.equal(readSettings(dir).reviewContextIndex, false);
+    writeCfg({ version: 'cross-debate.config.v1', options: { reviewContextIndex: false } });
+    assert.equal(readSettings().reviewContextIndex, false);
     assert.equal(reviewContextIndexEnabled(dir, {}), false);
     assert.equal(reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: '1' }), true);
 
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ reviewContextIndex: 'yes' }));
-    assert.throws(() => readSettings(dir), /reviewContextIndex must be a boolean/);
+    writeCfg({ version: 'cross-debate.config.v1', options: { reviewContextIndex: 'yes' } });
+    assert.throws(() => readSettings(), /options\.reviewContextIndex must be a boolean/);
 
-    // setup.mjs preserves reviewContextIndex when writing another setting (isolated XDG_CONFIG_HOME and PATH)
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ reviewContextIndex: false }));
-    const xdg = path.join(dir, 'xdg');
-    const binDir = path.join(dir, 'bin');
-    const plugin = path.join(dir, 'keep.js');
-    fs.mkdirSync(binDir, { recursive: true });
-    fs.writeFileSync(path.join(binDir, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
-    fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: {} }));
-    fs.writeFileSync(plugin, 'export default {};\n');
-    process.env.DEBATE_HOME = dir;
-    process.env.XDG_CONFIG_HOME = xdg;
-    process.env.PATH = binDir;
-    await lanesCommand({ opencodeKeepPlugin: [plugin], write: true }, () => 'y');
-    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-    assert.equal(saved.reviewContextIndex, false);
-    assert.deepEqual(saved.opencodeKeepPlugins, [plugin]);
+    const updated = applyReviewerPairs(
+      { version: 'cross-debate.config.v1', options: { reviewContextIndex: false } },
+      { planPair: [{ cli: 'claude' }, { cli: 'codex' }], codePair: [{ cli: 'claude' }, { cli: 'codex' }], custom: true },
+    );
+    assert.equal(updated.options.reviewContextIndex, false);
   } finally {
-    if (prevDebateHome === undefined) delete process.env.DEBATE_HOME; else process.env.DEBATE_HOME = prevDebateHome;
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
-    if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -402,13 +390,11 @@ test('E2E: review --local creates and shares .debate-review/context-index.txt ac
     const captureFile = path.join(dir, 'captures.jsonl');
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(homeDir, { recursive: true });
-    fs.mkdirSync(path.join(xdgDir, 'delegate-skills'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'delegate-skills', 'config.json'), JSON.stringify({
-      version: 'delegate-fleet.v1',
-      lanes: {
-        'review-main': { implementer: 'codex', model: 'stub-codex', readOnly: true },
-        'review-debate': { implementer: 'codex', model: 'stub-codex', readOnly: true },
-      },
+    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'stub-codex' },
+      challenger: { cli: 'codex', model: 'stub-codex' },
     }));
 
     const stubCodex = path.join(binDir, 'codex');
@@ -541,13 +527,11 @@ test('inlineOpencodeEnabled defaults off, honors 0/false/1/true, and skips OpenC
     const captureFile = path.join(dir, 'oc-captures.jsonl');
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(homeDir, { recursive: true });
-    fs.mkdirSync(path.join(xdgDir, 'delegate-skills'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'delegate-skills', 'config.json'), JSON.stringify({
-      version: 'delegate-fleet.v1',
-      lanes: {
-        'review-main': { implementer: 'codex', model: 'stub-codex', readOnly: true },
-        'review-debate': { implementer: 'opencode', model: 'stub/model', readOnly: true },
-      },
+    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'stub-codex' },
+      challenger: { cli: 'opencode', model: 'stub/model' },
     }));
 
     fs.writeFileSync(path.join(binDir, 'codex'), `#!${process.execPath}
@@ -711,24 +695,18 @@ test('E2E failover: brief inlining follows the active fallback implementer in bo
 
     const fakeSkills = path.join(dir, 'skills');
     const homeDir = path.join(dir, 'debate-home');
+    const xdgDir = path.join(dir, 'xdg');
     fs.mkdirSync(homeDir, { recursive: true });
-    fs.writeFileSync(path.join(homeDir, 'settings.json'), JSON.stringify({
-      fallbackLanes: {
-        'review-main': ['fallback-oc'],
-        'review-debate': ['fallback-cx'],
+    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'm-cx-primary', fallbacks: ['fallback-oc'] },
+      challenger: { cli: 'opencode', model: 'p/m-oc-primary', fallbacks: ['fallback-cx'] },
+      lanes: {
+        'fallback-oc': { cli: 'opencode', model: 'p/m-oc-fallback' },
+        'fallback-cx': { cli: 'codex', model: 'm-cx-fallback' },
       },
     }));
-
-    const cfgScript = path.join(fakeSkills, 'delegate-setup', 'scripts', 'config.mjs');
-    fs.mkdirSync(path.dirname(cfgScript), { recursive: true });
-    fs.writeFileSync(cfgScript, `#!/usr/bin/env node
-console.log(JSON.stringify({ lanes: {
-  'review-main': { implementer: 'codex', model: 'm-cx-primary', source: 'global' },
-  'fallback-oc': { implementer: 'opencode', model: 'p/m-oc-fallback', source: 'global' },
-  'review-debate': { implementer: 'opencode', model: 'p/m-oc-primary', source: 'global' },
-  'fallback-cx': { implementer: 'codex', model: 'm-cx-fallback', source: 'global' },
-} }));
-`, { mode: 0o755 });
 
     const captureFile = path.join(dir, 'captures.jsonl');
     const relayFor = (impl) => `#!/usr/bin/env node
@@ -764,7 +742,7 @@ fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
       fs.writeFileSync(p, relayFor(impl), { mode: 0o755 });
     }
 
-    const env = { ...process.env, DEBATE_HOME: homeDir, DELEGATE_SKILLS_DIR: fakeSkills, DEBATE_CODEX_ISOLATE: '0' };
+    const env = { ...process.env, DEBATE_HOME: homeDir, XDG_CONFIG_HOME: xdgDir, DELEGATE_SKILLS_DIR: fakeSkills, DEBATE_CODEX_ISOLATE: '0' };
     delete env.DEBATE_REVIEW_CONTEXT_INDEX;
     delete env.DEBATE_INLINE_OPENCODE;
     const outDir = path.join(dir, 'out');

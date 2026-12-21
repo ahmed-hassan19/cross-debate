@@ -288,7 +288,9 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
   const repo = makeRepo('oc-repo');
   const kept = path.join(scratch, 'kept-provider.js');
   fs.writeFileSync(kept, 'export default { id: "prov" };\n');
-  fs.writeFileSync(path.join(process.env.DEBATE_HOME, 'settings.json'), JSON.stringify({ opencodeKeepPlugins: [kept] }));
+  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [kept] }));
 
   // 2.x isolated
   const cap2File = path.join(scratch, 'cap-oc-2.json');

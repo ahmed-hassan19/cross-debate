@@ -1,9 +1,5 @@
 {
-  "version": "delegate-fleet.v1",
-  "lanes": {
-    "plan-main": { "implementer": "codex" },
-    "plan-debate": { "implementer": "codex" },
-    "review-main": { "implementer": "codex" },
-    "review-debate": { "implementer": "codex" }
-  }
+  "version": "cross-debate.config.v1",
+  "lead": { "cli": "codex" },
+  "challenger": { "cli": "codex" }
 }

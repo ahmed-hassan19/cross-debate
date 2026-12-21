@@ -12,7 +12,7 @@ import {
   shouldFallbackToFullReview,
 } from '../skills/cross-debate/scripts/review.mjs';
 import * as code from '../skills/cross-debate/scripts/code.mjs';
-import { lanesCommand } from '../skills/cross-debate/scripts/setup.mjs';
+import { applyReviewerPairs } from '../skills/cross-debate/scripts/setup.mjs';
 import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
 
 const CLI = path.resolve('skills/cross-debate/scripts/debate.mjs');
@@ -69,60 +69,48 @@ fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, relaySrc, { mode: 0o755 });
   }
-  const cfgScript = path.join(fakeSkills, 'delegate-setup', 'scripts', 'config.mjs');
-  fs.mkdirSync(path.dirname(cfgScript), { recursive: true });
-  fs.writeFileSync(cfgScript, `#!/usr/bin/env node
-console.log(JSON.stringify({ lanes: {
-  'review-main': { implementer: 'codex', model: 'm-main', source: 'global' },
-  'review-debate': { implementer: 'opencode', model: 'p/m-debate', source: 'global' },
-} }));
-`, { mode: 0o755 });
-  return fakeSkills;
+  const xdg = path.join(dir, 'xdg');
+  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
+  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
+    version: 'cross-debate.config.v1',
+    lead: { cli: 'codex', model: 'm-main' },
+    challenger: { cli: 'opencode', model: 'p/m-debate' },
+  }));
+  return { fakeSkills, xdg };
 }
 
-test('readSettings validates incrementalCodeReview boolean, setup lanes preserves it, and incrementalCodeReviewEnabled honors env override', async () => {
+test('readSettings validates incrementalCodeReview boolean, applyReviewerPairs preserves it, and incrementalCodeReviewEnabled honors env override', async () => {
   const home = makeTmp('debate-inc-settings-');
-  const prevHome = process.env.DEBATE_HOME;
+  const xdg = path.join(home, 'xdg');
+  const cfgFile = path.join(xdg, 'cross-debate', 'config.json');
   const prevXdg = process.env.XDG_CONFIG_HOME;
-  const prevPath = process.env.PATH;
+  const writeCfg = (doc) => { fs.mkdirSync(path.dirname(cfgFile), { recursive: true }); fs.writeFileSync(cfgFile, JSON.stringify(doc)); };
   try {
+    process.env.XDG_CONFIG_HOME = xdg;
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), false);
 
-    fs.writeFileSync(common.settingsPath(home), JSON.stringify({ incrementalCodeReview: true }));
-    assert.equal(common.readSettings(home).incrementalCodeReview, true);
+    writeCfg({ version: 'cross-debate.config.v1', options: { incrementalCodeReview: true } });
+    assert.equal(common.readSettings().incrementalCodeReview, true);
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), true);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: '0' }), false);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: 'false' }), false);
 
-    fs.writeFileSync(common.settingsPath(home), JSON.stringify({ incrementalCodeReview: false }));
+    writeCfg({ version: 'cross-debate.config.v1', options: { incrementalCodeReview: false } });
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), false);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: '1' }), true);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: 'true' }), true);
     assert.throws(() => common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: 'maybe' }), /DEBATE_INCREMENTAL_CODE_REVIEW/);
 
-    fs.writeFileSync(common.settingsPath(home), JSON.stringify({ incrementalCodeReview: 'yes' }));
-    assert.throws(() => common.readSettings(home), /incrementalCodeReview must be a boolean/);
+    writeCfg({ version: 'cross-debate.config.v1', options: { incrementalCodeReview: 'yes' } });
+    assert.throws(() => common.readSettings(), /options\.incrementalCodeReview must be a boolean/);
 
-    // setup lanes preserves incrementalCodeReview when updating settings.json
-    fs.writeFileSync(common.settingsPath(home), JSON.stringify({ incrementalCodeReview: true }));
-    const xdg = path.join(home, 'xdg');
-    const binDir = path.join(home, 'bin');
-    const pluginFile = path.join(home, 'keep.js');
-    fs.mkdirSync(binDir, { recursive: true });
-    fs.writeFileSync(path.join(binDir, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    fs.writeFileSync(pluginFile, 'export default {};\n');
-    fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
-    fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: {} }));
-    process.env.DEBATE_HOME = home;
-    process.env.XDG_CONFIG_HOME = xdg;
-    process.env.PATH = `${binDir}:${prevPath || ''}`;
-    await lanesCommand({ opencodeKeepPlugin: [pluginFile], write: true }, () => 'y');
-    assert.equal(common.readSettings(home).incrementalCodeReview, true);
-    assert.deepEqual(common.readSettings(home).opencodeKeepPlugins, [pluginFile]);
+    const updated = applyReviewerPairs(
+      { version: 'cross-debate.config.v1', options: { incrementalCodeReview: true } },
+      { planPair: [{ cli: 'claude' }, { cli: 'codex' }], codePair: [{ cli: 'claude' }, { cli: 'codex' }], custom: true },
+    );
+    assert.equal(updated.options.incrementalCodeReview, true);
   } finally {
-    if (prevHome === undefined) delete process.env.DEBATE_HOME; else process.env.DEBATE_HOME = prevHome;
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
-    if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
@@ -234,11 +222,12 @@ test('cross-round blocker carry-forward blocks finish after unrelated amendment 
   const dir = makeTmp('debate-carry-forward-');
   const home = path.join(dir, 'home');
   const repo = path.join(dir, 'repo');
-  const fakeSkills = makeFakeSkills(dir);
+  const { fakeSkills, xdg } = makeFakeSkills(dir);
   const payFile = path.join(dir, 'payloads.json');
   const env = (extra = {}) => ({
     ...process.env,
     DEBATE_HOME: home,
+    XDG_CONFIG_HOME: xdg,
     DELEGATE_SKILLS_DIR: fakeSkills,
     PAYLOADS_FILE: payFile,
     GIT_CONFIG_GLOBAL: '/dev/null',
@@ -375,11 +364,12 @@ test('incremental Round 2 writes round-delta.patch on small non-contract edit, f
   const dir = makeTmp('debate-inc-e2e-');
   const home = path.join(dir, 'home');
   const repo = path.join(dir, 'repo');
-  const fakeSkills = makeFakeSkills(dir);
+  const { fakeSkills, xdg } = makeFakeSkills(dir);
   const payFile = path.join(dir, 'payloads.json');
   const env = (extra = {}) => ({
     ...process.env,
     DEBATE_HOME: home,
+    XDG_CONFIG_HOME: xdg,
     DELEGATE_SKILLS_DIR: fakeSkills,
     PAYLOADS_FILE: payFile,
     GIT_CONFIG_GLOBAL: '/dev/null',
@@ -508,9 +498,9 @@ test('review --local falls back cleanly on missing prev-tree and fails closed if
   const dir = makeTmp('debate-inc-edge-');
   const home = path.join(dir, 'home');
   const repo = path.join(dir, 'repo');
-  const fakeSkills = makeFakeSkills(dir);
+  const { fakeSkills, xdg } = makeFakeSkills(dir);
   const payFile = path.join(dir, 'payloads.json');
-  const env = { ...process.env, DEBATE_HOME: home, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile };
+  const env = { ...process.env, DEBATE_HOME: home, XDG_CONFIG_HOME: xdg, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile };
   try {
     const baseSha = initRepo(repo);
     // Commit 1 adds a secret, then commit 2 removes it — cumulative diff has no secret,

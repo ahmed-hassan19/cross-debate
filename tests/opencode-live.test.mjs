@@ -26,8 +26,9 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   const provider = path.join(scratch, 'plugins', 'mock-provider.js');
   fs.mkdirSync(path.dirname(provider), { recursive: true });
   fs.copyFileSync(new URL('./fixtures/opencode-mock-provider.js', import.meta.url), provider);
-  fs.mkdirSync(process.env.DEBATE_HOME, { recursive: true });
-  fs.writeFileSync(path.join(process.env.DEBATE_HOME, 'settings.json'), JSON.stringify({ opencodeKeepPlugins: [provider] }));
+  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [provider] }));
 
   const repo = path.join(scratch, 'repo');
   fs.mkdirSync(repo);

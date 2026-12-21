@@ -58,14 +58,7 @@ export function resolveRole(role, { explicit, lane, cwd, globalOnly = false, hom
   const entry = config.lanes && config.lanes[lane];
   if (!entry) {
     const explicitHint = role === 'main' || role === 'debate' ? `, or pass --${role} <implementer>` : '';
-    throw new Error(`lane "${lane}" is not configured. Run ${cliCommand('setup init')} in your own terminal (or setup lanes)${explicitHint}`);
-  }
-  if (globalOnly && entry.source !== 'global') {
-    throw new Error(`lane "${lane}" must use a global binding`);
-  }
-  // The relay's own trust check never runs because dials are passed explicitly, so it happens here.
-  if (entry.source === 'project' && !config.projectTrusted) {
-    throw new Error(`lane "${lane}" comes from an untrusted project config; trust it with delegate-setup or use a global lane`);
+    throw new Error(`lane "${lane}" is not configured. Run npx --yes cross-debate (or ${cliCommand('setup')}) in your own terminal${explicitHint}`);
   }
   return withFallbacks({ implementer: entry.implementer, lane, dials: laneDials(entry) });
 }

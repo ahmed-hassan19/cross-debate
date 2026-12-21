@@ -10,13 +10,12 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { diffEntries } from './diff.mjs';
-import { IMPLEMENTER_BY_KEY } from '../../vendor/delegate-skills/delegate-setup/scripts/implementers.mjs';
 import {
-  loadEffective as loadBundledLaneConfig,
-  selectAgentIdentity as selectBundledAgent,
-} from '../../vendor/delegate-skills/delegate-setup/scripts/config.mjs';
+  CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES,
+  globalConfigPath, loadGlobalConfig, validateFallbackLanes, validateFallbackByCli,
+} from './config.mjs';
 
-export { IMPLEMENTER_BY_KEY };
+export { CLI_REGISTRY as IMPLEMENTER_BY_KEY, CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes, validateFallbackByCli };
 
 export const RUN_SCHEMA = 'debate.run.v1';
 export const STATS_SCHEMA = 'debate.stats.v1';
@@ -33,8 +32,6 @@ export const CODE_REVIEW_LANES = ['review-main', 'review-debate'];
 export const OPTIONAL_CODE_FINAL_LANE = 'review-final';
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-export const LANE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-export const MAX_FALLBACK_LANES = 5;
 export const SHA_RE = /^[0-9a-f]{40}$/;
 
 export const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1022,21 +1019,8 @@ export function extractJson(message) {
   try { return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch { return null; }
 }
 export function childEnv(extra = {}) { return { ...process.env, DEBATE_CHILD: '1', ...extra, CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' }; }
-export function loadLaneConfig(cwd) {
-  if (!process.env.DELEGATE_SKILLS_DIR) {
-    const selected = selectBundledAgent(null, process.env.DELEGATE_ORCHESTRATOR);
-    if (!selected.ok) throw new Error(selected.error);
-    const loaded = loadBundledLaneConfig(path.resolve(cwd ?? process.cwd()), selected.agent);
-    return {
-      ...loaded,
-      agentOnlyLanes: { ...loaded.agentOnlyLanes },
-      agentLaneOwners: { ...loaded.agentLaneOwners },
-      chosenBy: selected.chosenBy,
-    };
-  }
-  const r = spawnSync(process.execPath, [findScript('delegate-setup', 'config.mjs'), 'load', '--cwd', cwd], { encoding: 'utf8', env: childEnv() });
-  if (r.error || r.status !== 0) throw new Error((r.stderr || 'lane config load failed').trim());
-  return JSON.parse(r.stdout);
+export function loadLaneConfig(_cwd) {
+  return loadGlobalConfig();
 }
 let opencodeMajorProbe;
 /** Major version of the opencode on PATH, or null when `opencode --version` cannot be read. Probed once per process. */
@@ -1067,105 +1051,50 @@ export function relaySupportsSession(relayPath) {
   return sessionProbe.get(relayPath);
 }
 /** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
-export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant', provider: '--provider' };
+export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant' };
 export function laneDials(entry) {
   return Object.fromEntries(Object.keys(DIAL_FLAGS).filter(field => entry?.[field] !== undefined).map(field => [field, entry[field]]));
 }
 export function dialArgs(dials = {}) {
   return Object.entries(dials).flatMap(([field, value]) => [DIAL_FLAGS[field], String(value)]);
 }
-/** User-level cross-debate settings, <DEBATE_HOME>/settings.json; {} when the file is absent. */
-export const settingsPath = (home = debateHome()) => path.join(home, 'settings.json');
-function validateFallbackMap(map, field, shapeMessage, validateKey, label = 'settings') {
-  if (map === undefined) return;
-  if (!map || typeof map !== 'object' || Array.isArray(map)) {
-    throw new Error(`${label}: ${field} ${shapeMessage}`);
-  }
-  for (const [key, list] of Object.entries(map)) {
-    validateKey(key, label);
-    if (!Array.isArray(list)) throw new Error(`${label}: ${field}.${key} must be an array of lane names`);
-    if (list.length > MAX_FALLBACK_LANES) throw new Error(`${label}: ${field}.${key} may list at most ${MAX_FALLBACK_LANES} lanes`);
-    for (const alt of list) {
-      if (typeof alt !== 'string' || !LANE_NAME_RE.test(alt)) {
-        throw new Error(`${label}: ${field}.${key} has invalid fallback lane ${JSON.stringify(alt)}`);
-      }
-    }
-  }
+/** Global cross-debate configuration path (~/.config/cross-debate/config.json). */
+export const settingsPath = () => globalConfigPath();
+export function readSettings() {
+  return loadGlobalConfig().settings;
 }
-export function validateFallbackLanes(fallbackLanes, label = 'settings') {
-  validateFallbackMap(fallbackLanes, 'fallbackLanes', 'must be an object mapping lane names to lane-name arrays', (lane, lbl) => {
-    if (!LANE_NAME_RE.test(lane)) throw new Error(`${lbl}: fallbackLanes has invalid lane name ${JSON.stringify(lane)}`);
-  }, label);
+function parseBoolEnv(envName, env = process.env) {
+  const raw = env?.[envName];
+  if (raw === undefined || raw === '') return null;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  throw new Error(`${envName} must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
 }
-export function validateFallbackByImplementer(fallbackByImplementer, label = 'settings') {
-  validateFallbackMap(fallbackByImplementer, 'fallbackByImplementer', 'must be an object mapping implementer keys to lane-name arrays', (impl, lbl) => {
-    if (typeof impl !== 'string' || !Object.hasOwn(IMPLEMENTER_BY_KEY, impl)) {
-      throw new Error(`${lbl}: fallbackByImplementer has invalid implementer ${JSON.stringify(impl)} (expected one of: ${Object.keys(IMPLEMENTER_BY_KEY).join(', ')})`);
-    }
-  }, label);
+/** Resolve incremental Round 2-3 code review toggle: DEBATE_INCREMENTAL_CODE_REVIEW env overrides config.json options (default false). */
+export function incrementalCodeReviewEnabled(_home, env = process.env) {
+  const fromEnv = parseBoolEnv('DEBATE_INCREMENTAL_CODE_REVIEW', env);
+  return fromEnv !== null ? fromEnv : readSettings().incrementalCodeReview === true;
 }
-export function readSettings(home = debateHome()) {
-  const file = settingsPath(home);
-  if (!fs.existsSync(file)) return {};
-  let doc;
-  try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${file} is not valid JSON: ${e.message}`); }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error(`${file} must hold a JSON object`);
-  const keep = doc.opencodeKeepPlugins;
-  if (keep !== undefined && (!Array.isArray(keep) || !keep.every(p => typeof p === 'string'))) throw new Error(`${file}: opencodeKeepPlugins must be an array of paths`);
-  validateFallbackLanes(doc.fallbackLanes, file);
-  validateFallbackByImplementer(doc.fallbackByImplementer, file);
-  if (doc.incrementalCodeReview !== undefined && typeof doc.incrementalCodeReview !== 'boolean') {
-    throw new Error(`${file}: incrementalCodeReview must be a boolean`);
-  }
-  if (doc.reviewContextIndex !== undefined && typeof doc.reviewContextIndex !== 'boolean') {
-    throw new Error(`${file}: reviewContextIndex must be a boolean`);
-  }
-  if (doc.planSessionReuse !== undefined && typeof doc.planSessionReuse !== 'boolean') {
-    throw new Error(`${file}: planSessionReuse must be a boolean`);
-  }
-  return doc;
+/** Resolve precomputed code-review context-index toggle: DEBATE_REVIEW_CONTEXT_INDEX env overrides config.json options (default true). */
+export function reviewContextIndexEnabled(_home, env = process.env) {
+  const fromEnv = parseBoolEnv('DEBATE_REVIEW_CONTEXT_INDEX', env);
+  return fromEnv !== null ? fromEnv : readSettings().reviewContextIndex !== false;
 }
-/** Resolve incremental Round 2-3 code review toggle: DEBATE_INCREMENTAL_CODE_REVIEW env overrides settings.json (default false). */
-export function incrementalCodeReviewEnabled(home = debateHome(), env = process.env) {
-  const raw = env?.DEBATE_INCREMENTAL_CODE_REVIEW;
-  if (raw !== undefined && raw !== '') {
-    if (raw === '1' || raw === 'true') return true;
-    if (raw === '0' || raw === 'false') return false;
-    throw new Error(`DEBATE_INCREMENTAL_CODE_REVIEW must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
-  }
-  return readSettings(home).incrementalCodeReview === true;
-}
-/** Resolve precomputed code-review context-index toggle: DEBATE_REVIEW_CONTEXT_INDEX env overrides settings.json (default true). */
-export function reviewContextIndexEnabled(home = debateHome(), env = process.env) {
-  const raw = env?.DEBATE_REVIEW_CONTEXT_INDEX;
-  if (raw !== undefined && raw !== '') {
-    if (raw === '1' || raw === 'true') return true;
-    if (raw === '0' || raw === 'false') return false;
-    throw new Error(`DEBATE_REVIEW_CONTEXT_INDEX must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
-  }
-  return readSettings(home).reviewContextIndex !== false;
-}
-/** Resolve per-role plan reviewer session reuse toggle: DEBATE_PLAN_SESSION_REUSE env overrides settings.json (default true). */
-export function planSessionReuseEnabled(home = debateHome(), env = process.env) {
-  const raw = env?.DEBATE_PLAN_SESSION_REUSE;
-  if (raw !== undefined && raw !== '') {
-    if (raw === '1' || raw === 'true') return true;
-    if (raw === '0' || raw === 'false') return false;
-    throw new Error(`DEBATE_PLAN_SESSION_REUSE must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
-  }
-  return readSettings(home).planSessionReuse !== false;
+/** Resolve per-role plan reviewer session reuse toggle: DEBATE_PLAN_SESSION_REUSE env overrides config.json options (default true). */
+export function planSessionReuseEnabled(_home, env = process.env) {
+  const fromEnv = parseBoolEnv('DEBATE_PLAN_SESSION_REUSE', env);
+  return fromEnv !== null ? fromEnv : readSettings().planSessionReuse !== false;
 }
 /**
  * OpenCode 2.x reviewers run isolated: a private server with no user or project config, plugins or instructions,
- * apart from the plugins kept in settings (a provider such as agent-platform is itself a plugin). 1.x has no
- * private server, so its reviewers keep today's environment. An unreadable version still asks for isolation: the
- * relay probes again and refuses --isolated on 1.x, so a failed probe here can't silently drop it on 2.x.
+ * apart from the plugins kept in config.json (a provider such as agent-platform is itself a plugin). 1.x has no
+ * private server, so its reviewers keep today's environment.
  */
-export function isolationArgs(implementer, home = debateHome()) {
+export function isolationArgs(implementer) {
   if (implementer !== 'opencode') return [];
   const major = opencodeMajor();
   if (major !== null && major < 2) return [];
-  return ['--isolated', ...(readSettings(home).opencodeKeepPlugins ?? []).flatMap(file => ['--keep-plugin', file])];
+  return ['--isolated', ...(readSettings().opencodeKeepPlugins ?? []).flatMap(file => ['--keep-plugin', file])];
 }
 /**
  * The fix when an isolated OpenCode reviewer cannot reach its model, usually a provider defined by a plugin; else null.
@@ -1176,15 +1105,12 @@ export function isolationHint(result) {
   let events = '';
   try { if (typeof result.eventsPath === 'string' && path.isAbsolute(result.eventsPath)) events = fs.readFileSync(result.eventsPath, 'utf8'); } catch { events = ''; }
   if (!/provider\.no-route|model unavailable/i.test(`${result.error ?? ''}\n${result.finalMessage ?? ''}\n${events}`)) return null;
-  return `the isolated OpenCode reviewer cannot reach its model; if a plugin defines its provider, keep it: in your terminal, ${cliCommand('setup lanes --opencode-keep-plugin <path> --write')}, then check with setup doctor`;
+  return `the isolated OpenCode reviewer cannot reach its model; if a plugin defines its provider, add its absolute path to opencodeKeepPlugins in ${globalConfigPath()}, then run setup doctor`;
 }
 /** Resolve Codex user-instruction isolation toggle: DEBATE_CODEX_ISOLATE env (default true). */
 export function codexIsolationEnabled(env = process.env) {
-  const raw = env?.DEBATE_CODEX_ISOLATE;
-  if (raw === undefined || raw === '') return true;
-  if (raw === '1' || raw === 'true') return true;
-  if (raw === '0' || raw === 'false') return false;
-  throw new Error(`DEBATE_CODEX_ISOLATE must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
+  const fromEnv = parseBoolEnv('DEBATE_CODEX_ISOLATE', env);
+  return fromEnv !== null ? fromEnv : true;
 }
 const CODEX_AUTH_ALLOWLIST = ['auth.json', 'auth.json.lock', 'auth.lock'];
 const CODEX_RESUME_ALLOWLIST = ['sessions', 'session_index.jsonl'];

@@ -23,8 +23,8 @@ process.env.DEBATE_HOME = HOME;
 process.env.XDG_CONFIG_HOME = XDG;
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_SYSTEM = '/dev/null';
-fs.mkdirSync(path.join(XDG, 'delegate-skills'), { recursive: true });
-fs.copyFileSync(path.join(HERE, 'fixtures', 'lane-config.json'), path.join(XDG, 'delegate-skills', 'config.json'));
+fs.mkdirSync(path.join(XDG, 'cross-debate'), { recursive: true });
+fs.copyFileSync(path.join(HERE, 'fixtures', 'lane-config.json'), path.join(XDG, 'cross-debate', 'config.json'));
 fs.mkdirSync(BIN, { recursive: true });
 for (const tool of ['git', 'sh', 'env']) {
   const r = spawnSync('which', [tool], { encoding: 'utf8' });
@@ -242,21 +242,19 @@ test('the bundled delegate-skills copy always wins over an installed one; only D
   fs.writeFileSync(path.join(installed, 'relay.mjs'), '');
   try {
     assert.ok(common.findScript('codex-delegate', 'relay.mjs').startsWith(common.VENDOR_SKILLS_DIR));
-    assert.ok(common.findScript('delegate-setup', 'config.mjs').startsWith(common.VENDOR_SKILLS_DIR));
     process.env.DELEGATE_SKILLS_DIR = path.join(process.env.HOME, '.agents', 'skills');
     assert.equal(common.findScript('codex-delegate', 'relay.mjs'), path.join(installed, 'relay.mjs'));
-    assert.ok(common.findScript('delegate-setup', 'config.mjs').startsWith(common.VENDOR_SKILLS_DIR), 'missing files still come from the bundle');
+    assert.ok(common.findScript('claude-delegate', 'relay.mjs').startsWith(common.VENDOR_SKILLS_DIR), 'missing files still come from the bundle');
   } finally {
     delete process.env.DELEGATE_SKILLS_DIR;
     fs.rmSync(path.join(process.env.HOME, '.agents'), { recursive: true, force: true });
   }
   const doctor = run(['setup', 'doctor', '--cwd', SCRATCH]);
-  assert.match(doctor.stdout, /delegate-setup\/config\.mjs: .*\(bundled\)/);
   assert.match(doctor.stdout, /lane review-main: codex/);
 });
 
 test('plan-main-<seat> wins by presence and then resolves strictly; a broken seat lane is never masked by plan-main', () => {
-  const fleetFile = path.join(XDG, 'delegate-skills', 'config.json');
+  const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
   const original = fs.readFileSync(fleetFile, 'utf8');
   const stubRoot = path.join(SCRATCH, 'stub-skills');
   const relayDir = path.join(stubRoot, 'claude-delegate', 'scripts');
@@ -266,10 +264,10 @@ test('plan-main-<seat> wins by presence and then resolves strictly; a broken sea
     assert.deepEqual(plan.planLanes('claude', SCRATCH), ['plan-main-claude', 'plan-debate']);
     assert.deepEqual(plan.planLanes('cursor', SCRATCH), ['plan-main', 'plan-debate']);
     const fleet = JSON.parse(original);
-    fleet.lanes['plan-main'] = { implementer: 'codex' };
-    fleet.lanes['plan-main-codex'] = { implementer: 'claude' };
-    fleet.lanes['plan-debate'] = { implementer: 'codex' };
-    fs.writeFileSync(fleetFile, JSON.stringify({ ...fleet, version: 'delegate-fleet.v1' }));
+    fleet.lanes['plan-main'] = { cli: 'codex' };
+    fleet.lanes['plan-main-codex'] = { cli: 'claude' };
+    fleet.lanes['plan-debate'] = { cli: 'codex' };
+    fs.writeFileSync(fleetFile, JSON.stringify(fleet));
     process.env.DELEGATE_SKILLS_DIR = stubRoot;
     const broken = plan.planPreflight('codex', SCRATCH);
     assert.equal(broken.ok, false);
@@ -280,34 +278,16 @@ test('plan-main-<seat> wins by presence and then resolves strictly; a broken sea
   }
 });
 
-test('setup lanes proposes only missing lanes, pairs seats with another CLI, and refuses an opencode lane without a model', () => {
-  const three = setup.proposeLanes(['codex', 'claude', 'opencode'], { 'review-main': { implementer: 'opencode', model: 'p/m' } });
-  assert.equal(three.lanes['review-main'], undefined, 'existing lanes are never replaced');
-  assert.deepEqual(three.lanes['plan-main-claude'], { implementer: 'codex' });
-  assert.deepEqual(three.lanes['plan-main-codex'], { implementer: 'codex' }, 'never the plan-debate CLI; a modelless opencode lane ranks last');
-  assert.deepEqual(three.lanes['plan-main-opencode'], { implementer: 'codex' });
-  const seats = ['codex', 'claude', 'opencode'];
-  assert.equal(setup.seatPairs({ ...three.lanes, 'review-main': {} }, seats).filter(l => /repeats the primary/.test(l)).length, 0);
-  assert.deepEqual(setup.proposeLanes(seats, {}, { opencodeModel: 'p/m' }).lanes['plan-main-codex'], { implementer: 'opencode', model: 'p/m' });
-  assert.deepEqual(three.lanes['plan-debate'], { implementer: 'claude' });
-  assert.deepEqual(three.lanes['review-debate'], { implementer: 'codex' });
-  assert.deepEqual(three.templates, {});
-  const single = setup.proposeLanes(['codex'], {});
-  assert.deepEqual(Object.keys(single.lanes).sort(), ['plan-debate', 'plan-main', 'review-debate', 'review-main']);
-  assert.match(single.warnings[0], /supported single-CLI setup.*diversity/);
-  assert.deepEqual(setup.proposeLanes(['claude', 'opencode'], {}, { opencodeModel: 'provider/model' }).lanes['review-debate'], { implementer: 'opencode', model: 'provider/model' });
-
+test('setup reviewers proposes defaults, pairs two CLIs, and refuses an opencode lane without a model', () => {
   const xdg = path.join(SCRATCH, 'fresh-xdg');
-  const r = run(['setup', 'lanes'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'opencode']) } });
+  const r = run(['setup', 'reviewers'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'opencode']) } });
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stdout, /--opencode-model/);
-  assert.match(r.stdout, /"model": "<provider\/model>"/);
-  assert.equal(fs.existsSync(path.join(xdg, 'delegate-skills', 'config.json')), false);
-  const ok = run(['setup', 'lanes'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'codex']) } });
+  assert.equal(fs.existsSync(path.join(xdg, 'cross-debate', 'config.json')), false);
+  const ok = run(['setup', 'reviewers'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'codex']) } });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
-  assert.match(ok.stdout, /seat claude: plan reviewers codex and claude \(secondary is the seat's own CLI/);
   assert.match(ok.stdout, /dry run/);
-  assert.equal(fs.existsSync(path.join(xdg, 'delegate-skills', 'config.json')), false);
+  assert.equal(fs.existsSync(path.join(xdg, 'cross-debate', 'config.json')), false);
 });
 
 test('setup hooks prints entries through the invoked symlink path, and --write refuses without a terminal', () => {
@@ -539,18 +519,15 @@ test('a plan with an unclosed code fence is refused instead of hiding its review
   assert.equal(common.splitPlan('# Plan\n\n~~~\ncode\n~~~\n').error, null);
 });
 
-test('a project lane reaches a reviewer only when the project config is trusted', async () => {
+test('project-local .delegate or .cross-debate config files are ignored; only global config applies', async () => {
   const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
   const repo = enrolledRepo('project-lane');
-  const file = path.join(repo, '.delegate', 'config.json');
-  fs.mkdirSync(path.dirname(file));
-  fs.writeFileSync(file, JSON.stringify({ version: 'delegate-fleet.v1', lanes: { 'review-main': { implementer: 'claude', model: 'repo-picked' } } }));
-  assert.throws(() => resolveRole('main', { lane: 'review-main', cwd: repo }), /untrusted project config/);
-  const config = await import(path.join(SKILL, 'vendor', 'delegate-skills', 'delegate-setup', 'scripts', 'config.mjs'));
-  const gitDir = spawnSync('git', ['-C', repo, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).stdout.trim();
-  fs.mkdirSync(path.join(gitDir, 'delegate-skills'), { recursive: true });
-  fs.writeFileSync(path.join(gitDir, 'delegate-skills', 'project-config.sha256'), config.readConfigFile(file).digest);
-  assert.deepEqual(resolveRole('main', { lane: 'review-main', cwd: repo }), { implementer: 'claude', lane: 'review-main', dials: { model: 'repo-picked' } });
+  for (const dir of ['.delegate', '.cross-debate']) {
+    const file = path.join(repo, dir, 'config.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude', model: 'repo-picked' } }));
+  }
+  assert.deepEqual(resolveRole('main', { lane: 'review-main', cwd: repo }), { implementer: 'codex', lane: 'review-main', dials: { model: 'model-a', effort: 'medium' } });
 });
 
 test('plan briefs substitute in one pass, so placeholders inside the plan stay literal', () => {
@@ -623,81 +600,44 @@ test('plan pairing compares models, so two lanes on one CLI with different model
   assert.match(setup.seatPairs({ ...lanes, 'plan-debate': { implementer: 'claude', model: 'model-a' } }, ['codex'])[0], /repeats the primary reviewer/);
 });
 
-// ---------- setup init ----------
+// ---------- setup wizard ----------
 
-/** An ask that answers from per-question queues (first matching rule with answers left), else Enter. */
-function scripted(rules = []) {
-  const asked = [];
-  const ask = (question) => {
-    asked.push(question);
-    for (const [pattern, answers] of rules) if (pattern.test(question) && answers.length) return answers.shift();
-    return '';
-  };
-  ask.asked = asked;
-  return ask;
-}
-/** Run the wizard against a fresh HOME and config dir with the given CLIs on PATH; stdout is captured. */
-async function init(clis, ask, { runner = () => 0, home, xdg } = {}) {
+test('setup wizard writes native config.json on confirm and writes nothing on cancel', async () => {
   const saved = { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
-  const scratch = fs.mkdtempSync(path.join(SCRATCH, 'init-'));
-  process.env.HOME = home ?? path.join(scratch, 'home');
+  const scratch = fs.mkdtempSync(path.join(SCRATCH, 'setup-'));
+  const xdg = path.join(scratch, 'xdg');
+  const file = path.join(xdg, 'cross-debate', 'config.json');
+  process.env.HOME = path.join(scratch, 'home');
   fs.mkdirSync(process.env.HOME, { recursive: true });
-  const configHome = xdg ?? path.join(scratch, 'xdg');
-  process.env.XDG_CONFIG_HOME = configHome;
-  process.env.PATH = binWith(clis);
-  const write = process.stdout.write;
-  let text = '';
-  // The test runner reports results as Buffers on this same stream; swallowing them hides other tests' results.
-  process.stdout.write = (chunk, ...rest) => {
-    if (typeof chunk !== 'string') return write.call(process.stdout, chunk, ...rest);
-    text += chunk; return true;
-  };
+  process.env.XDG_CONFIG_HOME = xdg;
+  process.env.PATH = binWith(['claude', 'codex']);
   try {
-    await setup.runInit({ ask, runner });
+    const CANCEL = Symbol('cancel');
+    const cancelUi = {
+      intro() {}, note() {}, outro() {}, log: { info() {}, warn() {} }, isCancel: v => v === CANCEL,
+      select: async () => 'default', confirm: async () => CANCEL, cancel() {},
+    };
+    assert.equal(await setup.runSetup(cancelUi), 0);
+    assert.equal(fs.existsSync(file), false);
+
+    let confirmCount = 0;
+    const acceptUi = {
+      intro() {}, note() {}, outro() {}, log: { info() {}, warn() {} }, isCancel: () => false,
+      select: async () => 'default', confirm: async () => (++confirmCount === 1), cancel() {},
+    };
+    await setup.runSetup(acceptUi);
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(doc.version, 'cross-debate.config.v1');
+    assert.deepEqual(doc.lead, { cli: 'claude' });
+    assert.deepEqual(doc.challenger, { cli: 'codex' });
   } finally {
-    process.stdout.write = write;
     Object.assign(process.env, saved);
   }
-  const file = path.join(configHome, 'delegate-skills', 'config.json');
-  return { xdg: configHome, text, lanes: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).lanes : null };
-}
-
-test('setup init: Enter on every prompt writes exactly the proposed lanes, and n at the confirm writes nothing', async () => {
-  const accepted = await init(['claude', 'codex'], scripted([[/Write this change/, ['y']]]));
-  assert.deepEqual(accepted.lanes, setup.proposeLanes(['claude', 'codex'], {}).lanes);
-  assert.equal(accepted.text.includes('discovering models'), false, 'accepting the defaults skips model discovery');
-  assert.match(accepted.text, /\+ review-debate: codex default model/, 'the write preview names each lane');
-  assert.match(accepted.text, /\[sandbox_workspace_write\]\nwritable_roots/, 'init shows the Codex config.toml lines when it offers Codex hooks');
-  assert.match(accepted.text, /seat claude: plan reviewers codex and claude/);
-  const declined = await init(['claude', 'codex'], scripted([[/Write this change/, ['n']]]));
-  assert.equal(declined.lanes, null);
-  assert.match(declined.text, /not written/);
 });
 
-test('setup init binds the chosen CLI, model and effort, and re-prompts an invalid effort', async () => {
-  const ask = scripted([
-    [/^review-main CLI/, ['codex']], [/^review-main model\b(?! ID)/, ['Enter another model']], [/^review-main model ID/, ['gpt-5.5']], [/^review-main effort/, ['high']],
-    [/^plan-main effort/, ['bogus', 'xhigh']], [/own first plan reviewer/, ['n']], [/Change any/, ['y']], [/Write this change/, ['y']],
-  ]);
-  const { lanes, xdg } = await init(['claude', 'codex'], ask);
-  assert.deepEqual(lanes['review-main'], { implementer: 'codex', model: 'gpt-5.5', effort: 'high' });
-  assert.deepEqual(lanes['plan-main'], { implementer: 'claude', effort: 'xhigh' });
-  assert.equal(ask.asked.filter(q => /^plan-main effort/.test(q)).length, 2);
-  const again = await init(['claude', 'codex'], scripted([[/own first plan reviewer/, ['n']]]), { xdg });
-  assert.match(again.text, /lanes unchanged; nothing to write/);
-  assert.equal(lanes['plan-main-claude'], undefined);
-});
-
-test('setup init re-prompts an opencode lane until it has a provider/model', async () => {
-  const ask = scripted([[/^review-debate model/, ['', 'default', 'prov/m']], [/own first plan reviewer/, ['n']], [/Write this change/, ['y']]]);
-  const { lanes } = await init(['claude', 'opencode'], ask);
-  assert.deepEqual(lanes['review-debate'], { implementer: 'opencode', model: 'prov/m' });
-  assert.equal(ask.asked.filter(q => /^review-debate model/.test(q)).length, 3);
-});
-
-test('setup init refuses without a terminal and writes nothing; a missing lane points to setup init', async () => {
+test('setup refuses without a terminal and writes nothing; a missing lane points to setup', async () => {
   const xdg = path.join(SCRATCH, 'init-notty-xdg');
-  const r = run(['setup', 'init'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'codex']) } });
+  const r = run(['setup'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'codex']) } });
   assert.notEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /interactive terminal/);
   assert.equal(fs.existsSync(xdg), false);
@@ -705,7 +645,7 @@ test('setup init refuses without a terminal and writes nothing; a missing lane p
   const saved = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = path.join(SCRATCH, 'init-empty-xdg');
   try {
-    assert.throws(() => resolveRole('main', { lane: 'review-main', cwd: SCRATCH }), /setup init/);
+    assert.throws(() => resolveRole('main', { lane: 'review-main', cwd: SCRATCH }), /setup/);
   } finally { process.env.XDG_CONFIG_HOME = saved; }
 });
 

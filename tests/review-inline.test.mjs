@@ -153,14 +153,13 @@ fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(p, relaySrc, { mode: 0o755 });
     }
-    const cfgScript = path.join(fakeSkills, 'delegate-setup', 'scripts', 'config.mjs');
-    fs.mkdirSync(path.dirname(cfgScript), { recursive: true });
-    fs.writeFileSync(cfgScript, `#!/usr/bin/env node
-console.log(JSON.stringify({ lanes: {
-  'review-main': { implementer: 'codex', model: 'm-main', source: 'global' },
-  'review-debate': { implementer: 'claude', model: 'm-debate', source: 'global' },
-} }));
-`, { mode: 0o755 });
+    const xdgDir = path.join(dir, 'xdg');
+    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
+      version: 'cross-debate.config.v1',
+      lead: { cli: 'codex', model: 'm-main' },
+      challenger: { cli: 'claude', model: 'm-debate' },
+    }));
 
     const finding = {
       id: 'F1', axis: 'correctness', severity: 'blocking', confidence: 0.9,
@@ -177,7 +176,7 @@ console.log(JSON.stringify({ lanes: {
     const outOn = path.join(dir, 'out-on');
     const resOn = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outOn], {
       encoding: 'utf8',
-      env: { ...process.env, DEBATE_HOME: home, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '32768' },
+      env: { ...process.env, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '32768' },
     });
     assert.equal(resOn.status, 0, resOn.stderr + resOn.stdout);
 
@@ -223,7 +222,7 @@ console.log(JSON.stringify({ lanes: {
     const outOff = path.join(dir, 'out-off');
     const resOff = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outOff], {
       encoding: 'utf8',
-      env: { ...process.env, DEBATE_HOME: home, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '0' },
+      env: { ...process.env, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, DELEGATE_SKILLS_DIR: fakeSkills, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '0' },
     });
     assert.equal(resOff.status, 0, resOff.stderr + resOff.stdout);
     const mainBriefOff = fs.readFileSync(path.join(outOff, 'main', 'captured-brief.md'), 'utf8');

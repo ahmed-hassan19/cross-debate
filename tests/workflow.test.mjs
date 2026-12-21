@@ -29,8 +29,8 @@ process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_SYSTEM = '/dev/null';
 delete process.env.DEBATE_CHILD;
 delete process.env.DEBATE;
-fs.mkdirSync(path.join(XDG, 'delegate-skills'), { recursive: true });
-fs.copyFileSync(path.join(FIX, 'lane-config.json'), path.join(XDG, 'delegate-skills', 'config.json'));
+fs.mkdirSync(path.join(XDG, 'cross-debate'), { recursive: true });
+fs.copyFileSync(path.join(FIX, 'lane-config.json'), path.join(XDG, 'cross-debate', 'config.json'));
 fs.mkdirSync(BIN, { recursive: true });
 for (const tool of ['git', 'sh', 'bash', 'zsh', 'env', 'ls']) {
   const r = spawnSync('which', [tool], { encoding: 'utf8' });
@@ -181,7 +181,7 @@ test('failure diagnostics classify and redact results, while served-model identi
   const eventsPath = path.join(SCRATCH, 'no-route-events.jsonl');
   fs.writeFileSync(eventsPath, `${JSON.stringify({ type: 'error', error: { type: 'provider.no-route', message: 'Model unavailable: agent-platform/m' } })}\n`);
   const noRoute = { status: 'failed', finalMessage: '', eventsPath, isolated: true };
-  assert.match(recovery.failureDetails(noRoute, 'relay').resetHint, /setup lanes --opencode-keep-plugin <path> --write/);
+  assert.match(recovery.failureDetails(noRoute, 'relay').resetHint, /opencodeKeepPlugins in .*config\.json/);
   assert.equal(recovery.failureDetails({ ...noRoute, isolated: false }, 'relay').resetHint, null, 'only an isolated run gets the keep-plugin hint');
   assert.equal(recovery.diagnostic('x'.repeat(3000)).length, 2048);
   const dir = path.join(SCRATCH, 'identity');
@@ -531,12 +531,12 @@ test('review routing follows lane bindings and code preflight accepts the config
   assert.equal(laneConfig.lanes['review-main'].source, 'global');
   assert.equal(recovery.resolveReviewOverride(repo, 'plan-main-claude', { globalOnly: true }).reviewer.source, 'global');
 
-  const fleetFile = path.join(XDG, 'delegate-skills', 'config.json');
+  const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
   const originalFleet = fs.readFileSync(fleetFile, 'utf8');
   try {
     const fleet = JSON.parse(originalFleet);
-    fleet.lanes['plan-main'] = { implementer: 'codex', model: 'model-d', effort: 'medium' };
-    fleet.lanes['plan-debate'] = { implementer: 'opencode', model: 'provider/model-e', variant: 'high' };
+    fleet.lanes['plan-main'] = { cli: 'codex', model: 'model-d', effort: 'medium' };
+    fleet.lanes['plan-debate'] = { cli: 'opencode', model: 'provider/model-e', variant: 'high' };
     fs.writeFileSync(fleetFile, JSON.stringify(fleet));
     const rerouted = plan.planPreflight('codex', repo);
     assert.equal(rerouted.ok, true, rerouted.reason);
@@ -555,10 +555,11 @@ test('review routing follows lane bindings and code preflight accepts the config
   const codePreflight = code.codePreflight(HOME, common.loadRun(HOME, begun.runId));
   assert.equal(codePreflight.ok, true, JSON.stringify(codePreflight));
 
+  // Repo-local .delegate or .cross-debate config files are ignored (global-only config)
   fs.mkdirSync(path.join(repo, '.delegate'), { recursive: true });
-  fs.writeFileSync(path.join(repo, '.delegate', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: { 'plan-main-claude': { implementer: 'codex', model: 'model-a', effort: 'high' } } }));
-  assert.throws(() => recovery.resolveReviewOverride(repo, 'plan-main-claude', { globalOnly: true }), /global binding/);
-  assert.throws(() => recovery.resolveReviewOverride(repo, 'plan-main-claude'), /configuration trust/);
+  fs.writeFileSync(path.join(repo, '.delegate', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: { 'plan-main-claude': { implementer: 'claude', model: 'rogue' } } }));
+  assert.equal(recovery.resolveReviewOverride(repo, 'plan-main-claude', { globalOnly: true }).reviewer.model, 'model-a');
+  assert.equal(recovery.resolveReviewOverride(repo, 'plan-main-claude').reviewer.source, 'global');
   const transcript = path.join(SCRATCH, 'runtime-model.jsonl');
   const run = plan.newPlanRun({ seat: 'claude', sessionId: 'model-observed', cwd: repo });
   fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { model: 'observed-model' } }));
@@ -745,10 +746,10 @@ test('paired review uses the saved snapshot and waits for the other relay after 
 
 test('bundled read-only relays distinguish in-worktree review artifacts from source edits', () => {
   const repo = makeRepo(), bin = path.join(SCRATCH, 'tripwire-cli'), xdg = path.join(bin, 'config');
-  fs.mkdirSync(path.join(xdg, 'delegate-skills'), { recursive: true });
+  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
   fs.writeFileSync(path.join(bin, 'package.json'), JSON.stringify({ type: 'module' }));
-  fs.writeFileSync(path.join(xdg, 'delegate-skills', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: {
-    'plan-main': { implementer: 'claude', model: 'primary' }, 'plan-debate': { implementer: 'qoder', model: 'secondary' },
+  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', lanes: {
+    'plan-main': { cli: 'claude', model: 'primary' }, 'plan-debate': { cli: 'codex', model: 'secondary' },
   } }));
   const script = `#!/usr/bin/env node
 import fs from 'node:fs'; import path from 'node:path';
@@ -776,7 +777,7 @@ if (process.argv.includes('--out-dir')) {
 }
 `;
   fs.writeFileSync(path.join(bin, 'claude'), script, { mode: 0o755 });
-  const custom = path.join(bin, 'qoder-delegate', 'scripts');
+  const custom = path.join(bin, 'codex-delegate', 'scripts');
   fs.mkdirSync(custom, { recursive: true });
   fs.writeFileSync(path.join(custom, 'relay.mjs'), script);
   for (const [name, edit] of [['visible', ''], ['source', path.join(repo, 'app.py')], ['sibling', 'relay-secondary-1/unexpected.txt']]) {
@@ -3674,12 +3675,12 @@ test('authorized waiver abandons an unchanged base without a receipt, but refuse
 
 test('both plan passes honor seat overrides without changing other seats or masking invalid overrides', () => {
   const repo = makeRepo();
-  const fleetFile = path.join(XDG, 'delegate-skills', 'config.json');
+  const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
   const original = fs.readFileSync(fleetFile, 'utf8');
   try {
     const fleet = JSON.parse(original);
-    fleet.lanes['plan-main-codex'] = { implementer: 'claude', model: 'claude-fable-5-1', effort: 'xhigh' };
-    fleet.lanes['plan-debate-codex'] = { implementer: 'codex', model: 'gpt-6-astra', effort: 'xhigh' };
+    fleet.lanes['plan-main-codex'] = { cli: 'claude', model: 'claude-fable-5-1', effort: 'xhigh' };
+    fleet.lanes['plan-debate-codex'] = { cli: 'codex', model: 'gpt-6-astra', effort: 'xhigh' };
     fs.writeFileSync(fleetFile, JSON.stringify(fleet));
     assert.deepEqual(plan.planLanes('codex', repo), ['plan-main-codex', 'plan-debate-codex']);
     assert.deepEqual(plan.planLanes('claude', repo), ['plan-main-claude', 'plan-debate']);
@@ -3689,13 +3690,11 @@ test('both plan passes honor seat overrides without changing other seats or mask
       ['plan-main-codex', 'claude-fable-5-1', 'xhigh'],
       ['plan-debate-codex', 'gpt-6-astra', 'xhigh'],
     ]);
-    fs.mkdirSync(path.join(repo, '.delegate'));
-    fs.writeFileSync(path.join(repo, '.delegate', 'config.json'), JSON.stringify({
-      version: 'delegate-fleet.v1', lanes: { 'plan-debate-codex': { implementer: 'claude' } },
-    }));
-    const untrusted = plan.planPreflight('codex', repo);
-    assert.equal(untrusted.ok, false);
-    assert.match(untrusted.reason, /secondary-1 reviewer preflight: .*configuration trust/);
+    fleet.lanes['plan-debate-codex'] = { cli: 'opencode' };
+    fs.writeFileSync(fleetFile, JSON.stringify(fleet));
+    const invalid = plan.planPreflight('codex', repo);
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.reason, /opencode requires model/);
   } finally {
     fs.writeFileSync(fleetFile, original);
   }

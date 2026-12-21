@@ -305,21 +305,19 @@ export const REVIEW_TOOLING = {
 export function reviewTooling(implementer) {
   return REVIEW_TOOLING[implementer] ?? 'the read-only tools your relay provides: read and search files only; do not request edit or execution permissions';
 }
-export function resolveReviewOverride(cwd, laneName, { globalOnly = false, config = loadLaneConfig(cwd) } = {}) {
+export function resolveReviewOverride(cwd, laneName, { config = loadLaneConfig(cwd) } = {}) {
   const entry = config.lanes[laneName];
   if (!entry) throw usage(`reviewer lane ${laneName} is not configured`);
-  if (globalOnly && entry.source !== 'global') throw usage(`reviewer lane ${laneName} must use a global binding`);
-  if (entry.source === 'project' && !config.projectTrusted) throw usage(`reviewer lane ${laneName} requires explicit project configuration trust`);
   const relay = findScript(`${entry.implementer}-delegate`, 'relay.mjs');
   if (!relaySupportsReadOnly(relay)) throw usage(`reviewer ${entry.implementer} lacks a read-only relay`);
   const dials = entry.dials || entry;
   return { reviewer: { implementer: entry.implementer, lane: laneName, model: dials.model ?? null,
-    effort: dials.effort ?? dials.variant ?? null, source: entry.source }, relay, dials: laneDials(dials) };
+    effort: dials.effort ?? dials.variant ?? null, source: 'global' }, relay, dials: laneDials(dials) };
 }
 /**
- * Resolve configured global fallback lanes for a primary reviewer.
- * Precedence: fallbackLanes[primaryLane] > fallbackLanes[seatBaseLane] (when allowInheritance) > fallbackByImplementer[impl].
- * Explicit [] at a higher tier suppresses lower tiers.
+ * Resolve configured global fallback reviewers for a primary reviewer.
+ * Precedence: fallbackLanes[primaryLane] > fallbackLanes[seatBaseLane] (when allowInheritance) > fallbackByCli[impl].
+ * Explicit [] at a higher tier suppresses lower tiers. Targets may be named lanes or inline `{ cli, model?, effort?|variant? }` objects.
  */
 export function resolveFallbackChain(
   cwd,
@@ -327,29 +325,45 @@ export function resolveFallbackChain(
   { config = null, getConfig = () => loadLaneConfig(cwd), settings = readSettings(), seatBaseLane = null, allowInheritance = false, primaryImplementer = null } = {},
 ) {
   const laneMap = settings?.fallbackLanes && typeof settings.fallbackLanes === 'object' ? settings.fallbackLanes : null;
-  const implMap = settings?.fallbackByImplementer && typeof settings.fallbackByImplementer === 'object' ? settings.fallbackByImplementer : null;
+  const cliMap = settings?.fallbackByCli && typeof settings.fallbackByCli === 'object' ? settings.fallbackByCli : null;
   let raw = [];
   if (primaryLane && laneMap && Object.hasOwn(laneMap, primaryLane)) {
     raw = laneMap[primaryLane];
   } else if (allowInheritance && seatBaseLane && laneMap && Object.hasOwn(laneMap, seatBaseLane)) {
     raw = laneMap[seatBaseLane];
-  } else if (implMap) {
+  } else if (cliMap) {
     let impl = primaryImplementer;
     if (!impl && primaryLane) {
       config ??= getConfig();
       impl = config.lanes?.[primaryLane]?.implementer ?? null;
     }
-    if (impl && Object.hasOwn(implMap, impl)) raw = implMap[impl];
+    if (impl && Object.hasOwn(cliMap, impl)) raw = cliMap[impl];
   }
   if (!Array.isArray(raw) || !raw.length) return [];
   config ??= getConfig();
   const seen = new Set(primaryLane ? [primaryLane] : []);
   const resolved = [];
-  for (const altLane of raw) {
-    if (seen.has(altLane)) continue;
-    seen.add(altLane);
-    const selected = resolveReviewOverride(cwd, altLane, { globalOnly: true, config });
-    resolved.push({ ...selected.reviewer, dials: selected.dials });
+  for (const alt of raw) {
+    if (typeof alt === 'string') {
+      if (seen.has(alt)) continue;
+      seen.add(alt);
+      const selected = resolveReviewOverride(cwd, alt, { config });
+      resolved.push({ ...selected.reviewer, dials: selected.dials });
+    } else if (alt && typeof alt === 'object') {
+      const sig = `inline:${alt.cli}|${alt.model ?? ''}|${alt.effort ?? alt.variant ?? ''}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      const relay = findScript(`${alt.cli}-delegate`, 'relay.mjs');
+      if (!relaySupportsReadOnly(relay)) throw usage(`reviewer ${alt.cli} lacks a read-only relay`);
+      resolved.push({
+        implementer: alt.cli,
+        lane: null,
+        model: alt.model ?? null,
+        effort: alt.effort ?? alt.variant ?? null,
+        source: 'global',
+        dials: laneDials(alt),
+      });
+    }
   }
   return resolved;
 }
