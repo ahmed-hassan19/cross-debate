@@ -93,12 +93,12 @@ One automatic retry is allowed per run across all rounds. A rate-limited failure
 
 ### Opt-in rate-limit fallback lanes
 
-You can configure ordered fallback chains in `<DEBATE_HOME>/settings.json` per lane under `fallbackLanes` or per implementer CLI under `fallbackByImplementer` (up to 5 global lanes per key). Manage them in your own terminal with `setup lanes --fallback-lane <lane>=<alt1,alt2> --write` or `--fallback-implementer <impl>=<alt1,alt2> --write` (pass `<key>=` to remove the entry). `setup doctor` validates every configured fallback binding, flags same-implementer entries in `fallbackByImplementer`, and checks isolated OpenCode model reachability.
+You can configure ordered fallback chains in `~/.config/cross-debate/config.json` (or under `$XDG_CONFIG_HOME/cross-debate/config.json`) via inline `fallbacks` on `lead`/`challenger`/lane entries, per lane under `fallbackLanes`, or per CLI under `fallbackByCli` (up to 5 global targets per key, each a named lane or inline `{ cli, model?, effort?|variant? }`). Run `setup doctor` to validate every configured fallback binding, flag same-CLI entries in `fallbackByCli`, and check isolated OpenCode model reachability.
 
-- **Resolution precedence:** the first matching tier wins (replace, not append): (1) explicit `fallbackLanes[primaryLane]`, (2) seat-base `fallbackLanes[seatBaseLane]` for `plan-main-<seat>` / `plan-debate-<seat>` when not manually overridden, (3) `fallbackByImplementer[implementer]`, which applies regardless of lane name, model, manual `--main-lane` / `--debate-lane` / `--reviewer-lane` override, or direct `review --main <impl>` / `--debate <impl>` usage. Setting an entry to `[]` in `settings.json` explicitly opts that key out and suppresses lower tiers (whereas `<key>=` in `setup lanes` deletes the key so lower tiers still apply). The optional `plan-judge` lane stays excluded from automatic failover.
-- **Global bindings and registry validation:** every target lane in `fallbackLanes` or `fallbackByImplementer` must resolve as a global `delegate-skills` binding with a `--read-only` relay across `plan`, `code`, and `review`. Project-scoped lanes are rejected. `fallbackByImplementer` keys validate against the bundled implementer registry (even when `DELEGATE_SKILLS_DIR` overrides relays). A fallback targeting the same implementer is allowed (for example across independent providers in `opencode`), with self-lane loops stripped and a warning surfaced by `setup lanes` and `setup doctor`.
-- **Strict trigger rules:** automatic failover runs only on a verified terminal `rate_limited` failure (`status: "failed"`, `signal: null`, no read-only violation). It never triggers on `read_only_violation`, `sandbox_denied`, `timeout`, `stalled`, `aborted`, `*_unavailable`, `bad_output`, `worker_died`, or preflight errors. Terminal structured error events in `events.jsonl` take precedence over stderr; when no terminal error event is emitted, a rate-limit match in the relay error or non-retry stderr also triggers failover. OpenCode rate-limit failover remains unverified against a live OpenCode rate-limit trace.
-- **No cross-round stickiness:** every round starts at the configured primary lane. When neither `fallbackLanes` nor `fallbackByImplementer` matches, no automatic switching happens. Rate-limit detection still reads terminal structured error events from the tail of `events.jsonl` globally, so events-only usage limits are classified as `rate_limited` even without configured fallbacks.
+- **Resolution precedence:** the first matching tier wins (replace, not append): (1) explicit `fallbackLanes[primaryLane]` (or inline `fallbacks` on that lane), (2) seat-base `fallbackLanes[seatBaseLane]` for `plan-main-<seat>` / `plan-debate-<seat>` when not manually overridden, (3) `fallbackByCli[cli]`, which applies regardless of lane name, model, manual `--main-lane` / `--debate-lane` / `--reviewer-lane` override, or direct `review --main <cli>` / `--debate <cli>` usage. Setting an entry to `[]` explicitly opts that key out and suppresses lower tiers. The optional `plan-judge` lane stays excluded from automatic failover.
+- **Global-only bindings and CLI validation:** every target in `fallbackLanes` or `fallbackByCli` must resolve from global `config.json` and use a built-in read-only reviewer CLI (`claude`, `codex`, or `opencode`). Project-local `.delegate/config.json` and `.cross-debate/config.json` files are ignored. A fallback targeting the same CLI is allowed (for example across independent providers in `opencode`), with self-lane loops stripped and a warning surfaced by `setup doctor`.
+- **Strict trigger rules:** automatic failover runs only on a verified terminal `rate_limited` failure (`status: "failed"`, `signal: null`, no read-only violation). It never triggers on `read_only_violation`, `sandbox_denied`, `timeout`, `stalled`, `aborted`, `*_unavailable`, `bad_output`, `worker_died`, or preflight errors. Terminal structured error events in `events.jsonl` take precedence over stderr; when no terminal error event is emitted, a rate-limit match in the runner error or non-retry stderr also triggers failover. OpenCode rate-limit failover remains unverified against a live OpenCode rate-limit trace.
+- **No cross-round stickiness:** every round starts at the configured primary lane. When neither `fallbackLanes` nor `fallbackByCli` matches, no automatic switching happens. Rate-limit detection still reads terminal structured error events from the tail of `events.jsonl` globally, so events-only usage limits are classified as `rate_limited` even without configured fallbacks.
 - **Exhaustion and privacy:** if every fallback in a chain hits `rate_limited`, the automatic retry is spent immediately and the run stops for user decision with all reported reset hints. Failover history and any reduced-diversity warning stay in local run artifacts and are never written into GitHub PR bodies or finished plan files.
 
 After retry exhaustion, stop work and ask the user. Use the seat's available question tool, or a concise ordinary question if unavailable. Check configured lanes, CLI presence, authentication/health using non-mutating checks where supported; installed is not proof of service availability. Say when availability is uncertain. Offer another verified reviewer, self-review by the orchestrator, pause, or the original reviewer after recovery. Do not silently delegate or infer a choice from a generic earlier “proceed.”
@@ -180,24 +180,23 @@ Codex plan-mode Stop passes when the final message has no `<proposed_plan>`; the
 Read-only violations reject output; absent or null tripwire reports remain accepted with a warning, except Codex coverage is recorded as `sandbox` when no explicit tripwire result exists. Code reviewers are launched by the `review` backend.
 
 Every Codex reviewer launch, including plan reviews and judges, passes `--ignore-user-config` and
-`--no-project-doc`. Project `AGENTS.md`, overrides and fallback filenames are not loaded automatically;
+`-c project_doc_max_bytes=0`. Project `AGENTS.md`, overrides and fallback filenames are not loaded automatically;
 user-level instructions in `CODEX_HOME` still load, and reviewers can still read files through tools.
-The flags are sent on every attempt, including retries and resumed relay sessions. Code reviews retain
+The flags are sent on every attempt, including retries and resumed sessions. Code reviews retain
 checkout quarantine and standards supplied from the base commit. Plan reviews use the project directory
-without quarantine; put required project guidance in the review input. An explicit `DELEGATE_SKILLS_DIR`
-override must provide a Codex relay supporting `--no-project-doc`.
+without quarantine; put required project guidance in the review input.
 
 ### OpenCode isolation
 
-Every OpenCode 2.x reviewer launch (plan, judge and code reviews) passes the relay's `--isolated`, which runs a
-private server with an empty config root. A provider defined by a plugin (for example `agent-platform`) disappears
-with the rest, so keep its plugin: `setup lanes --opencode-keep-plugin <path> --write` saves the list in
-`<DEBATE_HOME>/settings.json` as `opencodeKeepPlugins`, and the relay copies each file into the isolated root.
+Every OpenCode 2.x reviewer launch (plan, judge and code reviews) runs isolated (`--standalone` with a private
+config root). A provider defined by a plugin (for example `agent-platform`) disappears with the rest, so list its
+absolute path under `opencodeKeepPlugins` in `~/.config/cross-debate/config.json`; the runner copies each file into
+the isolated root.
 Only readable `.js` and `.ts` files load, each copied on its own, so a plugin that imports sibling files will not
 load. `setup doctor` lists the models an isolated server reaches with those plugins (`opencode models
---standalone`, no reviewer launch) and fails each OpenCode lane whose model is missing, or a saved list the relay
-would refuse. On 1.x, where `--isolated` is unavailable, doctor warns that reviewers are not isolated. When
-`opencode --version` cannot be read, reviewers still ask for isolation; the relay probes again and refuses it on 1.x.
+--standalone`, no reviewer launch) and fails each OpenCode lane whose model is missing, or a saved list the runner
+would refuse. On 1.x, where `--standalone` isolation is unavailable, doctor warns that reviewers are not isolated. When
+`opencode --version` cannot be read, reviewers still request isolation; the runner probes again and refuses it on 1.x.
 
 Review child processes set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` so Claude reviewers do not add advisor calls
 inside a cross-debate pass. This covers plan reviews, judges, and code/PR reviews, including retries. The
@@ -235,4 +234,4 @@ Then close your agent sessions and remove the following entries in your editor. 
 
 Custom `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_CONFIG_HOME` change those locations. If upgrading left a `skills/debate` compatibility directory, remove it only after checking no other host still uses it. In Codex's `config.toml`, remove this skill's state path from `sandbox_workspace_write.writable_roots` if nothing else uses it; leave other roots and the shared `features.hooks` setting intact.
 
-Reviewer lanes in `~/.config/delegate-skills/config.json` may be shared with other tools. Remove only the `plan-main`, `plan-main-<host>`, `plan-debate`, `review-main`, and `review-debate` entries you no longer use. Keep `~/.local/share/debate` (or `DEBATE_HOME`) and `~/.cache/debate-review` if you want review history and installer backups; deleting them is optional. Restart the agent after removal.
+Remove `~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`) if you no longer need reviewer configuration. Keep `~/.local/share/debate` (or `DEBATE_HOME`) and `~/.cache/debate-review` if you want review history and installer backups; deleting them is optional. Restart the agent after removal.

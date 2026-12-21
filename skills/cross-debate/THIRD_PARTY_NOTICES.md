@@ -1,18 +1,13 @@
 # Third-party notices
 
-This skill bundles and adapts MIT-licensed code. Each upstream license is reproduced below.
+This skill adapts MIT-licensed code from the projects below. Each upstream license is reproduced in full.
 
 ## delegate-skills
 
 - Source: https://github.com/amElnagdy/delegate-skills
-- Pinned commit: `5c04175f4e067da5f0985837ef2dd540e09c8ba4`
-- Bundled unmodified under `vendor/delegate-skills/`:
-  - `claude-delegate/scripts/relay.mjs`
-  - `codex-delegate/scripts/relay.mjs`
-  - `opencode-delegate/scripts/relay.mjs`
-  - `delegate-setup/scripts/config.mjs`, `lane.mjs`, `implementers.mjs`, `discover.mjs`
-- Always used in preference to any installed delegate-skills copy (override with `DELEGATE_SKILLS_DIR`).
-- `scripts/lib/common.mjs` (`findScript`, `extractJson`) and `scripts/lib/dispatch.mjs` adapt its relay lookup.
+- Nearest upstream commit: `5c04175f4e067da5f0985837ef2dd540e09c8ba4`, **adapted locally** into native read-only
+  reviewer runners (`scripts/lib/runner.mjs`, `scripts/lib/reviewers/{claude,codex,opencode,index}.mjs`,
+  `scripts/lib/config.mjs`) and JSON extraction (`scripts/lib/common.mjs`).
 
 ```text
 MIT License
@@ -42,12 +37,13 @@ SOFTWARE.
 
 - Source: https://github.com/amElnagdy/review-skills
 - Nearest upstream commit: `c26e4d070300fd6f0047bd855ff8a112decca1d9` (skills/debate-review), **modified locally**:
-  GitHub-only forge support, per-role brief contracts (`scripts/lib/briefs.mjs`) and prompt edits, `--ignore-user-config` and `--no-project-doc`
-  for Codex reviewers, lane resolution in the orchestrator with explicit dials passed to the bundled relays, the `debate.mjs review` entrypoint,
-  a secret scan before dispatch, rejection of read-only violations, the diff supplied as files for relays that cannot
-  run Git, and decoding of Git-quoted diff paths.
-- Adapted files: `scripts/review.mjs`, `scripts/lib/{dispatch,forge,local,validate,render,shell,diff,briefs}.mjs`,
-  `assets/prompts/*.md`, `references/schema.md`, `references/comment-format.md`, `references/review.md`.
+  GitHub-only forge support, per-role brief contracts (`scripts/lib/briefs.mjs`) and prompt edits, `--ignore-user-config`
+  and `project_doc_max_bytes=0` for Codex reviewers, native read-only reviewer dispatch with explicit dials, the
+  `debate.mjs review` entrypoint, a secret scan before dispatch, rejection of read-only violations, the diff supplied as
+  files for reviewers that cannot run Git, and decoding of Git-quoted diff paths.
+- Adapted files: `scripts/review.mjs`, `scripts/lib/reviewers/index.mjs`,
+  `scripts/lib/{forge,local,validate,render,shell,diff,briefs}.mjs`, `assets/prompts/*.md`,
+  `references/schema.md`, `references/comment-format.md`, `references/review.md`.
 
 ```text
 MIT License

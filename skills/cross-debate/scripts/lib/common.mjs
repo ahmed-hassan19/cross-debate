@@ -14,9 +14,6 @@ import {
   CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES,
   globalConfigPath, loadGlobalConfig, validateFallbackLanes, validateFallbackByCli,
 } from './config.mjs';
-import { runCodex } from './reviewers/codex.mjs';
-import { runClaude } from './reviewers/claude.mjs';
-import { runOpenCode } from './reviewers/opencode.mjs';
 
 export { CLI_REGISTRY as IMPLEMENTER_BY_KEY, CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes, validateFallbackByCli };
 
@@ -1186,6 +1183,7 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
 /** Run one native read-only reviewer asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
 export async function runRelayAsync(options) {
   if (options.implementer === 'codex') {
+    const { runCodex } = await import('./reviewers/codex.mjs');
     const iso = prepareCodexIsolation({
       implementer: 'codex',
       extraArgs: options.extraArgs,
@@ -1209,6 +1207,7 @@ export async function runRelayAsync(options) {
     }
   }
   if (options.implementer === 'claude') {
+    const { runClaude } = await import('./reviewers/claude.mjs');
     return await runClaude({
       dials: options.dials,
       briefPath: options.briefPath,
@@ -1222,6 +1221,7 @@ export async function runRelayAsync(options) {
     });
   }
   if (options.implementer === 'opencode') {
+    const { runOpenCode } = await import('./reviewers/opencode.mjs');
     const iso = opencodeMajor() !== 1;
     const keep = iso ? (readSettings().opencodeKeepPlugins || []) : [];
     return await runOpenCode({
@@ -1239,6 +1239,23 @@ export async function runRelayAsync(options) {
     });
   }
   throw new Error(`unsupported reviewer "${options.implementer}" (expected one of: ${Object.keys(CLI_REGISTRY).join(', ')})`);
+}
+
+/** Receipt check used by the Claude ExitPlanMode gate and the Codex Stop gate. Returns { ok, reason }. */
+export function checkReceipt(run, { seat, sessionId, generation, planText, now = Date.now() }) {
+  if (run.kind !== 'plan') return { ok: false, reason: `run ${run.runId} is not a plan run` };
+  if (run.seat !== seat || run.sessionId !== sessionId) return { ok: false, reason: `run ${run.runId} belongs to ${run.seat} session ${run.sessionId}` };
+  if (run.status !== 'finished' || !run.plan.receipt) return { ok: false, reason: `run ${run.runId} is ${run.status}; finish it first` };
+  if (run.outcome === 'failed' && !run.selfReview) return { ok: false, reason: 'failed review requires user-authorized self-review before finishing' };
+  const receipt = run.plan.receipt;
+  if (receipt.generation !== generation) return { ok: false, reason: `receipt is for prompt generation ${receipt.generation}, current is ${generation}` };
+  if (now - Date.parse(receipt.firstFinishedAt) > RECEIPT_TTL_MS) return { ok: false, reason: 'receipt is older than 24 hours' };
+  const split = splitPlan(planText);
+  if (split.error) return { ok: false, reason: split.error };
+  if (!split.block) return { ok: false, reason: 'finished plans require exactly one debate-plan block outside fences' };
+  if (split.block.runId !== run.runId || split.block.sha !== receipt.shortSha) return { ok: false, reason: `debate-plan block names run ${split.block.runId} sha ${split.block.sha}, receipt is ${run.runId} ${receipt.shortSha}` };
+  if (split.digest !== receipt.digest) return { ok: false, reason: 'plan content differs from the finished receipt' };
+  return { ok: true, reason: null, warning: run.outcome !== 'completed' ? `run ${run.runId} finished with outcome ${run.outcome}` : null };
 }
 export function runRelay(options) { return runRelayAsync(options); }
 export function spawnDetached(script, args, logPath, env) {

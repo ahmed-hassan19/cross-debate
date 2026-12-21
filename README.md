@@ -98,19 +98,23 @@ Give the reviewer a backup model. Cross Debate tries your backups in order when 
 reports a rate limit. A timeout or a bad response won’t switch models. Each new round starts
 with your first choice again.
 
-**Available in v0.6.0 and later.** In your terminal, run the command below after installing or updating.
-Replace `backup-opencode` with an existing global read-only [reviewer lane](docs/configuration.md)
-(the name of a configured CLI and model).
+**Configure backups in `~/.config/cross-debate/config.json`** (or under `$XDG_CONFIG_HOME/cross-debate/config.json`).
+Add `fallbackByCli` for a CLI-wide backup, `fallbackLanes` for a specific lane, or inline `fallbacks` on `lead`,
+`challenger`, or any entry under `lanes`.
 
-```sh
-npx --yes cross-debate setup lanes --fallback-implementer codex=backup-opencode --write
+```json
+{
+  "version": "cross-debate.config.v1",
+  "lead": { "cli": "codex" },
+  "challenger": { "cli": "claude" },
+  "fallbackByCli": {
+    "codex": [{ "cli": "opencode", "model": "provider/model-id" }]
+  }
+}
 ```
 
-This covers Codex reviewers across plans, commits and PRs. To back up the shared plan reviewer
-instead, use `--fallback-lane plan-main=backup-opencode`. Lane rules take priority over CLI defaults.
-
-Setup may separately offer to add missing lanes. If it asks for an OpenCode model, rerun with
-`--opencode-model provider/model` using your model ID. The fallback choice may already be saved.
+This backs up Codex reviewers across plans, commits, and PRs. Lane rules in `fallbackLanes` or inline `fallbacks`
+take priority over `fallbackByCli`. Run `npx --yes cross-debate setup doctor` to validate your config.
 
 [Fallback settings and recovery](skills/cross-debate/references/operations.md)
 
@@ -150,17 +154,15 @@ Check the reviewer choices, project scope and hooks. Verify CLI sign-in separate
 <summary>Credits and licenses</summary>
 
 - **Ahmed Nagdy** ([@amElnagdy](https://github.com/amElnagdy)) for
-  [delegate-skills](https://github.com/amElnagdy/delegate-skills) (the relays and lane configuration bundled here) and
-  [review-skills](https://github.com/amElnagdy/review-skills) (the debate-review backend this skill adapts, and
-  babysit-pr).
+  [delegate-skills](https://github.com/amElnagdy/delegate-skills) (whose read-only runner design and lane model this skill adapts) and
+  [review-skills](https://github.com/amElnagdy/review-skills) (the debate-review backend this skill adapts).
 - **Matt Pocock** ([@mattpocock](https://github.com/mattpocock)) for
   [grill-me](https://github.com/mattpocock/skills), which inspired the plan review's decision interview.
 - **Dietrich Gebert** ([@DietrichGebert](https://github.com/DietrichGebert)) for
-  [ponytail](https://github.com/DietrichGebert/ponytail), the optional check for unnecessary complexity.
+  [ponytail](https://github.com/DietrichGebert/ponytail), which inspired the pre-review complexity self-check.
 - **Vercel Labs** for the [skills CLI](https://github.com/vercel-labs/skills), which informed the installer flow.
-- **Bombshell** for [Clack](https://github.com/bombshell-dev/clack), the installer prompts.
 
-Bundled and adapted code, with pinned upstream commits and license texts, is listed in
+Adapted code, with upstream commit references and license texts, is listed in
 [third-party notices](skills/cross-debate/THIRD_PARTY_NOTICES.md).
 
 </details>

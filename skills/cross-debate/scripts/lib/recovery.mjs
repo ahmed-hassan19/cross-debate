@@ -1,4 +1,4 @@
-// Recovery policy shared by both wrappers. No model calls and no implicit fallback unless configured in settings.json.
+// Recovery policy shared by both wrappers. No model calls and no implicit fallback unless configured in config.json.
 import fs from 'node:fs';
 import path from 'node:path';
 import {

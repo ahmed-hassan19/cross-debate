@@ -8,10 +8,9 @@ import path from 'node:path';
 import {
   SESSION_RE, SHELLS, SKILL_DIR, CLI, usage, nowIso, log, newEventId, debateHome, ensureHome, automationOff, readStdin, cliCommand,
   loadRun, loadSession, updateSession, loadLedger, updateLedger, auditEvent, sessionKey, ownsCandidate, repoIdentity, headSha, emptyTreeSha, branchOf,
-  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, planPathFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
+  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, checkReceipt, planPathFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
   repositoryScope, worktreeRoots, gitCommonDir, treeOf, remoteContains, git, appendAuditRow,
 } from './lib/common.mjs';
-import { checkReceipt } from './plan.mjs';
 import { gitlinkEntries } from './lib/local.mjs';
 import { needsUserDecision } from './lib/recovery.mjs';
 

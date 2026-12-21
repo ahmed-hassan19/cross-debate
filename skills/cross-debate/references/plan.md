@@ -86,9 +86,9 @@ completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. E
    Never start a fourth round.
 
 6. A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
-   If `fallbackLanes` or `fallbackByImplementer` is configured in `<DEBATE_HOME>/settings.json`, each reviewer slot
+   If `fallbackLanes`, inline `fallbacks`, or `fallbackByCli` is configured in `~/.config/cross-debate/config.json`, each reviewer slot
    fails over independently only on verified terminal `rate_limited` failures (`fallbackLanes[lane]` overrides seat-base
-   `fallbackLanes[plan-main|plan-debate]`, which overrides `fallbackByImplementer[implementer]`; explicit `[]` opts out
+   `fallbackLanes[plan-main|plan-debate]`, which overrides `fallbackByCli[cli]`; explicit `[]` opts out
    of lower tiers, and manual `--reviewer-lane` overrides skip seat-base inheritance). Every round starts at the primary
    lane, and failover metadata stays in local run artifacts rather than the finished plan file.
    For other reviewer failures, retry the paired review once per run with plan review --run "<run>" --retry.

@@ -1,87 +1,90 @@
 # Reviewer configuration
 
-Use `npx --yes cross-debate` to change reviewers. The wizard merges your choices while
-preserving unrelated lanes. Settings live in `~/.config/delegate-skills/config.json`, or under `XDG_CONFIG_HOME`.
+Use `npx --yes cross-debate` to change reviewers. Settings live in one global file:
+`~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`).
 
-A lane names a role; its `implementer` selects the reviewer CLI. Your seat is your host agent.
+Cross Debate supports three built-in read-only reviewer CLIs: `claude`, `codex`, and `opencode`.
+Your seat is your host coding agent.
 
-The installer calls the two reviewers the **Lead reviewer** (`review-main` and `plan-debate`) and the
-**Challenger** (`review-debate` and `plan-main`). When you choose reviewers yourself, it asks for the plan lanes first,
-then lets you reuse them for the code lanes or choose the code lanes separately.
+The installer configures two top-level roles: `lead` (`review-main` and `plan-debate`) and `challenger`
+(`review-debate` and `plan-main`). When you pick reviewers manually, the wizard asks for plan reviewers first,
+then lets you reuse them for code reviews or set separate code lanes under `lanes`.
 
-| Lane | Installer role | Role |
+| Lane | Default role | Purpose |
 |---|---|---|
 | `plan-main` | Challenger | Primary plan reviewer |
 | `plan-main-<seat>` | Challenger | Overrides the primary plan reviewer for one host |
 | `plan-debate` | Lead reviewer | Secondary plan reviewer |
 | `plan-debate-<seat>` | Lead reviewer | Overrides the secondary plan reviewer for one host |
 | `plan-judge` | Optional advisor | Explicit plan-dispute escalation; shared across hosts |
-| `review-main` | Lead reviewer | Main and final code/PR reviewer |
+| `review-main` | Lead reviewer | Main code/PR reviewer (and stage 3 unless `review-final` is set) |
 | `review-debate` | Challenger | Challenges code/PR findings and can add findings |
+| `review-final` | Optional adjudicator | Optional stage 3 code/PR adjudicator lane |
 
-Best fit: give the Lead reviewer your most capable, deep-thinking model with high effort, since it does the most
-work. Give the Challenger a capable model from a different family; a lighter model saves usage, but very small
-models tend to just agree.
+Give the Lead reviewer your strongest deep-thinking model with high effort, since it carries the heaviest review load.
+Give the Challenger a capable model from a different family; a lighter model saves quota, though very small models
+tend to agree without pushing back.
 
 Omitting `model` uses Claude Code or Codex's CLI default. OpenCode requires an explicit `provider/model`.
-`effort` is the Claude/Codex reasoning dial; `variant` is OpenCode's provider-specific dial. Omit either to
-use its CLI default. The installer words `default` and `none` mean omission, not literal values to save.
-The model and dial must be supported by your signed-in provider; schema validation alone cannot check that.
+`effort` is the Claude/Codex reasoning dial; `variant` is OpenCode's provider-specific dial. Omit either to use
+the CLI default. In the installer, `default` and `none` omit the field rather than saving literal strings.
+Schema validation checks field syntax and types, not whether your signed-in provider accepts a model name.
 
 ## Examples
 
-These are complete `delegate-fleet.v1` documents, validated by the bundled validator:
+These are complete `cross-debate.config.v1` documents:
 
 - [Two CLI reviewers](../examples/two-cli.json), Claude Code and Codex with their default models.
 - [One CLI](../examples/single-cli.json), two separate passes using Codex. Identical choices reduce model diversity.
 - [OpenCode model template](../examples/opencode-template.json), replace `provider/model-id` and `variant-name`
   with values from your OpenCode configuration before use.
-- [Seat override](../examples/seat-override.json), changes only Claude Code's primary plan reviewer in this example.
+- [Seat override](../examples/seat-override.json), overrides only Claude Code's primary plan reviewer.
 
-Merge only the intended lane entries into your existing settings; do not replace a fleet file containing
-other lanes with an example. To validate a draft from a clone without changing settings:
+After editing `~/.config/cross-debate/config.json`, validate it with:
 
 ```sh
-node skills/cross-debate/vendor/delegate-skills/delegate-setup/scripts/config.mjs validate examples/two-cli.json
+npx --yes cross-debate setup doctor
 ```
 
-## Precedence and project trust
+## Precedence
 
-Global lanes load first. `.delegate/config.json` replaces an entire lane of the same name, including omitted
-fields. For each plan pass, `<lane>-<seat>` wins by presence over its shared lane (`plan-main` or `plan-debate`);
-an invalid override fails instead of falling back.
-Project plan bindings require explicit trust of that exact file digest. Inspect the project file and use the
-bundled delegate-setup config tool's `write --scope project --cwd <project> <reviewed-file>` in your own terminal
-only after checking all entries; it writes the file and records trust. Later edits invalidate that trust.
+Configuration is global-only. Project-local `.delegate/config.json` and `.cross-debate/config.json` files are ignored.
 
-Code-review lanes must have **global bindings**, even when a project file is trusted, because disposable
-review checkouts do not carry project trust. One-off `--main-lane`/`--debate-lane` selections obey this restriction.
-Use `setup doctor --agent <host> --cwd <project>` to see effective bindings and repair hints.
+Inside `config.json`, explicit entries under `lanes` override the lanes expanded from `lead` and `challenger`.
+For each plan pass, `<lane>-<seat>` wins by presence over its shared lane (`plan-main` or `plan-debate`);
+a broken seat override fails preflight instead of falling back to the shared lane.
 
 | Setting or path | Purpose |
 |---|---|
-| `DEBATE_HOME` | Plan/code state and receipts, default `~/.local/share/debate` |
-| `DEBATE=off` | Explicitly disable hooks for a session |
-| `debate.mjs scope git-gate disable\|enable --cwd <repo>` | Keep automatic reviews but lift (or restore) the commit/push gate for one repository (`debate.gitGate`) |
-| `DELEGATE_SKILLS_DIR` | Override the bundled delegate-skills scripts |
-| `<DEBATE_HOME>/settings.json` `opencodeKeepPlugins` | Plugins isolated OpenCode 2.x reviewers keep, such as the plugin that defines a lane's provider; set with `setup lanes --opencode-keep-plugin <path> --write` ([details](../skills/cross-debate/references/operations.md#opencode-isolation)) |
-| `<DEBATE_HOME>/settings.json` `reviewContextIndex` (`DEBATE_REVIEW_CONTEXT_INDEX`) | Precompute `.debate-review/context-index.txt` (touched symbols, bounded direct callers/references, and matching tests) for code reviews (`true` by default; set to `false` or `DEBATE_REVIEW_CONTEXT_INDEX=0` to disable) |
-| `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to re-enable) |
-| `<DEBATE_HOME>/settings.json` `planSessionReuse` (`DEBATE_PLAN_SESSION_REUSE`) | Reuse each plan reviewer's prior CLI session across rounds (`true` by default; set to `false` or `DEBATE_PLAN_SESSION_REUSE=0` to start fresh every round) |
-| `~/.cache/debate-review/` | Standalone PR/local review artifacts |
+| `~/.config/cross-debate/config.json` | Global reviewer config (`cross-debate.config.v1`), fallbacks, plugins, and options |
+| `DEBATE_HOME` | Plan/code state, locks, and receipts (default `~/.local/share/debate`) |
+| `DEBATE=off` | Disable hooks for one session |
+| `debate.mjs scope git-gate disable\|enable --cwd <repo>` | Keep automatic reviews while lifting or restoring the commit/push gate for one repository (`debate.gitGate`) |
+| `config.json` `opencodeKeepPlugins` | Absolute paths to `.js`/`.ts` plugins kept when OpenCode 2.x reviewers run isolated ([details](../skills/cross-debate/references/operations.md#opencode-isolation)) |
+| `config.json` `options.reviewContextIndex` (`DEBATE_REVIEW_CONTEXT_INDEX`) | Precompute `.debate-review/context-index.txt` (touched symbols, bounded direct callers, and matching tests) for code reviews (`true` by default; set `false` or `DEBATE_REVIEW_CONTEXT_INDEX=0` to disable) |
+| `config.json` `options.planSessionReuse` (`DEBATE_PLAN_SESSION_REUSE`) | Reuse each plan reviewer's prior CLI session across rounds (`true` by default; set `false` or `DEBATE_PLAN_SESSION_REUSE=0` to start fresh every round) |
+| `config.json` `options.incrementalCodeReview` (`DEBATE_INCREMENTAL_CODE_REVIEW`) | Review small non-contract Round 2+ code amendments incrementally with `.debate-review/round-delta.patch` (`true` by default; set `false` or `DEBATE_INCREMENTAL_CODE_REVIEW=0` to disable) |
+| `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
+| `~/.cache/debate-review/` | Standalone PR and local review artifacts |
 
 `npx --yes cross-debate stats --since 30d` shows local review statistics. Its `gates` section counts how often
-the automatic gates denied or blocked an action, by plan or code, hook event and hook note (such as `denied` or
-`blocked: unreviewed changes`).
+automatic gates denied or blocked an action, grouped by plan or code, hook event, and hook note.
 
-Optional judge binding (merge into the fleet's `lanes` object):
-`"plan-judge": {"implementer":"opencode","model":"agent-platform/google/gemini-4-argon","variant":"high"}`.
-It follows normal global/project precedence and project trust; there are no seat overrides. Missing judge
-settings or CLI produce optional doctor warnings and never gate installation or an un-escalated review.
-Malformed fleet entries still fail the entire configuration. Requested judging checks settings, trust,
-CLI availability and relay read-only support before launch; provider access is verified only by a real call.
-Judge usage is counted once under stage `judge`, with separate attempt/failure counters. OpenCode token
-usage stays unknown; cost and tripwire coverage come from its relay. Served model stays unknown without
-explicit runtime evidence, regardless of the requested model.
-Claude's native permission allowlist matches literal paths; `setup hooks --agent claude` prints entries for
-the invoked catalog path and its resolved path. Workflow details stay in [operations](../skills/cross-debate/references/operations.md).
+## Optional lanes (`plan-judge` and `review-final`)
+
+Add `plan-judge` under `lanes` to enable explicit plan-dispute escalation:
+
+```json
+"plan-judge": { "cli": "opencode", "model": "provider/model-id", "variant": "high" }
+```
+
+`plan-judge` has no seat overrides. When absent or when its CLI is missing, `setup doctor` prints an optional warning
+and does not block installation or normal reviews. Malformed entries still fail config loading.
+Judge usage is counted once under stage `judge` with its own attempt and failure counters. Served model stays
+`null` without explicit runtime evidence.
+
+Add `review-final` under `lanes` to use a separate adjudicator for stage 3 of code/PR reviews. When omitted, stage 3
+reuses the stage 1 `review-main` reviewer (or whichever fallback won stage 1).
+
+Claude's native permission allowlist matches literal paths; `setup hooks --agent claude` prints entries for both
+the invoked catalog path and its resolved path. Workflow details live in [operations](../skills/cross-debate/references/operations.md).

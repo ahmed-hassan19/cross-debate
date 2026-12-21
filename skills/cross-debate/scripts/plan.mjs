@@ -8,10 +8,10 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive,
+  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, usage, nowIso, printJson, isPidAlive,
   debateHome, ensureHome, requireWritableHome, writeAtomic, writeJson, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
-  parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached, codexIsolationEnabled,
+  parseDuration, splitPlan, checkReceipt, renderWithBlock, runRelayAsync, spawnDetached, codexIsolationEnabled,
   addUsage, emptyUsage, planLaneNames, relocateResultPaths,
   repoIdentity, headSha, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings, planSessionReuseEnabled,
@@ -1115,22 +1115,7 @@ export function finishPlan(home, runId, { body, sourcePath, selfReview, reason }
   upsertStatsRow(home, statsRowFromRun(finished));
   return { ok: true, runId, outcome: finished.outcome, stopReason: finished.stopReason, restamp, receipt, unratedChanges, reviewSection: section, finishedBody, writtenTo: writeTarget, warnings: finished.warnings };
 }
-/** Receipt check used by the Claude ExitPlanMode gate and the Codex Stop gate. Returns { ok, reason }. */
-export function checkReceipt(run, { seat, sessionId, generation, planText, now = Date.now() }) {
-  if (run.kind !== 'plan') return { ok: false, reason: `run ${run.runId} is not a plan run` };
-  if (run.seat !== seat || run.sessionId !== sessionId) return { ok: false, reason: `run ${run.runId} belongs to ${run.seat} session ${run.sessionId}` };
-  if (run.status !== 'finished' || !run.plan.receipt) return { ok: false, reason: `run ${run.runId} is ${run.status}; finish it first` };
-  if (run.outcome === 'failed' && !run.selfReview) return { ok: false, reason: 'failed review requires user-authorized self-review before finishing' };
-  const receipt = run.plan.receipt;
-  if (receipt.generation !== generation) return { ok: false, reason: `receipt is for prompt generation ${receipt.generation}, current is ${generation}` };
-  if (now - Date.parse(receipt.firstFinishedAt) > RECEIPT_TTL_MS) return { ok: false, reason: 'receipt is older than 24 hours' };
-  const split = splitPlan(planText);
-  if (split.error) return { ok: false, reason: split.error };
-  if (!split.block) return { ok: false, reason: 'finished plans require exactly one debate-plan block outside fences' };
-  if (split.block.runId !== run.runId || split.block.sha !== receipt.shortSha) return { ok: false, reason: `debate-plan block names run ${split.block.runId} sha ${split.block.sha}, receipt is ${run.runId} ${receipt.shortSha}` };
-  if (split.digest !== receipt.digest) return { ok: false, reason: 'plan content differs from the finished receipt' };
-  return { ok: true, reason: null, warning: run.outcome !== 'completed' ? `run ${run.runId} finished with outcome ${run.outcome}` : null };
-}
+export { checkReceipt };
 
 // ---------- commands ----------
 
