@@ -148,7 +148,7 @@ fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
   status: 'completed', readOnlyViolation: false, finalMessage: '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`',
 }));
 `;
-    for (const impl of ['codex', 'opencode']) {
+    for (const impl of ['codex', 'claude']) {
       const p = path.join(fakeSkills, `${impl}-delegate`, 'scripts', 'relay.mjs');
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(p, relaySrc, { mode: 0o755 });
@@ -158,7 +158,7 @@ fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
     fs.writeFileSync(cfgScript, `#!/usr/bin/env node
 console.log(JSON.stringify({ lanes: {
   'review-main': { implementer: 'codex', model: 'm-main', source: 'global' },
-  'review-debate': { implementer: 'opencode', model: 'p/m-debate', source: 'global' },
+  'review-debate': { implementer: 'claude', model: 'm-debate', source: 'global' },
 } }));
 `, { mode: 0o755 });
 
@@ -206,14 +206,17 @@ console.log(JSON.stringify({ lanes: {
     assert.deepEqual(runLogOn.inlinedInputs.main.files.map(f => f.path), [
       '.debate-review/diff.patch',
       '.debate-review/commits.txt',
+      '.debate-review/context-index.txt',
       '.debate-review/standards/CLAUDE.md.txt',
     ]);
     assert.deepEqual(runLogOn.inlinedInputs.debate.files.map(f => f.path), [
       '.debate-review/diff.patch',
+      '.debate-review/context-index.txt',
       '.debate-review/standards/CLAUDE.md.txt',
     ]);
     assert.deepEqual(runLogOn.inlinedInputs.final.files.map(f => f.path), [
       '.debate-review/diff.patch',
+      '.debate-review/context-index.txt',
     ]);
 
     // With DEBATE_INLINE_INPUT_BYTES=0, nothing is inlined and files stay on disk.

@@ -28,6 +28,7 @@ import { renderInline, renderBody } from './lib/render.mjs';
 export const AGENT_CONFIG = ['.claude', '.codex', '.opencode', 'opencode.json', 'opencode.jsonc', '.mcp.json'];
 
 import { buildBrief } from './lib/briefs.mjs';
+import { reviewContextIndexEnabled, buildContextIndex } from './lib/context-index.mjs';
 
 const HELP = `debate.mjs review — two-model debate review of a GitHub PR or a local working tree
 
@@ -207,8 +208,9 @@ export const INSTRUCTION_FILES = new Set(['claude.md', 'claude.local.md', 'agent
  * Delete tracked instruction files from the checkout, so a reviewed change cannot instruct its own reviewers.
  * Their head versions stay reviewable in the diff. Returns the removed paths.
  */
-export function quarantineInstructions(worktree) {
+export function quarantineInstructions(worktree, opts = {}) {
   const tracked = run('git', ['-C', worktree, 'ls-files', '-z']).stdout.split('\0').filter(Boolean);
+  if (Array.isArray(opts.trackedOut)) opts.trackedOut.push(...tracked);
   const removed = tracked.filter(rel => INSTRUCTION_FILES.has(path.posix.basename(rel).normalize('NFKC').toLowerCase())
     && !hasSymlinkParent(worktree, rel, { strict: true }));
   for (const rel of removed) fs.rmSync(path.join(worktree, rel), { force: true });
@@ -297,6 +299,15 @@ export function resolveInlineMaxBytes(env = process.env) {
     throw new Error(`DEBATE_INLINE_INPUT_BYTES must be between 0 and ${INLINE_MAX_CEILING} (got ${raw})`);
   }
   return value;
+}
+
+/** Resolve whether uncached OpenCode stages receive inlined brief inputs (default false; 1/true re-enables OpenCode inlining). */
+export function inlineOpencodeEnabled(env = process.env) {
+  const raw = env?.DEBATE_INLINE_OPENCODE;
+  if (raw === undefined || raw === '') return false;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  throw new Error(`DEBATE_INLINE_OPENCODE must be 1, 0, true, or false (got ${JSON.stringify(raw)})`);
 }
 
 /**
@@ -649,7 +660,8 @@ export async function main(argv) {
     // The worktree is this command's disposable checkout of possibly untrusted code. Agent configuration in it would
     // run when a reviewer starts (a headless Claude session loads project hooks), so it is removed first.
     for (const name of AGENT_CONFIG) fs.rmSync(path.join(worktree, name), { recursive: true, force: true });
-    runLog.quarantined = quarantineInstructions(worktree);
+    const trackedFiles = [];
+    runLog.quarantined = quarantineInstructions(worktree, { trackedOut: trackedFiles });
     // Read-only relays may not run git (the Claude relay allows only Read/Glob/Grep), so hand them the diff as files.
     // Exclusive creation: a checkout-provided .debate-review entry or symlink must not redirect these writes.
     const inputDir = path.join(worktree, '.debate-review');
@@ -659,6 +671,25 @@ export async function main(argv) {
     const changed = run('git', ['-C', worktree, 'diff', '--name-only', '-z', '--no-renames', range]).stdout.split('\0').filter(Boolean);
     const foundStandards = findStandards(worktree, baseRef, changed);
     const standards = writeStandards(worktree, inputDir, foundStandards);
+
+    let contextIndex = null;
+    if (reviewContextIndexEnabled()) {
+      contextIndex = buildContextIndex({ worktree, range, changedFiles: changed, trackedFiles });
+      fs.writeFileSync(path.join(inputDir, 'context-index.txt'), contextIndex.text, { flag: 'wx' });
+      runLog.contextIndex = {
+        enabled: true,
+        bytes: contextIndex.bytes,
+        truncated: contextIndex.truncated,
+        changedFiles: contextIndex.changedFiles,
+        symbols: contextIndex.symbols,
+        searchedSymbols: contextIndex.searchedSymbols,
+        callers: contextIndex.callers,
+        testFiles: contextIndex.testFiles,
+      };
+    }
+    const contextIndexNote = contextIndex
+      ? '- Precomputed context index: `.debate-review/context-index.txt` (changed symbols, bounded direct callers/references, and matching test files; use it to target reads and verify dynamic or indirect call sites directly in the checkout).'
+      : '';
 
     const priorRounds = opts.priorRounds ? loadPriorRounds(opts.priorRounds) : null;
     const priorRoundsJson = priorRounds ? JSON.stringify(priorRounds, null, 2) : null;
@@ -714,35 +745,6 @@ export async function main(argv) {
       runLog.incremental = { requested: false, active: false, prevTree: null, fallbackReason: null, deltaBytes: null, cumulativeBytes: Buffer.byteLength(diff, 'utf8') };
     }
 
-    const inlineMaxBytes = resolveInlineMaxBytes();
-    const standardInlineEntries = foundStandards.entries.map(entry => {
-      const rel = path.posix.join('standards', `${entry.path}.txt`);
-      const full = path.join(inputDir, rel);
-      let content = '';
-      try { content = fs.readFileSync(full, 'utf8'); } catch { content = ''; }
-      return { relPath: `.debate-review/${rel}`, content };
-    });
-    const inlineForRole = (includeCommits, includeStandards = true) => {
-      const entries = [
-        incrementalActive
-          ? { relPath: '.debate-review/round-delta.patch', content: deltaDiff }
-          : { relPath: '.debate-review/diff.patch', content: diff },
-        ...(includeCommits ? [{ relPath: '.debate-review/commits.txt', content: commits }] : []),
-        ...(priorRoundsJson !== null ? [{ relPath: '.debate-review/prior-rounds.json', content: priorRoundsJson }] : []),
-        ...(incrementalActive ? [{ relPath: '.debate-review/diff.patch', content: diff }] : []),
-        ...(includeStandards ? standardInlineEntries : []),
-      ];
-      return buildInlinedInputs({ entries, maxBytes: inlineMaxBytes });
-    };
-    const inlinedMain = inlineForRole(true, true);
-    const inlinedDebate = inlineForRole(false, true);
-    runLog.inlinedInputs = {
-      maxBytes: inlineMaxBytes,
-      main: { totalBytes: inlinedMain.totalBytes, files: inlinedMain.files },
-      debate: { totalBytes: inlinedDebate.totalBytes, files: inlinedDebate.files },
-      final: null,
-    };
-
     runLog.warnings = [];
     const warn = (list) => { for (const w of list) { log(w); runLog.warnings.push(w); } };
 
@@ -774,30 +776,68 @@ export async function main(argv) {
       ...(who.final ? { final: [runLog.who.final, ...(who.final.fallbacks || [])] } : {}),
     };
     runLog.failovers = [];
+
+    const inlineMaxBytes = resolveInlineMaxBytes();
+    const inlineOpencode = inlineOpencodeEnabled();
+    const standardInlineEntries = foundStandards.entries.map(entry => {
+      const rel = path.posix.join('standards', `${entry.path}.txt`);
+      const full = path.join(inputDir, rel);
+      let content = '';
+      try { content = fs.readFileSync(full, 'utf8'); } catch { content = ''; }
+      return { relPath: `.debate-review/${rel}`, content };
+    });
+    const inlineForRole = (includeCommits, includeStandards = true, implementer = null) => {
+      if (implementer === 'opencode' && !inlineOpencode) {
+        return { text: '', totalBytes: 0, files: [] };
+      }
+      const entries = [
+        incrementalActive
+          ? { relPath: '.debate-review/round-delta.patch', content: deltaDiff }
+          : { relPath: '.debate-review/diff.patch', content: diff },
+        ...(includeCommits ? [{ relPath: '.debate-review/commits.txt', content: commits }] : []),
+        ...(priorRoundsJson !== null ? [{ relPath: '.debate-review/prior-rounds.json', content: priorRoundsJson }] : []),
+        ...(contextIndex !== null ? [{ relPath: '.debate-review/context-index.txt', content: contextIndex.text }] : []),
+        ...(incrementalActive ? [{ relPath: '.debate-review/diff.patch', content: diff }] : []),
+        ...(includeStandards ? standardInlineEntries : []),
+      ];
+      return buildInlinedInputs({ entries, maxBytes: inlineMaxBytes });
+    };
+    runLog.inlinedInputs = {
+      maxBytes: inlineMaxBytes,
+      inlineOpencode,
+      main: null,
+      debate: null,
+      final: null,
+    };
     save();
 
     const common = {
       BASE: baseRef,
       HEAD: pr.head,
       STANDARDS: standards,
+      ...(contextIndexNote ? { CONTEXT_INDEX: contextIndexNote } : {}),
     };
     const warnFailovers = (list) => {
       if (!list?.length) return;
       warn(list.map(f => `${f.stage}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`));
     };
-    const runStage = (stage, roleKey, brief, parseAndValidate) => {
+    const runStage = (stage, roleKey, buildStageBrief, parseAndValidate) => {
       let stageRun;
       try {
-        stageRun = dispatchWithFallback({ role: stage, chain: chains[roleKey], brief, cwd: worktree, outDir, timeout: opts.timeout });
+        stageRun = dispatchWithFallback({ role: stage, chain: chains[roleKey], buildBriefForCandidate: buildStageBrief, cwd: worktree, outDir, timeout: opts.timeout });
       } catch (err) {
-        if (err && (err.who || err.failovers?.length)) {
-          runLog.stages[stage] = { who: err.who ?? chains[roleKey][0], seconds: err.seconds ?? null, failovers: err.failovers ?? [], doc: null, failed: true };
-          if (err.failovers?.length) { runLog.failovers.push(...err.failovers); warnFailovers(err.failovers); }
+        if (err && (err.who || err.failovers?.length || err.meta)) {
+          if (err.meta) runLog.inlinedInputs[stage] = { totalBytes: err.meta.totalBytes, files: err.meta.files };
+          if (err.who || err.failovers?.length) {
+            runLog.stages[stage] = { who: err.who ?? chains[roleKey][0], seconds: err.seconds ?? null, failovers: err.failovers ?? [], doc: null, failed: true };
+            if (err.failovers?.length) { runLog.failovers.push(...err.failovers); warnFailovers(err.failovers); }
+          }
           save();
         }
         throw err;
       }
       chains[roleKey] = chains[roleKey].slice(stageRun.candidateIndex);
+      if (stageRun.meta) runLog.inlinedInputs[stage] = { totalBytes: stageRun.meta.totalBytes, files: stageRun.meta.files };
       runLog.stages[stage] = { who: stageRun.who, seconds: stageRun.seconds, failovers: stageRun.failovers, doc: null };
       if (stageRun.failovers.length) { runLog.failovers.push(...stageRun.failovers); warnFailovers(stageRun.failovers); }
       save();
@@ -815,15 +855,21 @@ export async function main(argv) {
 
     const spec = opts.local ? 'none found, skip the Spec axis' : fetchSpec(target, pr, commits);
 
-    const mainBrief = buildBrief('main', {
-      ...common,
-      PR_TITLE: pr.title,
-      PR_BODY: pr.body.slice(0, 6000) || '(empty)',
-      SPEC: spec,
-      ROUND_CONTEXT: buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'main' }),
-      INLINED_INPUTS: inlinedMain.text,
-    });
-    const findings = runStage('main', 'main', mainBrief, (text) => {
+    const mainRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'main' });
+    const findings = runStage('main', 'main', (candidate) => {
+      const inlined = inlineForRole(true, true, candidate.implementer);
+      return {
+        brief: buildBrief('main', {
+          ...common,
+          PR_TITLE: pr.title,
+          PR_BODY: pr.body.slice(0, 6000) || '(empty)',
+          SPEC: spec,
+          ROUND_CONTEXT: mainRoundContext,
+          INLINED_INPUTS: inlined.text,
+        }),
+        meta: inlined,
+      };
+    }, (text) => {
       const doc = validateFindings(extractJson(text), 'main', { priorBlockerIds: carriedBlockerIds });
       doc.findings = doc.findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
       warn(coerceEfficiency(doc, 'main'));
@@ -832,13 +878,19 @@ export async function main(argv) {
     log(`main: ${findings.findings.length} finding(s) after the confidence filter`);
 
     const findingsJson = JSON.stringify(findings);
-    const debateBrief = buildBrief('debate', {
-      ...common,
-      FINDINGS_JSON: findingsJson,
-      ROUND_CONTEXT: buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'debate' }),
-      INLINED_INPUTS: inlinedDebate.text,
-    });
-    const debate = runStage('debate', 'debate', debateBrief, (text) => {
+    const debateRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'debate' });
+    const debate = runStage('debate', 'debate', (candidate) => {
+      const inlined = inlineForRole(false, true, candidate.implementer);
+      return {
+        brief: buildBrief('debate', {
+          ...common,
+          FINDINGS_JSON: findingsJson,
+          ROUND_CONTEXT: debateRoundContext,
+          INLINED_INPUTS: inlined.text,
+        }),
+        meta: inlined,
+      };
+    }, (text) => {
       const doc = validateDebate(extractJson(text), findings, 'debate', { priorBlockerIds: carriedBlockerIds });
       doc.new_findings = doc.new_findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
       warn(coerceEfficiency(doc, 'debate'));
@@ -862,16 +914,21 @@ export async function main(argv) {
       log(`final: skipped (${findings.findings.length ? 'unanimous local advisory findings' : 'no findings'})`);
     } else {
       const hasStandardsFinding = [...findings.findings, ...debate.new_findings].some(f => f.axis === 'standards');
-      const inlinedFinal = inlineForRole(false, hasStandardsFinding);
-      runLog.inlinedInputs.final = { totalBytes: inlinedFinal.totalBytes, files: inlinedFinal.files };
-      const finalBrief = buildBrief('final', {
-        ...common,
-        FINDINGS_JSON: findingsJson,
-        DEBATE_JSON: JSON.stringify(debate),
-        ROUND_CONTEXT: buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'final' }),
-        INLINED_INPUTS: inlinedFinal.text,
-      });
-      finalDoc = runStage('final', chains.final ? 'final' : 'main', finalBrief, (text) => {
+      const finalRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'final' });
+      const debateJson = JSON.stringify(debate);
+      finalDoc = runStage('final', chains.final ? 'final' : 'main', (candidate) => {
+        const inlined = inlineForRole(false, hasStandardsFinding, candidate.implementer);
+        return {
+          brief: buildBrief('final', {
+            ...common,
+            FINDINGS_JSON: findingsJson,
+            DEBATE_JSON: debateJson,
+            ROUND_CONTEXT: finalRoundContext,
+            INLINED_INPUTS: inlined.text,
+          }),
+          meta: inlined,
+        };
+      }, (text) => {
         const doc = validateFinal(extractJson(text), findings, debate, 'final', { priorBlockerIds: carriedBlockerIds });
         warn(finalizeFindings(doc, findings, debate));
         return doc;

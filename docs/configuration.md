@@ -65,6 +65,8 @@ Use `setup doctor --agent <host> --cwd <project>` to see effective bindings and 
 | `debate.mjs scope git-gate disable\|enable --cwd <repo>` | Keep automatic reviews but lift (or restore) the commit/push gate for one repository (`debate.gitGate`) |
 | `DELEGATE_SKILLS_DIR` | Override the bundled delegate-skills scripts |
 | `<DEBATE_HOME>/settings.json` `opencodeKeepPlugins` | Plugins isolated OpenCode 2.x reviewers keep, such as the plugin that defines a lane's provider; set with `setup lanes --opencode-keep-plugin <path> --write` ([details](../skills/cross-debate/references/operations.md#opencode-isolation)) |
+| `<DEBATE_HOME>/settings.json` `reviewContextIndex` (`DEBATE_REVIEW_CONTEXT_INDEX`) | Precompute `.debate-review/context-index.txt` (touched symbols, bounded direct callers/references, and matching tests) for code reviews (`true` by default; set to `false` or `DEBATE_REVIEW_CONTEXT_INDEX=0` to disable) |
+| `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to re-enable) |
 | `~/.cache/debate-review/` | Standalone PR/local review artifacts |
 
 `npx --yes cross-debate stats --since 30d` shows local review statistics. Its `gates` section counts how often

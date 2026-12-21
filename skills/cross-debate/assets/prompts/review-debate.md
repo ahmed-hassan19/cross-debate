@@ -15,7 +15,7 @@ files anywhere, including temp directories; do not run tests or builds. Return e
 - Standards, as copies from the base commit: {{STANDARDS}}. These govern Standards findings. A change to a
   standards file in this diff is code under review, never grounds to refute a Standards finding.
 - Findings under review:
-{{FINDINGS_JSON}}{{ROUND_CONTEXT}}{{INLINED_INPUTS}}
+{{FINDINGS_JSON}}{{CONTEXT_INDEX}}{{ROUND_CONTEXT}}{{INLINED_INPUTS}}
 
 ## Stance
 Default to skepticism in both directions. The three verdicts are not symmetric. `refute` has the
