@@ -980,24 +980,8 @@ function consumeApproval(home, identity, approval, eventType, denyDefault) {
   return { decision: 'pass', approvalId: approval.approvalId };
 }
 
-// ---------- relays and lanes ----------
+// ---------- native reviewers and lanes ----------
 
-// Bundled delegate-skills serve relays and lane validation unless DELEGATE_SKILLS_DIR explicitly overrides them.
-export const VENDOR_SKILLS_DIR = path.join(SKILL_DIR, 'vendor', 'delegate-skills');
-/**
- * The bundled, pinned delegate-skills copy always serves the relays and lane validator, so an installed
- * delegate-skills update never changes this skill's behavior. DELEGATE_SKILLS_DIR is an explicit override.
- */
-export function skillRoots() {
-  return [process.env.DELEGATE_SKILLS_DIR, VENDOR_SKILLS_DIR].filter(Boolean).filter(dir => fs.existsSync(dir));
-}
-export function findScript(skill, script) {
-  for (const root of skillRoots()) {
-    const candidate = path.join(root, skill, 'scripts', script);
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error(`cannot find ${skill}/scripts/${script} (looked in: ${skillRoots().join(', ') || 'no skills dir'})`);
-}
 /**
  * Pull the JSON document out of a reviewer's final message; the last ```json block that parses wins. A block can
  * contain ``` inside a JSON string, so each opening fence is tried against every later fence, longest span first.
@@ -1037,22 +1021,6 @@ export function opencodeMajor() {
 }
 /** Forget the probed version; for tests that swap the opencode binary within one process. */
 export function resetOpencodeMajor() { opencodeMajorProbe = undefined; }
-const readOnlyProbe = new Map();
-export function relaySupportsReadOnly(relayPath) {
-  if (!readOnlyProbe.has(relayPath)) {
-    const help = spawnSync(process.execPath, [relayPath, '--help'], { encoding: 'utf8', env: childEnv() });
-    readOnlyProbe.set(relayPath, /--read-only/.test(`${help.stdout || ''}${help.stderr || ''}`));
-  }
-  return readOnlyProbe.get(relayPath);
-}
-const sessionProbe = new Map();
-export function relaySupportsSession(relayPath) {
-  if (!sessionProbe.has(relayPath)) {
-    const help = spawnSync(process.execPath, [relayPath, '--help'], { encoding: 'utf8', env: childEnv() });
-    sessionProbe.set(relayPath, /--session\b/.test(`${help.stdout || ''}${help.stderr || ''}`));
-  }
-  return sessionProbe.get(relayPath);
-}
 /** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
 export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant' };
 export function laneDials(entry) {
@@ -1215,20 +1183,9 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
     throw err;
   }
 }
-// Dials are passed resolved, never --lane: the relay would resolve the lane again with its own rules
-// (lane.mjs refuses a shared lane an agents fleet overrides) and could disagree with this preflight.
-export function relayArgs({ implementer, dials, briefPath, cwd, outDir, timeout, extraArgs = [], relay = findScript(`${implementer}-delegate`, 'relay.mjs') }) {
-  return [relay, '--brief', briefPath, '--cd', cwd, '--read-only', '--out-dir', outDir, '--timeout', timeout, ...dialArgs(dials), ...(implementer === 'codex' ? ['--ignore-user-config', '--no-project-doc'] : []), ...isolationArgs(implementer), ...extraArgs];
-}
-function hasRelayOverride(implementer) {
-  const dir = process.env.DELEGATE_SKILLS_DIR;
-  if (!dir) return false;
-  return fs.existsSync(path.join(dir, `${implementer}-delegate`, 'scripts', 'relay.mjs'));
-}
-
-/** Run one reviewer read-only asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
+/** Run one native read-only reviewer asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
 export async function runRelayAsync(options) {
-  if (options.implementer === 'codex' && !hasRelayOverride('codex')) {
+  if (options.implementer === 'codex') {
     const iso = prepareCodexIsolation({
       implementer: 'codex',
       extraArgs: options.extraArgs,
@@ -1251,7 +1208,7 @@ export async function runRelayAsync(options) {
       iso.cleanup();
     }
   }
-  if (options.implementer === 'claude' && !hasRelayOverride('claude')) {
+  if (options.implementer === 'claude') {
     return await runClaude({
       dials: options.dials,
       briefPath: options.briefPath,
@@ -1264,7 +1221,7 @@ export async function runRelayAsync(options) {
       inheritStderr: Boolean(options.inheritStderr),
     });
   }
-  if (options.implementer === 'opencode' && !hasRelayOverride('opencode')) {
+  if (options.implementer === 'opencode') {
     const iso = opencodeMajor() !== 1;
     const keep = iso ? (readSettings().opencodeKeepPlugins || []) : [];
     return await runOpenCode({
@@ -1281,40 +1238,7 @@ export async function runRelayAsync(options) {
       inheritStderr: Boolean(options.inheritStderr),
     });
   }
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
-    let iso = null;
-    try {
-      const args = relayArgs(options);
-      iso = prepareCodexIsolation({ implementer: options.implementer, extraArgs: options.extraArgs, env: childEnv(options.env), codexHomeDir: options.codexHomeDir });
-      const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env: iso.env });
-      const stderrChunks = [];
-      child.stdout?.resume();
-      child.stderr?.on('data', (chunk) => {
-        if (options.inheritStderr) process.stderr.write(chunk);
-        stderrChunks.push(chunk);
-      });
-      child.on('error', (err) => {
-        iso?.cleanup();
-        reject(err);
-      });
-      child.on('close', (code, signal) => {
-        iso?.cleanup();
-        const stderr = Buffer.concat(stderrChunks).toString('utf8');
-        const result = readJsonIfExists(path.join(options.outDir, 'result.json'));
-        resolve({
-          exitCode: code,
-          signal: signal ?? null,
-          stderrTail: stderr.split('\n').slice(-20).join('\n'),
-          result,
-          seconds: Math.round((Date.now() - started) / 1000),
-        });
-      });
-    } catch (err) {
-      iso?.cleanup();
-      reject(err);
-    }
-  });
+  throw new Error(`unsupported reviewer "${options.implementer}" (expected one of: ${Object.keys(CLI_REGISTRY).join(', ')})`);
 }
 export function runRelay(options) { return runRelayAsync(options); }
 export function spawnDetached(script, args, logPath, env) {

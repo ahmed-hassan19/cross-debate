@@ -43,71 +43,63 @@ function initRepo(dir) {
 function makeStubBin(root) {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin, { recursive: true });
-  for (const name of ['codex', 'claude', 'opencode']) {
-    const p = path.join(bin, name);
-    fs.writeFileSync(p, `#!/bin/sh\necho '${name} 1.0.0'\n`, { mode: 0o755 });
-  }
-  return bin;
-}
+  fs.symlinkSync(process.execPath, path.join(bin, 'node'));
 
-function makeFakeSkills(root) {
-  const fakeSkills = path.join(root, 'skills');
-  const makeRelay = (impl) => `#!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
-if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const get = (flag) => {
-  const i = process.argv.indexOf(flag);
-  return i >= 0 ? process.argv[i + 1] : null;
-};
-const outDir = get('--out-dir');
+  fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const get = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const outFile = get('-o');
+const model = get('-m');
+const effArg = args.find(a => a.startsWith('model_reasoning_effort='));
+const effort = effArg ? effArg.split('=')[1].replace(/^"|"$/g, '') : null;
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+if (process.env.CALL_LOG) fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ stage, implementer: 'codex', model, effort, variant: null }) + '\\n');
+const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
+if ((rules.rateLimitModels || []).includes(model)) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+if ((rules.failStages || []).includes(stage)) { process.stderr.write('service outage\\n'); process.exit(1); }
+fs.writeFileSync(outFile, '\`\`\`json\\n' + JSON.stringify(rules.payloads[stage]) + '\\n\`\`\`\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-' + stage }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+const get = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
 const model = get('--model');
 const effort = get('--effort');
-const variant = get('--variant');
-const stage = path.basename(outDir);
-fs.mkdirSync(outDir, { recursive: true });
-const callLog = process.env.CALL_LOG;
-if (callLog) {
-  fs.appendFileSync(callLog, JSON.stringify({ stage, implementer: ${JSON.stringify(impl)}, model, effort, variant }) + '\\n');
-}
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+if (process.env.CALL_LOG) fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ stage, implementer: 'claude', model, effort, variant: null }) + '\\n');
 const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
-const rateLimitModels = new Set(rules.rateLimitModels || []);
-if (rateLimitModels.has(model)) {
-  fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-    status: 'failed',
-    error: 'HTTP 429 Too Many Requests; retry-after 30s',
-    model,
-    effort,
-    variant,
-  }));
-  process.exit(1);
-}
-if (rules.failStages && rules.failStages.includes(stage)) {
-  fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-    status: 'failed',
-    error: 'service outage',
-    model,
-    effort,
-    variant,
-  }));
-  process.exit(1);
-}
-const payload = rules.payloads[stage];
-fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-  status: 'completed',
-  readOnlyViolation: false,
-  model,
-  effort,
-  variant,
-  finalMessage: '\`\`\`json\\n' + JSON.stringify(payload) + '\\n\`\`\`',
-}));
-`;
-  for (const impl of ['codex', 'claude', 'opencode']) {
-    const p = path.join(fakeSkills, `${impl}-delegate`, 'scripts', 'relay.mjs');
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, makeRelay(impl), { mode: 0o755 });
-  }
-  return fakeSkills;
+if ((rules.rateLimitModels || []).includes(model)) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+if ((rules.failStages || []).includes(stage)) { process.stderr.write('service outage\\n'); process.exit(1); }
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-' + stage, result: '\`\`\`json\\n' + JSON.stringify(rules.payloads[stage]) + '\\n\`\`\`' }));
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(bin, 'opencode'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
+const get = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const model = get('--model');
+const variant = get('--variant');
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+if (process.env.CALL_LOG) fs.appendFileSync(process.env.CALL_LOG, JSON.stringify({ stage, implementer: 'opencode', model, effort: null, variant }) + '\\n');
+const rules = JSON.parse(fs.readFileSync(process.env.RULES_FILE, 'utf8'));
+if ((rules.rateLimitModels || []).includes(model)) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+if ((rules.failStages || []).includes(stage)) { process.stderr.write('service outage\\n'); process.exit(1); }
+console.log(JSON.stringify({ type: 'text', sessionID: 'ses-' + stage, part: { id: 'p1', type: 'text', text: '\`\`\`json\\n' + JSON.stringify(rules.payloads[stage]) + '\\n\`\`\`' } }));
+console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-' + stage, part: {} }));
+console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-' + stage, part: { cost: 0.01 } }));
+`, { mode: 0o755 });
+
+  return bin;
 }
 
 function writeNativeConfig(root, doc) {
@@ -159,7 +151,6 @@ test('unconfigured review-final reuses chains.main after Stage 1 Lead failover w
     const repo = path.join(root, 'repo');
     const { base } = initRepo(repo);
     const bin = makeStubBin(root);
-    const skills = makeFakeSkills(root);
     const home = path.join(root, 'home');
     fs.mkdirSync(home, { recursive: true });
     const xdg = writeNativeConfig(root, {
@@ -178,10 +169,10 @@ test('unconfigured review-final reuses chains.main after Stage 1 Lead failover w
     const outDir = path.join(root, 'out');
     const env = {
       ...process.env,
-      PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: `${bin}:/usr/bin:/bin`,
       DEBATE_HOME: home,
       XDG_CONFIG_HOME: xdg,
-      DELEGATE_SKILLS_DIR: skills,
+      DEBATE_CODEX_ISOLATE: '0',
       RULES_FILE: rulesFile,
       CALL_LOG: callLog,
     };
@@ -208,7 +199,6 @@ test('configured global review-final resolves its own global-only chain, honors 
     const repo = path.join(root, 'repo');
     const { base } = initRepo(repo);
     const bin = makeStubBin(root);
-    const skills = makeFakeSkills(root);
     const home = path.join(root, 'home');
     fs.mkdirSync(home, { recursive: true });
     const xdg = writeNativeConfig(root, {
@@ -225,10 +215,10 @@ test('configured global review-final resolves its own global-only chain, honors 
     const rulesFile = path.join(root, 'rules.json');
     const baseEnv = {
       ...process.env,
-      PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: `${bin}:/usr/bin:/bin`,
       DEBATE_HOME: home,
       XDG_CONFIG_HOME: xdg,
-      DELEGATE_SKILLS_DIR: skills,
+      DEBATE_CODEX_ISOLATE: '0',
       RULES_FILE: rulesFile,
     };
 
@@ -353,7 +343,6 @@ test('code workflow wires review-final through codePreflight, agentsFromBackend 
     const repo = path.join(root, 'repo');
     const { base } = initRepo(repo);
     const bin = makeStubBin(root);
-    const skills = makeFakeSkills(root);
     const home = path.join(root, 'home');
     fs.mkdirSync(home, { recursive: true });
     const xdg = writeNativeConfig(root, {
@@ -368,10 +357,10 @@ test('code workflow wires review-final through codePreflight, agentsFromBackend 
     const rulesFile = path.join(root, 'rules.json');
     fs.writeFileSync(rulesFile, JSON.stringify({ payloads: payloadsWithBlocker() }));
 
-    process.env.PATH = `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
     process.env.DEBATE_HOME = home;
     process.env.XDG_CONFIG_HOME = xdg;
-    process.env.DELEGATE_SKILLS_DIR = skills;
+    process.env.DEBATE_CODEX_ISOLATE = '0';
     process.env.RULES_FILE = rulesFile;
 
     const env = { ...process.env };

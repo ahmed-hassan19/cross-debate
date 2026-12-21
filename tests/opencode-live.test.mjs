@@ -39,7 +39,7 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init']);
   const head = git(['rev-parse', 'HEAD']);
 
-  const { dispatch } = await import('../skills/cross-debate/scripts/lib/dispatch.mjs');
+  const { dispatch } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
   const outDir = path.join(scratch, 'out');
   const response = await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'mock/reviewer' } },
     brief: 'Review only. Reply with one line.', cwd: repo, outDir, timeout: '3m' });

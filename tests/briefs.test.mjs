@@ -132,7 +132,7 @@ test('final prompt and its schema keep downgrade disputes agreed and reserve con
 
 test('rendered code examples pass the three production validators together', async () => {
   const { validateFindings, validateDebate, validateFinal } = await import('../skills/cross-debate/scripts/lib/validate.mjs');
-  const { extractJson } = await import('../skills/cross-debate/scripts/lib/dispatch.mjs');
+  const { extractJson } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
   const example = role => extractJson(buildBrief(role, input).split('## Schema\n')[1]);
   const main = validateFindings(example('main'));
   const debate = validateDebate(example('debate'), main);

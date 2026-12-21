@@ -11,7 +11,7 @@ import {
   RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, RECEIPT_TTL_MS, usage, nowIso, printJson, isPidAlive,
   debateHome, ensureHome, requireWritableHome, writeAtomic, writeJson, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
-  parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached, findScript, relaySupportsSession, codexIsolationEnabled,
+  parseDuration, splitPlan, renderWithBlock, runRelayAsync, spawnDetached, codexIsolationEnabled,
   addUsage, emptyUsage, planLaneNames, relocateResultPaths,
   repoIdentity, headSha, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings, planSessionReuseEnabled,
@@ -757,9 +757,8 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
         if (sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH)) {
           const check = resolveReusableSession(run, roundNo, attemptNo, role, primary);
           if (check.eligible) {
-            const relayPath = findScript(`${primary.implementer}-delegate`, 'relay.mjs');
             const codexReady = primary.implementer !== 'codex' || !codexIsolationEnabled() || Boolean(storedCodexHome && fs.existsSync(storedCodexHome));
-            if (relaySupportsSession(relayPath) && codexReady) {
+            if (codexReady) {
               resumeSessionId = check.sessionId;
             }
           }

@@ -708,41 +708,56 @@ test('E2E failover: brief inlining follows the active fallback implementer in bo
       },
     }));
 
+    const binDir = path.join(dir, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const tool of ['git', 'sh', 'env']) {
+      const r = spawnSync('which', [tool], { encoding: 'utf8' });
+      if (r.status === 0) fs.symlinkSync(r.stdout.trim(), path.join(binDir, tool));
+    }
+    fs.symlinkSync(process.execPath, path.join(binDir, 'node'));
+
     const captureFile = path.join(dir, 'captures.jsonl');
-    const relayFor = (impl) => `#!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
-if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const outDir = process.argv[process.argv.indexOf('--out-dir') + 1];
-const briefPath = process.argv[process.argv.indexOf('--brief') + 1];
-const modelIdx = process.argv.indexOf('--model');
-const model = modelIdx >= 0 ? process.argv[modelIdx + 1] : '';
-const stage = path.basename(outDir);
-const brief = fs.readFileSync(briefPath, 'utf8');
-fs.mkdirSync(outDir, { recursive: true });
-fs.appendFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ impl: ${JSON.stringify(impl)}, stage, model, hasInline: brief.includes('## Inlined Inputs') }) + '\\n');
+    fs.writeFileSync(path.join(binDir, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const outFile = args[args.indexOf('-o') + 1];
+const model = args[args.indexOf('-m') + 1] || '';
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+fs.appendFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ impl: 'codex', stage, model, hasInline: brief.includes('## Inlined Inputs') }) + '\\n');
 if (model.includes('primary')) {
-  fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-    status: 'failed', readOnlyViolation: false,
-    stderrTail: ['HTTP 429 Too Many Requests; retry-after 30s'],
-  }));
+  process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n');
   process.exit(1);
 }
 const reply = stage === 'main'
   ? { schema: 'debate-review.findings.v1', head: ${JSON.stringify(headSha)}, verdict: 'approve', summary: 'Clean.', findings: [] }
   : { schema: 'debate-review.debate.v1', head: ${JSON.stringify(headSha)}, verdicts: [], new_findings: [] };
-fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify({
-  status: 'completed', readOnlyViolation: false,
-  finalMessage: '\`\`\`json\\n' + JSON.stringify(reply) + '\\n\`\`\`',
-}));
-`;
-    for (const impl of ['codex', 'opencode']) {
-      const p = path.join(fakeSkills, `${impl}-delegate`, 'scripts', 'relay.mjs');
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, relayFor(impl), { mode: 0o755 });
-    }
+fs.writeFileSync(outFile, '\`\`\`json\\n' + JSON.stringify(reply) + '\\n\`\`\`\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
+`, { mode: 0o755 });
 
-    const env = { ...process.env, DEBATE_HOME: homeDir, XDG_CONFIG_HOME: xdgDir, DELEGATE_SKILLS_DIR: fakeSkills, DEBATE_CODEX_ISOLATE: '0' };
+    fs.writeFileSync(path.join(binDir, 'opencode'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
+const model = args[args.indexOf('--model') + 1] || '';
+const brief = fs.readFileSync(0, 'utf8');
+const stage = brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
+fs.appendFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ impl: 'opencode', stage, model, hasInline: brief.includes('## Inlined Inputs') }) + '\\n');
+if (model.includes('primary')) {
+  process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n');
+  process.exit(1);
+}
+const reply = stage === 'main'
+  ? { schema: 'debate-review.findings.v1', head: ${JSON.stringify(headSha)}, verdict: 'approve', summary: 'Clean.', findings: [] }
+  : { schema: 'debate-review.debate.v1', head: ${JSON.stringify(headSha)}, verdicts: [], new_findings: [] };
+console.log(JSON.stringify({ type: 'text', sessionID: 'ses-1', part: { id: 'p1', type: 'text', text: '\`\`\`json\\n' + JSON.stringify(reply) + '\\n\`\`\`' } }));
+console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-1', part: { tokens: { input: 50, output: 10 }, cost: 0.01 } }));
+`, { mode: 0o755 });
+
+    const env = { ...process.env, PATH: `${binDir}:/usr/bin:/bin`, DEBATE_HOME: homeDir, XDG_CONFIG_HOME: xdgDir, DEBATE_CODEX_ISOLATE: '0' };
     delete env.DEBATE_REVIEW_CONTEXT_INDEX;
     delete env.DEBATE_INLINE_OPENCODE;
     const outDir = path.join(dir, 'out');

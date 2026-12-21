@@ -128,38 +128,82 @@ function runPairedReviewRound(runId, body, primaryDoc, secondaryDoc) {
     { role: 'secondary-1', reviewer: SECOND_REVIEWER, relayDir: secondaryRelay, exitCode: 0, seconds: 240 },
   ]);
 }
-function installPairedRelay(root, implementer, doc) {
-  const scripts = path.join(root, `${implementer}-delegate`, 'scripts');
-  fs.mkdirSync(scripts, { recursive: true });
+function installPairedCli(binDir, implementer, doc) {
+  fs.mkdirSync(binDir, { recursive: true });
   const message = ['Here you go', '```json', JSON.stringify(doc, null, 2), '```', ''].join('\n');
-  fs.writeFileSync(path.join(scripts, 'relay.mjs'), `import fs from 'node:fs';
-import path from 'node:path';
-import { setTimeout } from 'node:timers/promises';
+  const script = implementer === 'codex'
+    ? `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
 const args = process.argv.slice(2);
-if (args.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const out = args[args.indexOf('--out-dir') + 1];
-const me = ${JSON.stringify(implementer)}, peer = me === 'codex' ? 'claude' : 'codex';
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const outFile = args[args.indexOf('-o') + 1];
+const out = path.dirname(outFile);
+const me = 'codex', peer = 'claude';
 const marker = name => path.join(path.dirname(out), name);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(name) {
   const deadline = Date.now() + 15000;
   while (!fs.existsSync(marker(name))) {
     if (Date.now() >= deadline) throw new Error('timed out waiting for ' + name);
-    await setTimeout(20);
+    await sleep(20);
   }
 }
-fs.writeFileSync(marker(me + '.started'), '');
-await waitFor(peer + '.started');
-if (me !== process.env.FIRST_RELAY) {
-  await waitFor(peer + '.finished');
-  if (process.env.HOLD_RELAY) await waitFor('release');
+(async () => {
+  fs.writeFileSync(marker(me + '.started'), '');
+  await waitFor(peer + '.started');
+  if (me !== process.env.FIRST_RELAY) {
+    await waitFor(peer + '.finished');
+    if (process.env.HOLD_RELAY) await waitFor('release');
+  }
+  const failed = process.env.FAIL_RELAY === me;
+  if (!failed) {
+    fs.writeFileSync(outFile, ${JSON.stringify(message)});
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-paired' }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 10 } }));
+  } else {
+    process.stderr.write('Reviewer unavailable\\n');
+  }
+  fs.appendFileSync(marker('finished-order'), me + '\\n');
+  fs.writeFileSync(marker(me + '.finished'), '');
+  process.exit(failed ? 1 : 0);
+})();
+`
+    : `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+const out = path.dirname(args[args.indexOf('--settings') + 1]);
+const me = 'claude', peer = 'codex';
+const marker = name => path.join(path.dirname(out), name);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function waitFor(name) {
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(marker(name))) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for ' + name);
+    await sleep(20);
+  }
 }
-const failed = process.env.FAIL_RELAY === me;
-fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ status: failed ? 'failed' : 'completed',
-  finalMessage: failed ? 'Reviewer unavailable' : ${JSON.stringify(message)}, readOnlyViolation: false }));
-fs.appendFileSync(marker('finished-order'), me + '\\n');
-fs.writeFileSync(marker(me + '.finished'), '');
-process.exitCode = failed ? 1 : 0;
-`);
+(async () => {
+  fs.writeFileSync(marker(me + '.started'), '');
+  await waitFor(peer + '.started');
+  if (me !== process.env.FIRST_RELAY) {
+    await waitFor(peer + '.finished');
+    if (process.env.HOLD_RELAY) await waitFor('release');
+  }
+  const failed = process.env.FAIL_RELAY === me;
+  if (!failed) {
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-paired', result: ${JSON.stringify(message)} }));
+  } else {
+    process.stderr.write('Reviewer unavailable\\n');
+  }
+  fs.appendFileSync(marker('finished-order'), me + '\\n');
+  fs.writeFileSync(marker(me + '.finished'), '');
+  process.exit(failed ? 1 : 0);
+})();
+`;
+  fs.writeFileSync(path.join(binDir, implementer), script, { mode: 0o755 });
 }
 function hookPayload(sessionId, cwd, extra = {}) { return { session_id: sessionId, cwd, transcript_path: path.join(SCRATCH, 'transcript.jsonl'), permission_mode: 'default', hook_event_name: 'Stop', ...extra }; }
 function hook(seat, event, payload, opts = {}) { return hooks.handleHook(seat, event, payload, { home: HOME, env: { ...process.env, ...(opts.env || {}) }, now: opts.now }); }
@@ -598,29 +642,58 @@ test('--help never launches a model and exits 0; helper imports have no CLI side
   const brief = plan.buildBrief(plan.newPlanRun({ seat: SEAT, sessionId: SESSION, cwd: SCRATCH }), 1, PLAN_BODY, REVIEWER);
   assert.match(brief, /Do not write files anywhere, including temp directories; do not run tests or builds/);
   assert.doesNotMatch(brief, /summary names the finding IDs/);
-  const relayRoot = path.join(SCRATCH, 'stub-relays');
-  for (const implementer of ['codex', 'opencode', 'claude']) {
-    const dir = path.join(relayRoot, `${implementer}-delegate`, 'scripts');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'relay.mjs'), `import fs from 'node:fs'; import path from 'node:path'; const args = process.argv.slice(2); const out = args[args.indexOf('--out-dir') + 1]; fs.mkdirSync(out, {recursive:true}); fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL}));`);
-  }
-  const oldRoot = process.env.DELEGATE_SKILLS_DIR;
+  const stubBin = path.join(SCRATCH, 'stub-clis');
+  fs.mkdirSync(stubBin, { recursive: true });
+  const capPath = (impl) => path.join(SCRATCH, `cap-args-${impl}.json`);
+  fs.writeFileSync(path.join(stubBin, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(capPath('codex'))}, JSON.stringify({ args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
+fs.writeFileSync(args[args.indexOf('-o') + 1], 'ok');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(stubBin, 'opencode'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(capPath('opencode'))}, JSON.stringify({ args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
+console.log(JSON.stringify({ type: 'text', sessionID: 'ses-1', part: { id: 'p1', type: 'text', text: 'ok' } }));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(stubBin, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(capPath('claude'))}, JSON.stringify({ args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-1', result: 'ok' }));
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH;
   const oldAdvisor = process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL;
-  process.env.DELEGATE_SKILLS_DIR = relayRoot;
+  process.env.PATH = `${stubBin}:/usr/bin:/bin`;
   process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '0';
+  common.resetOpencodeMajor();
   try {
     for (const implementer of ['codex', 'opencode', 'claude']) {
-      const relay = await common.runRelay({ implementer, lane: 'test', briefPath: plan.TEMPLATE_PATH, cwd: SCRATCH, outDir: path.join(SCRATCH, `args-${implementer}`), timeout: '1s' });
-      assert.equal(relay.exitCode, 0);
-      assert.equal(relay.result.advisorDisabled, '1');
+      const dials = implementer === 'opencode' ? { model: 'prov/m' } : {};
+      const relay = await common.runRelay({ implementer, dials, briefPath: plan.TEMPLATE_PATH, cwd: SCRATCH, outDir: path.join(SCRATCH, `args-${implementer}`), timeout: '10s' });
+      assert.equal(relay.exitCode, 0, relay.stderrTail);
+      const cap = JSON.parse(fs.readFileSync(capPath(implementer), 'utf8'));
+      assert.equal(cap.advisorDisabled, '1');
       assert.equal(process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL, '0');
-      assert.equal(relay.result.args.includes('--ignore-user-config'), implementer === 'codex');
-      assert.equal(relay.result.args.includes('--no-project-doc'), implementer === 'codex');
-      assert.ok(relay.result.args.includes('--read-only'));
+      if (implementer === 'codex') {
+        assert.equal(cap.args.includes('--ignore-user-config'), true);
+        assert.equal(cap.args.includes('project_doc_max_bytes=0'), true);
+        assert.equal(cap.args[cap.args.indexOf('-s') + 1], 'read-only');
+      } else if (implementer === 'claude') {
+        assert.equal(cap.args[cap.args.indexOf('--permission-mode') + 1], 'plan');
+      } else {
+        assert.equal(cap.args[cap.args.indexOf('--agent') + 1], 'plan');
+      }
     }
   } finally {
-    if (oldRoot === undefined) delete process.env.DELEGATE_SKILLS_DIR; else process.env.DELEGATE_SKILLS_DIR = oldRoot;
+    process.env.PATH = oldPath;
     if (oldAdvisor === undefined) delete process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL; else process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = oldAdvisor;
+    common.resetOpencodeMajor();
   }
 
 });
@@ -654,14 +727,14 @@ test('plan review pairs the seat-specific reviewer with plan-debate and combines
 });
 
 test('detached plan wait joins overlapping reviewers and merges the secondary-first results in role order', async () => {
-  const relayRoot = path.join(SCRATCH, 'paired-relays');
+  const binDir = path.join(SCRATCH, 'paired-clis');
   const primary = readFix('plan-review-round1.json');
-  installPairedRelay(relayRoot, 'codex', primary);
-  installPairedRelay(relayRoot, 'claude', { ...primary, summary: 'Secondary review finished first.' });
+  installPairedCli(binDir, 'codex', primary);
+  installPairedCli(binDir, 'claude', { ...primary, summary: 'Secondary review finished first.' });
   const source = path.join(SCRATCH, 'parallel-plan.md');
   fs.writeFileSync(source, PLAN_BODY);
   const started = cli('plan', ['review', '--new', '--seat', SEAT, '--session', 'parallel-wait', '--cwd', SCRATCH, '--plan', source, '--detach'],
-    { env: { DELEGATE_SKILLS_DIR: relayRoot, FIRST_RELAY: 'claude', HOLD_RELAY: '1' } });
+    { env: { PATH: `${binDir}:/usr/bin:/bin`, DEBATE_CODEX_ISOLATE: '0', FIRST_RELAY: 'claude', HOLD_RELAY: '1' } });
   assert.equal(started.json?.status, 'running', started.stdout + started.stderr);
   assert.match(started.json.wait, /--compact/);
   const { runId, artifacts: { attemptDir } } = started.json;
@@ -712,8 +785,8 @@ test('detached plan wait joins overlapping reviewers and merges the secondary-fi
 });
 
 test('paired review uses the saved snapshot and waits for the other relay after an early primary failure', () => {
-  const relayRoot = path.join(SCRATCH, 'paired-failure');
-  for (const name of ['codex', 'claude']) installPairedRelay(relayRoot, name, readFix('plan-review-round1.json'));
+  const binDir = path.join(SCRATCH, 'paired-failure-clis');
+  for (const name of ['codex', 'claude']) installPairedCli(binDir, name, readFix('plan-review-round1.json'));
   const source = path.join(SCRATCH, 'saved-snapshot.md');
   fs.writeFileSync(source, PLAN_BODY);
   const runId = newPlanRun({ sourcePath: source, origin: 'file' });
@@ -721,7 +794,7 @@ test('paired review uses the saved snapshot and waits for the other relay after 
   plan.startAttempt(HOME, runId, [REVIEWER, SECOND_REVIEWER]);
   fs.writeFileSync(source, PLAN_REVISED);
   const worker = cli('plan', ['_worker', '--run', runId, '--round', '1', '--attempt', '1'],
-    { env: { DELEGATE_SKILLS_DIR: relayRoot, FIRST_RELAY: 'codex', FAIL_RELAY: 'codex' } });
+    { env: { PATH: `${binDir}:/usr/bin:/bin`, DEBATE_CODEX_ISOLATE: '0', FIRST_RELAY: 'codex', FAIL_RELAY: 'codex' } });
   assert.equal(worker.status, 0, worker.stdout + worker.stderr);
   const result = cli('plan', ['wait', '--run', runId, '--max-wait', '1s']);
   assert.equal(result.json?.runStatus, 'review_failed', result.stdout + result.stderr);
@@ -739,50 +812,59 @@ test('paired review uses the saved snapshot and waits for the other relay after 
     assert.ok(!brief.includes(PLAN_REVISED.trimEnd()));
   }
   fs.writeFileSync(path.join(common.runDir(HOME, runId), round.planPath), PLAN_REVISED);
-  const retry = cli('plan', ['review', '--run', runId, '--retry'], { env: { DELEGATE_SKILLS_DIR: relayRoot } }).json;
+  const retry = cli('plan', ['review', '--run', runId, '--retry'], { env: { PATH: `${binDir}:/usr/bin:/bin`, DEBATE_CODEX_ISOLATE: '0' } }).json;
   assert.match(retry.error, /stored plan snapshot changed/);
   assert.deepEqual(fs.readdirSync(retry.artifacts.attemptDir), [], 'neither reviewer launched');
 });
 
-test('bundled read-only relays distinguish in-worktree review artifacts from source edits', () => {
+test('bundled read-only reviewers distinguish in-worktree review artifacts from source edits', () => {
   const repo = makeRepo(), bin = path.join(SCRATCH, 'tripwire-cli'), xdg = path.join(bin, 'config');
   fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
-  fs.writeFileSync(path.join(bin, 'package.json'), JSON.stringify({ type: 'module' }));
   fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', lanes: {
     'plan-main': { cli: 'claude', model: 'primary' }, 'plan-debate': { cli: 'codex', model: 'secondary' },
   } }));
-  const script = `#!/usr/bin/env node
-import fs from 'node:fs'; import path from 'node:path';
+  const finalMessage = JSON.stringify(readFix('plan-review-round1.json'));
+  const claudeScript = `#!${process.execPath}
+const fs = require('node:fs'); const path = require('node:path');
 if (process.argv.includes('--version')) { console.log('2.1.0'); process.exit(0); }
-if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }
 const runs = path.join(process.env.DEBATE_HOME, 'runs'), id = fs.readdirSync(runs)[0];
 const attempt = path.join(runs, id, 'round-1', 'attempt-1'), ready = path.join(process.env.XDG_CONFIG_HOME, id);
-const finalMessage = ${JSON.stringify(JSON.stringify(readFix('plan-review-round1.json')))};
 function waitFor(file) {
   const end = Date.now() + 10000;
   while (!fs.existsSync(file) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   if (!fs.existsSync(file)) process.exit(2);
 }
-if (process.argv.includes('--out-dir')) {
-  waitFor(ready);
-  const out = process.argv[process.argv.indexOf('--out-dir') + 1], eventsPath = path.join(out, 'custom-events');
-  fs.writeFileSync(eventsPath, 'third-party event');
-  fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ status: 'completed', finalMessage, eventsPath, readOnlyViolation: false }));
-  fs.writeFileSync(ready + '.done', '');
-} else {
-  fs.writeFileSync(ready, '');
-  waitFor(ready + '.done');
-  if (process.env.EDIT) fs.writeFileSync(path.resolve(attempt, process.env.EDIT), 'unexpected');
-  console.log(JSON.stringify({ type: 'result', subtype: 'success', result: finalMessage }));
+fs.writeFileSync(ready, '');
+waitFor(ready + '.done');
+if (process.env.EDIT) {
+  const target = path.resolve(attempt, process.env.EDIT);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, 'unexpected');
 }
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-tw', result: ${JSON.stringify(finalMessage)} }));
 `;
-  fs.writeFileSync(path.join(bin, 'claude'), script, { mode: 0o755 });
-  const custom = path.join(bin, 'codex-delegate', 'scripts');
-  fs.mkdirSync(custom, { recursive: true });
-  fs.writeFileSync(path.join(custom, 'relay.mjs'), script);
+  const codexScript = `#!${process.execPath}
+const fs = require('node:fs'); const path = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+const runs = path.join(process.env.DEBATE_HOME, 'runs'), id = fs.readdirSync(runs)[0];
+const ready = path.join(process.env.XDG_CONFIG_HOME, id);
+function waitFor(file) {
+  const end = Date.now() + 10000;
+  while (!fs.existsSync(file) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  if (!fs.existsSync(file)) process.exit(2);
+}
+waitFor(ready);
+fs.writeFileSync(args[args.indexOf('-o') + 1], ${JSON.stringify(finalMessage)});
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-tw' }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 10 } }));
+fs.writeFileSync(ready + '.done', '');
+`;
+  fs.writeFileSync(path.join(bin, 'claude'), claudeScript, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'codex'), codexScript, { mode: 0o755 });
   for (const [name, edit] of [['visible', ''], ['source', path.join(repo, 'app.py')], ['sibling', 'relay-secondary-1/unexpected.txt']]) {
     const home = path.join(repo, name);
-    const options = { input: PLAN_BODY, env: { DEBATE_HOME: home, DELEGATE_SKILLS_DIR: bin, XDG_CONFIG_HOME: xdg, PATH: bin + path.delimiter + process.env.PATH, EDIT: edit } };
+    const options = { input: PLAN_BODY, env: { DEBATE_HOME: home, XDG_CONFIG_HOME: xdg, PATH: `${bin}:/usr/bin:/bin`, DEBATE_CODEX_ISOLATE: '0', EDIT: edit } };
     const started = cli('plan', ['review', '--new', '--plan', '-', '--seat', 'claude', '--session', name, '--cwd', repo, '--detach'], options);
     assert.equal(started.json?.status, 'running', started.stdout + started.stderr);
     const result = cli('plan', ['wait', '--run', started.json.runId, '--max-wait', '15s'], options);

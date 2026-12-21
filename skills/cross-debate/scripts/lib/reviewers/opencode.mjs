@@ -8,6 +8,7 @@ import {
   RESULT_SCHEMA, VERSION_PROBE_TIMEOUT_MS,
   SAFE_SHELL_MODEL, SAFE_OPENCODE_MODEL,
   parseDurationMs, writeJsonAtomic, readStderrTail, gitTouchedFiles,
+  captureReadOnlyTripwire, evaluateReadOnlyTripwire,
   probeVersionAsync, makeEventScanner, parseExtraArgs, runChildProcess,
 } from '../runner.mjs';
 
@@ -141,6 +142,9 @@ export async function runOpenCode({
   fs.writeFileSync(run.eventsPath, '', 'utf8');
   fs.writeFileSync(run.stderrPath, '', 'utf8');
 
+  const excludedPaths = [run.briefPath, run.eventsPath, run.finalPath, run.stderrPath, run.resultPath];
+  const tripwire = captureReadOnlyTripwire(cwd, excludedPaths);
+
   const probeTimeoutMs = timeoutMs === null ? VERSION_PROBE_TIMEOUT_MS : Math.min(timeoutMs, VERSION_PROBE_TIMEOUT_MS);
   const probe = await probeVersionAsync('opencode', probeTimeoutMs, env);
 
@@ -168,6 +172,7 @@ export async function runOpenCode({
       finalPath: fs.existsSync(run.finalPath) ? run.finalPath : null,
       stderrPath: run.stderrPath,
       ...extraFields,
+      readOnlyViolation: evaluateReadOnlyTripwire(tripwire, cwd),
     };
     writeJsonAtomic(run.resultPath, doc);
     return doc;

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { runRelay, resetOpencodeMajor, isolationArgs } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { dispatch } from '../skills/cross-debate/scripts/lib/dispatch.mjs';
+import { dispatch } from '../skills/cross-debate/scripts/lib/reviewers/index.mjs';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-vendor-')));
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));

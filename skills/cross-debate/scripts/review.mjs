@@ -20,7 +20,7 @@ import { scanDiffForSecrets, hasSymlinkParent, loadLaneConfig, OPTIONAL_CODE_FIN
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
-import { resolveRole, dispatchWithFallback, extractJson, stripRoleFallbacks } from './lib/dispatch.mjs';
+import { resolveRole, dispatchWithFallback, extractJson, stripRoleFallbacks } from './lib/reviewers/index.mjs';
 import { validateFindings, validateDebate, validateFinal } from './lib/validate.mjs';
 import { renderInline, renderBody } from './lib/render.mjs';
 

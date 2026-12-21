@@ -939,7 +939,7 @@ test('normalizeResumedClaudeCost subtracts prior cumulative session cost when Cl
 
 test('extractJson recovers complete JSON when a reviewer omits only the trailing closing ``` fence', async () => {
   const { extractJson: extractCommon } = await import('../skills/cross-debate/scripts/lib/common.mjs');
-  const { extractJson: extractDispatch } = await import('../skills/cross-debate/scripts/lib/dispatch.mjs');
+  const { extractJson: extractDispatch } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
 
   const unclosed = '```json\n{\n  "schema": "debate-plan.review.v1",\n  "round": 3,\n  "plan_rating": 7,\n  "findings": []\n}\n';
   assert.deepEqual(extractCommon(unclosed), { schema: 'debate-plan.review.v1', round: 3, plan_rating: 7, findings: [] });

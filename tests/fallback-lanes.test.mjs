@@ -12,13 +12,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.resolve(HERE, '..', 'skills', 'cross-debate');
 const SCRIPTS = path.join(SKILL, 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
-const VENDOR = path.join(SKILL, 'vendor', 'delegate-skills');
 const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-fallback-')));
 const USER_HOME = path.join(SCRATCH, 'user-home');
 const XDG = path.join(SCRATCH, 'xdg');
 const HOME = path.join(SCRATCH, 'debate-home');
 const BIN = path.join(SCRATCH, 'bin');
-const FAKE_SKILLS = path.join(SCRATCH, 'fake-delegate-skills');
 
 fs.mkdirSync(USER_HOME, { recursive: true });
 fs.mkdirSync(path.join(XDG, 'cross-debate'), { recursive: true });
@@ -30,6 +28,7 @@ for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'C
 process.env.HOME = USER_HOME;
 process.env.XDG_CONFIG_HOME = XDG;
 process.env.DEBATE_HOME = HOME;
+process.env.DEBATE_CODEX_ISOLATE = '0';
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_SYSTEM = '/dev/null';
 
@@ -38,42 +37,44 @@ for (const tool of ['git', 'sh', 'env']) {
   if (r.status === 0) fs.symlinkSync(r.stdout.trim(), path.join(BIN, tool));
 }
 fs.symlinkSync(process.execPath, path.join(BIN, 'node'));
-for (const cliName of ['claude', 'codex', 'opencode']) {
-  const target = path.join(BIN, cliName);
-  if (cliName === 'opencode') {
-    fs.writeFileSync(target, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "2.2.5"; exit 0; fi
-if [ "$1" = "models" ]; then echo "provider/reachable-model"; exit 0; fi
-exit 0
-`);
-  } else {
-    fs.writeFileSync(target, '#!/bin/sh\nexit 0\n');
-  }
-  fs.chmodSync(target, 0o755);
-}
-process.env.PATH = `${BIN}:/usr/bin:/bin`;
 
-// Build fake delegate-skills directory with scriptable read-only relays.
-fs.mkdirSync(FAKE_SKILLS, { recursive: true });
+// Build scriptable fake native CLIs (`claude`, `codex`, `opencode`) on PATH.
+const FAKE_CLI_SRC = `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
 
-const FAKE_RELAY_SRC = `#!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
-
-const IMPL = process.env.FAKE_IMPL || 'unknown';
+const IMPL = __IMPL__;
 const argv = process.argv.slice(2);
-if (argv.includes('--help') || argv.includes('-h')) {
-  console.log('Usage: relay --brief <file> --cd <dir> --read-only --out-dir <dir> --timeout <d> --no-project-doc --ignore-user-config --isolated --keep-plugin <p>');
+if (argv[0] === '--version' || argv.includes('--version')) {
+  if (IMPL === 'opencode') console.log('2.2.5');
+  else if (IMPL === 'codex') console.log('codex-cli 0.99.0');
+  else console.log('2.1.0 (Claude Code)');
+  process.exit(0);
+}
+if (IMPL === 'opencode' && argv[0] === 'models') {
+  console.log('provider/reachable-model');
   process.exit(0);
 }
 const arg = (flag) => {
   const i = argv.indexOf(flag);
   return i !== -1 ? argv[i + 1] : null;
 };
-const outDir = arg('--out-dir');
-const briefPath = arg('--brief');
-const cd = arg('--cd');
-const model = arg('--model') || 'default';
+const cd = process.cwd();
+let model = 'default';
+let outFile = null;
+let outDir = null;
+if (IMPL === 'codex') {
+  model = arg('-m') || 'default';
+  outFile = arg('-o');
+  outDir = outFile ? path.dirname(outFile) : null;
+} else if (IMPL === 'claude') {
+  model = arg('--model') || 'default';
+  const settings = arg('--settings');
+  outDir = settings ? path.dirname(settings) : null;
+} else {
+  const rawModel = arg('--model') || 'default';
+  model = rawModel.split('#')[0];
+}
 const scenarioFile = process.env.FAKE_RELAY_SCENARIO;
 if (!scenarioFile || !fs.existsSync(scenarioFile)) {
   console.error('FAKE_RELAY_SCENARIO missing');
@@ -81,8 +82,9 @@ if (!scenarioFile || !fs.existsSync(scenarioFile)) {
 }
 const scenario = JSON.parse(fs.readFileSync(scenarioFile, 'utf8'));
 const logFile = scenario.logFile;
-const briefText = briefPath && fs.existsSync(briefPath) ? fs.readFileSync(briefPath, 'utf8') : '';
-const record = { impl: IMPL, model, outDir, briefPath, cd, briefHead: briefText.slice(0, 400), argv };
+let briefText = '';
+try { briefText = fs.readFileSync(0, 'utf8'); } catch {}
+const record = { impl: IMPL, model, outDir, briefPath: outDir ? path.join(outDir, 'brief.txt') : null, cd, briefHead: briefText.slice(0, 400), argv };
 if (logFile) fs.appendFileSync(logFile, JSON.stringify(record) + '\\n');
 
 // Match rule by impl:model, then impl, then default, supporting ordered queues.
@@ -105,10 +107,13 @@ if (Array.isArray(rawRule)) {
   rule = rawRule || { status: 'completed', finalMessage: '{}' };
 }
 
-// Optional delay and worktree check (used for in-worktree parallel staging test).
 if (rule.delayMs) {
   const end = Date.now() + rule.delayMs;
   while (Date.now() < end) { /* busy wait short ms */ }
+}
+if (rule.status === 'timeout') {
+  setTimeout(() => process.exit(1), 30000);
+  return;
 }
 if (rule.checkWorktreeDir && cd) {
   const walk = (dir, base = dir) => {
@@ -124,49 +129,64 @@ if (rule.checkWorktreeDir && cd) {
   };
   if (rule.checkWorktreeOut) fs.writeFileSync(rule.checkWorktreeOut, JSON.stringify(walk(path.join(cd, rule.checkWorktreeDir))));
 }
+if (rule.readOnlyViolation) {
+  fs.writeFileSync(path.join(cd, '.ro-violation-probe'), 'mutated\\n');
+}
+if (Array.isArray(rule.stderrTail)) {
+  for (const line of rule.stderrTail) process.stderr.write(line + '\\n');
+} else if (typeof rule.stderrTail === 'string' && rule.stderrTail) {
+  process.stderr.write(rule.stderrTail + '\\n');
+}
 
-fs.mkdirSync(outDir, { recursive: true });
-const eventsPath = path.join(outDir, 'events.jsonl');
+const finalMsg = typeof rule.finalMessage === 'string' ? rule.finalMessage : JSON.stringify(rule.finalMessage ?? {});
+const emit = (obj) => console.log(typeof obj === 'string' ? obj : JSON.stringify(obj));
+
 if (rule.events) {
-  fs.writeFileSync(eventsPath, rule.events.map(e => typeof e === 'string' ? e : JSON.stringify(e)).join('\\n') + '\\n');
+  for (const ev of rule.events) emit(ev);
 } else if (rule.writeDefaultInitEvent !== false) {
-  fs.writeFileSync(eventsPath, JSON.stringify({ type: 'system', subtype: 'init', model: rule.servedModel || model }) + '\\n');
+  emit({ type: 'system', subtype: 'init', model: rule.servedModel || model });
 }
-const result = {
-  status: rule.status ?? 'completed',
-  exitCode: rule.exitCode ?? (rule.status === 'completed' || !rule.status ? 0 : 1),
-  signal: rule.signal ?? null,
-  model: rule.model ?? model,
-  sessionId: rule.sessionId ?? (IMPL + '-' + model + '-sess'),
-  readOnlyViolation: rule.readOnlyViolation ?? false,
-  startedAt: '2026-12-12T10:00:00.000Z',
-  finishedAt: '2026-12-12T10:00:05.000Z',
-  eventsPath,
-  finalMessage: typeof rule.finalMessage === 'string' ? rule.finalMessage : JSON.stringify(rule.finalMessage ?? {}),
-  ...(rule.error !== undefined ? { error: rule.error } : {}),
-  ...(rule.stderrTail !== undefined ? { stderrTail: rule.stderrTail } : {}),
-  ...(rule.usage !== undefined ? { usage: rule.usage } : {}),
-};
-if (!rule.omitResultJson) {
-  fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify(result, null, 2));
+
+const ok = (rule.status ?? 'completed') === 'completed';
+const sid = rule.sessionId ?? (IMPL + '-' + model + '-sess');
+
+if (IMPL === 'codex') {
+  emit({ type: 'thread.started', thread_id: sid });
+  if (ok) {
+    if (outFile) fs.writeFileSync(outFile, finalMsg);
+    emit({ type: 'turn.completed', usage: rule.usage || { input_tokens: 50, output_tokens: 10 } });
+  } else if (rule.error && !rule.events) {
+    process.stderr.write(rule.error + '\\n');
+  }
+} else if (IMPL === 'claude') {
+  if (ok) {
+    emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: finalMsg, ...(rule.usage ? { usage: rule.usage } : {}) });
+  } else if (rule.error && rule.error.startsWith('claude returned an error result')) {
+    emit({ type: 'result', subtype: 'success', is_error: true, session_id: sid, result: finalMsg });
+  } else {
+    if (rule.error) process.stderr.write(rule.error + '\\n');
+  }
+} else {
+  if (ok) {
+    emit({ type: 'text', sessionID: sid, part: { id: 'p1', type: 'text', text: finalMsg } });
+    emit({ type: 'step_start', sessionID: sid, part: {} });
+    emit({ type: 'step_finish', sessionID: sid, part: { cost: 0.01 } });
+  } else if (rule.error && !rule.events) {
+    process.stderr.write(rule.error + '\\n');
+  }
 }
-if (rule.tamperAfterWrite) {
-  // Handled by caller/test when testing resultAtExit; relay itself exits with configured code.
-}
-process.exit(rule.processExit ?? (result.status === 'completed' ? 0 : 1));
+process.exit(rule.processExit ?? (ok ? 0 : 1));
 `;
 
 for (const impl of ['claude', 'codex', 'opencode']) {
-  const dir = path.join(FAKE_SKILLS, `${impl}-delegate`, 'scripts');
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, 'relay.mjs');
-  fs.writeFileSync(file, FAKE_RELAY_SRC.replace("process.env.FAKE_IMPL || 'unknown'", JSON.stringify(impl)));
-  fs.chmodSync(file, 0o755);
+  const target = path.join(BIN, impl);
+  fs.writeFileSync(target, FAKE_CLI_SRC.replace('__IMPL__', JSON.stringify(impl)), { mode: 0o755 });
 }
+process.env.PATH = `${BIN}:/usr/bin:/bin`;
 
 const common = await import(path.join(SCRIPTS, 'lib', 'common.mjs'));
 const recovery = await import(path.join(SCRIPTS, 'lib', 'recovery.mjs'));
-const dispatchMod = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
+const dispatchMod = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
 const plan = await import(path.join(SCRIPTS, 'plan.mjs'));
 const code = await import(path.join(SCRIPTS, 'code.mjs'));
 const setup = await import(path.join(SCRIPTS, 'setup.mjs'));
@@ -341,7 +361,7 @@ function runCli(args, env = {}, input = undefined) {
     encoding: 'utf8',
     cwd: SCRATCH,
     input,
-    env: { ...process.env, DELEGATE_SKILLS_DIR: FAKE_SKILLS, ...env },
+    env: { ...process.env, ...env },
   });
 }
 
@@ -847,9 +867,7 @@ test('dispatchWithFallback: same-head rerun clears <role>.failovers without coll
       'claude:fallback-claude': { status: 'completed', finalMessage: '{"ok":true}' },
     },
   }));
-  const prevSkills = process.env.DELEGATE_SKILLS_DIR;
   const prevScenario = process.env.FAKE_RELAY_SCENARIO;
-  process.env.DELEGATE_SKILLS_DIR = FAKE_SKILLS;
   process.env.FAKE_RELAY_SCENARIO = scenarioFile;
   try {
     const first = await dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
@@ -863,25 +881,29 @@ test('dispatchWithFallback: same-head rerun clears <role>.failovers without coll
     assert.equal(fs.readFileSync(path.join(unrelatedDir, 'keep.txt'), 'utf8'), 'keep me');
 
     // Non-rate-limit failures (read_only_violation, timeout, sandbox_denied) must NEVER fail over.
-    for (const [label, rule] of [
-      ['read_only_violation', { status: 'completed', readOnlyViolation: true, finalMessage: '{}' }],
-      ['timeout', { status: 'timeout', error: 'rate limit timeout' }],
-      ['sandbox_denied', { status: 'failed', stderrTail: ['permission requested: external_directory (/x); auto-rejecting'] }],
+    const claudeChain = [
+      { implementer: 'claude', lane: 'review-debate', dials: { model: 'primary-claude' } },
+      { implementer: 'codex', lane: 'second-review-lite', dials: { model: 'fallback-codex' } },
+    ];
+    for (const [label, useChain, key, rule, timeout] of [
+      ['read_only_violation', claudeChain, 'claude:primary-claude', { status: 'completed', readOnlyViolation: true, finalMessage: '{}' }, '1m'],
+      ['timeout', chain, 'codex:primary-codex', { status: 'timeout', error: 'rate limit timeout' }, '1s'],
+      ['sandbox_denied', chain, 'codex:primary-codex', { status: 'failed', stderrTail: ['permission requested: external_directory (/x); auto-rejecting'] }, '1m'],
     ]) {
       const logFile = path.join(SCRATCH, `no-failover-${label}.jsonl`);
       fs.writeFileSync(scenarioFile, JSON.stringify({
         logFile,
         rules: {
-          'codex:primary-codex': rule,
+          [key]: rule,
           'claude:fallback-claude': { status: 'completed', finalMessage: '{"shouldNotRun":true}' },
+          'codex:fallback-codex': { status: 'completed', finalMessage: '{"shouldNotRun":true}' },
         },
       }));
-      await assert.rejects(() => dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' }), Error, label);
+      await assert.rejects(() => dispatchMod.dispatchWithFallback({ role: 'main', chain: useChain, brief: 'b', cwd: repo, outDir, timeout }), Error, label);
       const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
       assert.equal(calls.length, 1, `${label} must not invoke fallback`);
     }
   } finally {
-    if (prevSkills === undefined) delete process.env.DELEGATE_SKILLS_DIR; else process.env.DELEGATE_SKILLS_DIR = prevSkills;
     if (prevScenario === undefined) delete process.env.FAKE_RELAY_SCENARIO; else process.env.FAKE_RELAY_SCENARIO = prevScenario;
   }
 });
@@ -1099,7 +1121,7 @@ test('plan: fallback timeout stops failover and preserves retry; superseded tamp
   }));
   const planFile = path.join(SCRATCH, 'timeout-plan.md');
   fs.writeFileSync(planFile, '# Timeout Plan\n\nBody.\n');
-  const res = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'to-sess', '--cwd', repo, '--plan', planFile], { FAKE_RELAY_SCENARIO: scenarioFile });
+  const res = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'to-sess', '--cwd', repo, '--plan', planFile, '--timeout', '1s'], { FAKE_RELAY_SCENARIO: scenarioFile });
   assert.equal(res.status, 0, res.stderr + res.stdout);
   const doc = JSON.parse(res.stdout);
   assert.equal(doc.runStatus, 'review_failed', JSON.stringify(doc));

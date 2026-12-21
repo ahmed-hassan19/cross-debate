@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   SECRET_PATTERNS, usage, nowIso, newEventId, readJsonIfExists, loadLaneConfig, readSettings,
-  findScript, relaySupportsReadOnly, loadSession, splitPlan, runDir, headSha, porcelainStatus, laneDials, isolationHint,
+  CLI_REGISTRY, loadSession, splitPlan, runDir, headSha, porcelainStatus, laneDials, isolationHint,
   loadRun, updateRun, isPidAlive, sleepMs,
 } from './common.mjs';
 
@@ -308,11 +308,10 @@ export function reviewTooling(implementer) {
 export function resolveReviewOverride(cwd, laneName, { config = loadLaneConfig(cwd) } = {}) {
   const entry = config.lanes[laneName];
   if (!entry) throw usage(`reviewer lane ${laneName} is not configured`);
-  const relay = findScript(`${entry.implementer}-delegate`, 'relay.mjs');
-  if (!relaySupportsReadOnly(relay)) throw usage(`reviewer ${entry.implementer} lacks a read-only relay`);
+  if (!Object.hasOwn(CLI_REGISTRY, entry.implementer)) throw usage(`unsupported reviewer ${entry.implementer}`);
   const dials = entry.dials || entry;
   return { reviewer: { implementer: entry.implementer, lane: laneName, model: dials.model ?? null,
-    effort: dials.effort ?? dials.variant ?? null, source: 'global' }, relay, dials: laneDials(dials) };
+    effort: dials.effort ?? dials.variant ?? null, source: 'global' }, dials: laneDials(dials) };
 }
 /**
  * Resolve configured global fallback reviewers for a primary reviewer.
@@ -353,8 +352,7 @@ export function resolveFallbackChain(
       const sig = `inline:${alt.cli}|${alt.model ?? ''}|${alt.effort ?? alt.variant ?? ''}`;
       if (seen.has(sig)) continue;
       seen.add(sig);
-      const relay = findScript(`${alt.cli}-delegate`, 'relay.mjs');
-      if (!relaySupportsReadOnly(relay)) throw usage(`reviewer ${alt.cli} lacks a read-only relay`);
+      if (!Object.hasOwn(CLI_REGISTRY, alt.cli)) throw usage(`unsupported reviewer ${alt.cli}`);
       resolved.push({
         implementer: alt.cli,
         lane: null,

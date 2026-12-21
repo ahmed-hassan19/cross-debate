@@ -10,7 +10,7 @@ import {
   runRelay,
   runRelayAsync,
 } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { dispatch } from '../skills/cross-debate/scripts/lib/dispatch.mjs';
+import { dispatch } from '../skills/cross-debate/scripts/lib/reviewers/index.mjs';
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));

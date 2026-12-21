@@ -236,19 +236,8 @@ test('mergeHooks is idempotent, keeps unrelated hooks, and replaces earlier deba
   assert.equal(cursor.hooks.beforeShellExecution.length, 2);
 });
 
-test('the bundled delegate-skills copy always wins over an installed one; only DELEGATE_SKILLS_DIR overrides it', () => {
-  const installed = path.join(process.env.HOME, '.agents', 'skills', 'codex-delegate', 'scripts');
-  fs.mkdirSync(installed, { recursive: true });
-  fs.writeFileSync(path.join(installed, 'relay.mjs'), '');
-  try {
-    assert.ok(common.findScript('codex-delegate', 'relay.mjs').startsWith(common.VENDOR_SKILLS_DIR));
-    process.env.DELEGATE_SKILLS_DIR = path.join(process.env.HOME, '.agents', 'skills');
-    assert.equal(common.findScript('codex-delegate', 'relay.mjs'), path.join(installed, 'relay.mjs'));
-    assert.ok(common.findScript('claude-delegate', 'relay.mjs').startsWith(common.VENDOR_SKILLS_DIR), 'missing files still come from the bundle');
-  } finally {
-    delete process.env.DELEGATE_SKILLS_DIR;
-    fs.rmSync(path.join(process.env.HOME, '.agents'), { recursive: true, force: true });
-  }
+test('native reviewers run with zero external delegate-skills dependency and doctor reports configured lanes', () => {
+  assert.equal(fs.existsSync(path.join(SKILL, 'vendor')), false, 'vendor/delegate-skills must be removed');
   const doctor = run(['setup', 'doctor', '--cwd', SCRATCH]);
   assert.match(doctor.stdout, /lane review-main: codex/);
 });
@@ -256,24 +245,19 @@ test('the bundled delegate-skills copy always wins over an installed one; only D
 test('plan-main-<seat> wins by presence and then resolves strictly; a broken seat lane is never masked by plan-main', () => {
   const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
   const original = fs.readFileSync(fleetFile, 'utf8');
-  const stubRoot = path.join(SCRATCH, 'stub-skills');
-  const relayDir = path.join(stubRoot, 'claude-delegate', 'scripts');
-  fs.mkdirSync(relayDir, { recursive: true });
-  fs.writeFileSync(path.join(relayDir, 'relay.mjs'), 'console.log("usage: relay --brief <file>");');
   try {
     assert.deepEqual(plan.planLanes('claude', SCRATCH), ['plan-main-claude', 'plan-debate']);
     assert.deepEqual(plan.planLanes('cursor', SCRATCH), ['plan-main', 'plan-debate']);
     const fleet = JSON.parse(original);
     fleet.lanes['plan-main'] = { cli: 'codex' };
-    fleet.lanes['plan-main-codex'] = { cli: 'claude' };
+    fleet.lanes['plan-main-codex'] = { cli: 'claude', fallbacks: ['missing-seat-fallback'] };
     fleet.lanes['plan-debate'] = { cli: 'codex' };
     fs.writeFileSync(fleetFile, JSON.stringify(fleet));
-    process.env.DELEGATE_SKILLS_DIR = stubRoot;
+    assert.equal(plan.planPreflight('cursor', SCRATCH).ok, true, 'healthy plan-main still works for other seats');
     const broken = plan.planPreflight('codex', SCRATCH);
     assert.equal(broken.ok, false);
-    assert.match(broken.reason, /primary reviewer preflight: reviewer claude lacks a read-only relay/);
+    assert.match(broken.reason, /primary reviewer preflight: reviewer lane missing-seat-fallback is not configured/);
   } finally {
-    delete process.env.DELEGATE_SKILLS_DIR;
     fs.writeFileSync(fleetFile, original);
   }
 });
@@ -343,21 +327,23 @@ test('review refuses to send a diff with a secret to any reviewer', () => {
   assert.match(r.stderr, /^debate-review: 1 potential secret\(s\) in the diff; no reviewer ran: settings\.py/m);
 });
 
-test('dispatch discards output from a relay that reports a read-only violation', async () => {
-  const skills = path.join(SCRATCH, 'violating-skills');
-  const relay = path.join(skills, 'claude-delegate', 'scripts', 'relay.mjs');
-  fs.mkdirSync(path.dirname(relay), { recursive: true });
-  fs.writeFileSync(relay, `import fs from 'node:fs';
-const a = process.argv;
-if (a.includes('--help')) { console.log('--read-only'); process.exit(0); }
-fs.writeFileSync(a[a.indexOf('--out-dir') + 1] + '/result.json', JSON.stringify({ status: 'completed', readOnlyViolation: true, finalMessage: '{"summary":"x","findings":[]}' }));
-`);
-  const { dispatch } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
-  process.env.DELEGATE_SKILLS_DIR = skills;
+test('dispatch discards output from a reviewer that triggers a read-only violation', async () => {
+  const repo = enrolledRepo('dispatch-ro-violation');
+  const binDir = fs.mkdtempSync(path.join(SCRATCH, 'violating-bin-'));
+  fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+fs.writeFileSync(process.cwd() + '/mutated.txt', 'oops\\n');
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-v', result: '{"summary":"x","findings":[]}' }));
+`, { mode: 0o755 });
+  const { dispatch } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}:/usr/bin:/bin`;
   try {
     const outDir = fs.mkdtempSync(path.join(SCRATCH, 'dispatch-'));
-    await assert.rejects(() => dispatch({ role: 'main', who: { implementer: 'claude' }, brief: 'b', cwd: SCRATCH, outDir, timeout: '1m' }), /read-only violation; its output is discarded/);
-  } finally { delete process.env.DELEGATE_SKILLS_DIR; }
+    await assert.rejects(() => dispatch({ role: 'main', who: { implementer: 'claude' }, brief: 'b', cwd: repo, outDir, timeout: '1m' }), /read-only violation; its output is discarded/);
+  } finally { process.env.PATH = savedPath; }
 });
 
 test('diff paths decode Git quoting and the tab Git appends to names with spaces', async () => {
@@ -392,18 +378,17 @@ test('review strips checkout agent configuration before a reviewer starts and ha
   fs.writeFileSync(path.join(repo, '.mcp.json'), '{}\n');
   fs.writeFileSync(path.join(repo, 'app.js'), 'export const x = 1;\n');
   commitAllIn(repo, 'feat: app');
-  const skills = path.join(SCRATCH, 'recording-skills');
+  const binDir = fs.mkdtempSync(path.join(SCRATCH, 'recording-bin-'));
   const record = path.join(SCRATCH, 'relay-saw.json');
-  const relay = path.join(skills, 'claude-delegate', 'scripts', 'relay.mjs');
-  fs.mkdirSync(path.dirname(relay), { recursive: true });
-  fs.writeFileSync(relay, `import fs from 'node:fs';
-const a = process.argv;
-if (a.includes('--help')) { console.log('--read-only'); process.exit(0); }
-const cwd = a[a.indexOf('--cd') + 1];
+  fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
+const cwd = process.cwd();
 fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ claude: fs.existsSync(cwd + '/.claude'), mcp: fs.existsSync(cwd + '/.mcp.json'), app: fs.existsSync(cwd + '/app.js'), diff: fs.readFileSync(cwd + '/.debate-review/diff.patch', 'utf8') }));
-fs.writeFileSync(a[a.indexOf('--out-dir') + 1] + '/result.json', JSON.stringify({ status: 'failed' }));
-`);
-  const r = run(['review', '--local', '--repo-dir', repo, '--base', 'HEAD~1', '--main', 'claude', '--debate', 'claude'], { env: { DELEGATE_SKILLS_DIR: skills } });
+process.exit(1);
+`, { mode: 0o755 });
+  const r = run(['review', '--local', '--repo-dir', repo, '--base', 'HEAD~1', '--main', 'claude', '--debate', 'claude'], { env: { PATH: `${binDir}:/usr/bin:/bin` } });
   assert.equal(r.status, 1, r.stderr);
   const saw = JSON.parse(fs.readFileSync(record, 'utf8'));
   assert.deepEqual({ claude: saw.claude, mcp: saw.mcp, app: saw.app }, { claude: false, mcp: false, app: true });
@@ -449,22 +434,16 @@ test('stale-lock reclaim removes only the inspected lock and yields to a reclaim
 });
 
 test('dispatch never accepts a result.json left by an earlier run on the same head', async () => {
-  const skills = path.join(SCRATCH, 'early-exit-skills');
-  const relay = path.join(skills, 'codex-delegate', 'scripts', 'relay.mjs');
-  fs.mkdirSync(path.dirname(relay), { recursive: true });
-  fs.writeFileSync(relay, "if (process.argv.includes('--help')) { console.log('--read-only'); process.exit(0); }\nprocess.stderr.write('relay: bad --timeout\\n'); process.exit(2);\n");
   const outDir = fs.mkdtempSync(path.join(SCRATCH, 'rerun-'));
   fs.mkdirSync(path.join(outDir, 'main'));
   fs.writeFileSync(path.join(outDir, 'main', 'result.json'), JSON.stringify({ status: 'completed', finalMessage: 'stale findings' }));
-  const { dispatch } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
-  process.env.DELEGATE_SKILLS_DIR = skills;
-  try {
-    await assert.rejects(() => dispatch({ role: 'main', who: { implementer: 'codex' }, brief: 'b', cwd: SCRATCH, outDir, timeout: 'x' }), /relay exited 2 without writing result\.json/);
-  } finally { delete process.env.DELEGATE_SKILLS_DIR; }
+  const { dispatch } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
+  await assert.rejects(() => dispatch({ role: 'main', who: { implementer: 'codex' }, brief: 'b', cwd: SCRATCH, outDir, timeout: 'x' }), /--timeout "x" is invalid/);
+  assert.equal(fs.existsSync(path.join(outDir, 'main', 'result.json')), false, 'stale result.json must be cleared before dispatch');
 });
 
 test('an explicit opencode reviewer is refused up front because only a lane supplies its model', async () => {
-  const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
+  const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
   assert.throws(() => resolveRole('main', { explicit: 'opencode', lane: 'review-main', cwd: SCRATCH }), /pass --main-lane <lane> instead of --main opencode/);
   assert.deepEqual(resolveRole('debate', { explicit: 'claude', lane: 'review-debate', cwd: SCRATCH }), { implementer: 'claude', lane: null, dials: {} });
 });
@@ -477,7 +456,7 @@ test('setup hooks refuses an install path the shell would expand inside double q
 });
 
 test('reviewer JSON survives a ``` fence inside a JSON string, and the last parseable block wins', async () => {
-  const { extractJson } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
+  const { extractJson } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
   const doc = { schema: 's', findings: [{ evidence: 'a plan ending with an unmatched ``` or ~~~ fence' }] };
   const message = `notes\n\`\`\`json\n{"old": true}\n\`\`\`\nfinal:\n\`\`\`json\n${JSON.stringify(doc, null, 2)}\n\`\`\`\n`;
   assert.deepEqual(extractJson(message), doc);
@@ -486,30 +465,31 @@ test('reviewer JSON survives a ``` fence inside a JSON string, and the last pars
   assert.deepEqual(extractJson('prefix {"bare": 1} suffix'), { bare: 1 });
 });
 
-test('a lane resolves in the orchestrator and reaches the relay as explicit dials, never as --lane, with project instructions off', async () => {
-  const { resolveRole, dispatch } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
+test('a lane resolves in the orchestrator and reaches the native reviewer as explicit dials, never as --lane, with project instructions off', async () => {
+  const { resolveRole, dispatch } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
   const who = resolveRole('main', { lane: 'review-main', cwd: SCRATCH });
   assert.deepEqual(who, { implementer: 'codex', lane: 'review-main', dials: { model: 'model-a', effort: 'medium' } });
-  const skills = path.join(SCRATCH, 'argv-skills');
+  const binDir = fs.mkdtempSync(path.join(SCRATCH, 'argv-bin-'));
   const record = path.join(SCRATCH, 'relay-argv.json');
-  const relay = path.join(skills, 'codex-delegate', 'scripts', 'relay.mjs');
-  fs.mkdirSync(path.dirname(relay), { recursive: true });
-  fs.writeFileSync(relay, `import fs from 'node:fs';
-const a = process.argv;
-if (a.includes('--help')) { console.log('--read-only'); process.exit(0); }
-fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(a.slice(2)));
+  fs.writeFileSync(path.join(binDir, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+if (a[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(a));
 fs.writeFileSync(${JSON.stringify(record + '.env')}, JSON.stringify({ claude: process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, opencode: process.env.OPENCODE_DISABLE_PROJECT_CONFIG, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
-fs.writeFileSync(a[a.indexOf('--out-dir') + 1] + '/result.json', JSON.stringify({ status: 'completed', finalMessage: '{}' }));
-`);
-  process.env.DELEGATE_SKILLS_DIR = skills;
+fs.writeFileSync(a[a.indexOf('-o') + 1], '{}');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
+`, { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}:/usr/bin:/bin`;
   try {
     await dispatch({ role: 'main', who, brief: 'b', cwd: SCRATCH, outDir: fs.mkdtempSync(path.join(SCRATCH, 'argv-')), timeout: '1m' });
-  } finally { delete process.env.DELEGATE_SKILLS_DIR; }
+  } finally { process.env.PATH = savedPath; }
   const argv = JSON.parse(fs.readFileSync(record, 'utf8'));
   assert.equal(argv.includes('--lane'), false);
-  assert.equal(argv.includes('--no-project-doc'), true);
-  assert.deepEqual(argv.slice(argv.indexOf('--model'), argv.indexOf('--model') + 2), ['--model', 'model-a']);
-  assert.deepEqual(argv.slice(argv.indexOf('--effort'), argv.indexOf('--effort') + 2), ['--effort', 'medium']);
+  assert.equal(argv.includes('project_doc_max_bytes=0'), true);
+  assert.deepEqual(argv.slice(argv.indexOf('-m'), argv.indexOf('-m') + 2), ['-m', 'model-a']);
+  assert.equal(argv.includes('model_reasoning_effort=medium'), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(record + '.env', 'utf8')), { claude: '1', opencode: '1', advisorDisabled: '1' });
 });
 
@@ -520,7 +500,7 @@ test('a plan with an unclosed code fence is refused instead of hiding its review
 });
 
 test('project-local .delegate or .cross-debate config files are ignored; only global config applies', async () => {
-  const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
+  const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
   const repo = enrolledRepo('project-lane');
   for (const dir of ['.delegate', '.cross-debate']) {
     const file = path.join(repo, dir, 'config.json');
@@ -641,7 +621,7 @@ test('setup refuses without a terminal and writes nothing; a missing lane points
   assert.notEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /interactive terminal/);
   assert.equal(fs.existsSync(xdg), false);
-  const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'dispatch.mjs'));
+  const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
   const saved = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = path.join(SCRATCH, 'init-empty-xdg');
   try {
