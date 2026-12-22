@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
 
-const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'cross-debate', 'scripts');
+const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'cross-agent-review', 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
 const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-native-')));
 const XDG = path.join(SCRATCH, 'xdg');
@@ -282,7 +282,7 @@ test('submit refuses reused, unknown and expired requests, other identities, mal
   refused(submit(second), /not pending/, good);
   const doc = waitDoc('plan', runId);
   assert.equal(doc.nativeRequests, undefined);
-  assert.notEqual(doc.status, 'reviewing', JSON.stringify(doc));
+  assert.equal(doc.status, 'failed', JSON.stringify(doc));
 });
 
 test('an authorised substitute is accepted, recorded and warned about', () => {
@@ -420,9 +420,9 @@ function pendingRequest(runId, extra = {}) {
   const id = `native-${common.sha256(`${runId}-${requests++}`).slice(0, 32)}`, file = path.join(HOME, 'native', `${id}.json`);
   common.writeJson(file, {
     schema: 'debate.native-request.v1', id, runId, kind: 'plan', round: 1, attempt: 1, role: 'primary', seat: 'opencode', sessionId: 'owner', provider: 'claude', model: null, effort: null,
-    cwd: SCRATCH, checkout: SCRATCH, task: `Cross-debate review request ${id}.`, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), pid: process.pid, handedOutAt: null, reviewer: null, answer: null, ...extra,
+    cwd: SCRATCH, checkout: SCRATCH, task: `Cross-Agent Review request ${id}.`, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), pid: process.pid, handedOutAt: null, reviewer: null, answer: null, ...extra,
   });
-  return { id, text: `Cross-debate review request ${id}. You are a read-only reviewer.`, close: () => fs.rmSync(file) };
+  return { id, text: `Cross-Agent Review request ${id}. You are a read-only reviewer.`, close: () => fs.rmSync(file) };
 }
 const hook = (agent, event, payload, env = {}) => handleHook(agent, event, payload, { home: HOME, env });
 /** One session per host: prompt in plan mode, prompt outside it, present a finished plan, and commit. */
@@ -490,7 +490,7 @@ test('a damaged file among the requests turns no gate off', () => {
   const files = ['answer.json', `native-${'a'.repeat(32)}.json`].map(name => path.join(dir, name));
   for (const file of files) fs.writeFileSync(file, 'My review: {');
   try {
-    assert.match(JSON.stringify(session.planPrompt(`Cross-debate review request native-${'a'.repeat(32)}.`).output), /debate-plan/);
+    assert.match(JSON.stringify(session.planPrompt(`Cross-Agent Review request native-${'a'.repeat(32)}.`).output), /debate-plan/);
     assert.match(JSON.stringify(session.finishPlan().output), /debate-plan/);
   } finally { for (const file of files) fs.rmSync(file); }
 });

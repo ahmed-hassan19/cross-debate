@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SKILL = path.resolve(HERE, '..', 'skills', 'cross-debate');
+const SKILL = path.resolve(HERE, '..', 'skills', 'cross-agent-review');
 const SCRIPTS = path.join(SKILL, 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
 const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-hosts-')));
@@ -23,8 +23,8 @@ process.env.DEBATE_HOME = HOME;
 process.env.XDG_CONFIG_HOME = XDG;
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_SYSTEM = '/dev/null';
-fs.mkdirSync(path.join(XDG, 'cross-debate'), { recursive: true });
-fs.copyFileSync(path.join(HERE, 'fixtures', 'lane-config.json'), path.join(XDG, 'cross-debate', 'config.json'));
+fs.mkdirSync(path.join(XDG, 'cross-agent-review'), { recursive: true });
+fs.copyFileSync(path.join(HERE, 'fixtures', 'lane-config.json'), path.join(XDG, 'cross-agent-review', 'config.json'));
 fs.mkdirSync(BIN, { recursive: true });
 for (const tool of ['git', 'sh', 'env']) {
   const r = spawnSync('which', [tool], { encoding: 'utf8' });
@@ -229,8 +229,8 @@ async function opencode2Sessions(name, sessions) {
 test('the OpenCode 2.x plugin passes the prompt text on, so a reviewer another agent started is recognised', async () => {
   const oc = await opencode2Sessions('plugin-v2-reviewer', { ses_rev: { directory: enrolledRepo('oc-reviewer'), agent: 'plan' } });
   const id = `native-${'a'.repeat(32)}`, file = path.join(HOME, 'native', `${id}.json`);
-  common.writeJson(file, { schema: 'debate.native-request.v1', id, runId: 'r', seat: 'claude', sessionId: 'owner', task: `Cross-debate review request ${id}.`, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), pid: process.pid });
-  await oc.prompt('ses_rev', `Cross-debate review request ${id}.`);
+  common.writeJson(file, { schema: 'debate.native-request.v1', id, runId: 'r', seat: 'claude', sessionId: 'owner', task: `Cross-Agent Review request ${id}.`, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), pid: process.pid });
+  await oc.prompt('ses_rev', `Cross-Agent Review request ${id}.`);
   assert.equal(await oc.reminder('ses_rev'), '');
   fs.rmSync(file);
   await oc.prompt('ses_rev', 'plan something');
@@ -416,10 +416,10 @@ test('Antigravity hooks merge as one named entry beside the user\'s own', () => 
   const mine = { lint: { Stop: [{ type: 'command', command: 'lint' }] } };
   const merged = setup.mergeHooks('agy', mine, entries);
   assert.deepEqual(merged.lint, mine.lint);
-  assert.deepEqual(Object.keys(merged), ['lint', 'cross-debate']);
-  assert.deepEqual(Object.keys(merged['cross-debate']), ['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop']);
-  assert.equal(merged['cross-debate'].PreToolUse[0].matcher, 'run_command');
-  assert.match(merged['cross-debate'].Stop[0].command, /hook agy Stop$/);
+  assert.deepEqual(Object.keys(merged), ['lint', 'cross-agent-review']);
+  assert.deepEqual(Object.keys(merged['cross-agent-review']), ['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop']);
+  assert.equal(merged['cross-agent-review'].PreToolUse[0].matcher, 'run_command');
+  assert.match(merged['cross-agent-review'].Stop[0].command, /hook agy Stop$/);
   assert.deepEqual(setup.mergeHooks('agy', merged, entries), merged, 'idempotent');
 });
 
@@ -436,7 +436,7 @@ test('unmapped events pass through for every host, and an unknown agent is a usa
 });
 
 test('mergeHooks is idempotent, keeps unrelated hooks, and replaces earlier debate entries for that agent only', () => {
-  const cli = '/opt/skills/cross-debate/scripts/debate.mjs';
+  const cli = '/opt/skills/cross-agent-review/scripts/debate.mjs';
   const existing = {
     permissions: { allow: ['Bash(ls:*)'] },
     hooks: {
@@ -466,7 +466,7 @@ test('native reviewers run with zero external delegate-skills dependency and doc
 });
 
 test('plan-main-<seat> wins by presence and then resolves strictly; a broken seat lane is never masked by plan-main', () => {
-  const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
+  const fleetFile = path.join(XDG, 'cross-agent-review', 'config.json');
   const original = fs.readFileSync(fleetFile, 'utf8');
   try {
     assert.deepEqual(plan.planLanes('claude', SCRATCH), ['plan-main-claude', 'plan-debate']);
@@ -490,18 +490,18 @@ test('setup reviewers proposes defaults, pairs two CLIs, and refuses an opencode
   const r = run(['setup', 'reviewers'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'opencode']) } });
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stdout, /--opencode-model/);
-  assert.equal(fs.existsSync(path.join(xdg, 'cross-debate', 'config.json')), false);
+  assert.equal(fs.existsSync(path.join(xdg, 'cross-agent-review', 'config.json')), false);
   const ok = run(['setup', 'reviewers'], { env: { XDG_CONFIG_HOME: xdg, PATH: binWith(['claude', 'codex']) } });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(ok.stdout, /dry run/);
-  assert.equal(fs.existsSync(path.join(xdg, 'cross-debate', 'config.json')), false);
+  assert.equal(fs.existsSync(path.join(xdg, 'cross-agent-review', 'config.json')), false);
 });
 
 test('setup hooks prints entries through the invoked symlink path, and --write refuses without a terminal', () => {
   const catalog = path.join(SCRATCH, 'catalog');
   fs.mkdirSync(catalog, { recursive: true });
-  fs.symlinkSync(SKILL, path.join(catalog, 'cross-debate'));
-  const linked = path.join(catalog, 'cross-debate', 'scripts', 'debate.mjs');
+  fs.symlinkSync(SKILL, path.join(catalog, 'cross-agent-review'));
+  const linked = path.join(catalog, 'cross-agent-review', 'scripts', 'debate.mjs');
   const claudeDir = path.join(SCRATCH, 'claude-config');
   const r = run(['setup', 'hooks', '--agent', 'claude'], { cli: linked, env: { CLAUDE_CONFIG_DIR: claudeDir } });
   assert.equal(r.status, 0, r.stderr);
@@ -761,13 +761,13 @@ test('a plan with an unclosed code fence is refused instead of hiding its review
   assert.equal(common.splitPlan('# Plan\n\n~~~\ncode\n~~~\n').error, null);
 });
 
-test('project-local .delegate or .cross-debate config files are ignored; only global config applies', async () => {
+test('project-local .delegate or .cross-agent-review config files are ignored; only global config applies', async () => {
   const { resolveRole } = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'index.mjs'));
   const repo = enrolledRepo('project-lane');
-  for (const dir of ['.delegate', '.cross-debate']) {
+  for (const dir of ['.delegate', '.cross-agent-review']) {
     const file = path.join(repo, dir, 'config.json');
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude', model: 'repo-picked' } }));
+    fs.writeFileSync(file, JSON.stringify({ version: 'cross-agent-review.config.v1', lead: { cli: 'claude', model: 'repo-picked' } }));
   }
   assert.deepEqual(resolveRole('main', { lane: 'review-main', cwd: repo }), { implementer: 'codex', lane: 'review-main', dials: { model: 'model-a', effort: 'medium' } });
 });
@@ -848,7 +848,7 @@ test('setup wizard writes native config.json on confirm and writes nothing on ca
   const saved = { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
   const scratch = fs.mkdtempSync(path.join(SCRATCH, 'setup-'));
   const xdg = path.join(scratch, 'xdg');
-  const file = path.join(xdg, 'cross-debate', 'config.json');
+  const file = path.join(xdg, 'cross-agent-review', 'config.json');
   process.env.HOME = path.join(scratch, 'home');
   fs.mkdirSync(process.env.HOME, { recursive: true });
   process.env.XDG_CONFIG_HOME = xdg;
@@ -869,7 +869,7 @@ test('setup wizard writes native config.json on confirm and writes nothing on ca
     };
     await setup.runSetup(acceptUi);
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.equal(doc.version, 'cross-debate.config.v1');
+    assert.equal(doc.version, 'cross-agent-review.config.v1');
     assert.deepEqual(doc.lead, { cli: 'claude' });
     assert.deepEqual(doc.challenger, { cli: 'codex' });
   } finally {

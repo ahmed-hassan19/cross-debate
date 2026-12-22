@@ -28,7 +28,7 @@ or generated archives.
 
 ## Reporting a problem
 
-[Open an issue](https://github.com/ahmed-hassan19/cross-debate/issues) with your install command and version,
+[Open an issue](https://github.com/ahmed-hassan19/cross-agent-review/issues) with your install command and version,
 OS, `node --version`, host, reviewer CLIs, expected result, and the smallest reproduction. Include relevant
 `setup doctor` output. Remove tokens, private repository URLs, personal paths, and source code you cannot share.
 For a workflow problem, include the failed stage and error class; a full session transcript is rarely needed.
@@ -45,10 +45,14 @@ For a workflow problem, include the failed stage and error class; a full session
 5. After committing the reviewed release candidate, run `npm whoami`, create the archive with `npm pack`, and
    publish it with `npm publish <archive.tgz> --access public`. npm authentication and any required 2FA belong
    to the maintainer.
-6. Verify the registry version and run `npx cross-debate@<version> --help` from outside the checkout. Create a
+6. Verify the registry version and run `npx cross-agent-review@<version> --help` from outside the checkout. Create a
    matching version tag and GitHub release with the changes and known limitations. Never move a published tag
    or reuse a published version. Switch the README and installer hints to the shorter npm registry command
    only after registry verification.
+
+`compat/cross-debate` is the package's old npm name, which passes commands on. Publish it again only when its
+dependency range must change, which means at each new major version. Give it that release's version, which the range starts
+from. In between, people who still run the old name keep the version `npx` cached, and its notice tells them so.
 
 Keep publication separate from ordinary test and pull-request workflows. A failed publication is not a release.
 

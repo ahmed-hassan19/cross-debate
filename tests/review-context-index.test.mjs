@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = path.join(ROOT, 'skills', 'cross-debate', 'scripts', 'debate.mjs');
+const CLI = path.join(ROOT, 'skills', 'cross-agent-review', 'scripts', 'debate.mjs');
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -31,11 +31,11 @@ function commitAll(dir, msg) {
 }
 
 test('reviewContextIndexEnabled defaults on, validates config.json options, honors env override, and is preserved by setup.mjs', async () => {
-  const { readSettings, reviewContextIndexEnabled } = await import('../skills/cross-debate/scripts/lib/common.mjs');
-  const { applyReviewerPairs } = await import('../skills/cross-debate/scripts/setup.mjs');
+  const { readSettings, reviewContextIndexEnabled } = await import('../skills/cross-agent-review/scripts/lib/common.mjs');
+  const { applyReviewerPairs } = await import('../skills/cross-agent-review/scripts/setup.mjs');
   const dir = makeTmp('debate-ctx-settings-');
   const xdg = path.join(dir, 'xdg');
-  const cfgFile = path.join(xdg, 'cross-debate', 'config.json');
+  const cfgFile = path.join(xdg, 'cross-agent-review', 'config.json');
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const writeCfg = (doc) => { fs.mkdirSync(path.dirname(cfgFile), { recursive: true }); fs.writeFileSync(cfgFile, JSON.stringify(doc)); };
   try {
@@ -48,16 +48,16 @@ test('reviewContextIndexEnabled defaults on, validates config.json options, hono
     assert.equal(reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: 'true' }), true);
     assert.throws(() => reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: 'yes' }), /DEBATE_REVIEW_CONTEXT_INDEX/);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { reviewContextIndex: false } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { reviewContextIndex: false } });
     assert.equal(readSettings().reviewContextIndex, false);
     assert.equal(reviewContextIndexEnabled(dir, {}), false);
     assert.equal(reviewContextIndexEnabled(dir, { DEBATE_REVIEW_CONTEXT_INDEX: '1' }), true);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { reviewContextIndex: 'yes' } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { reviewContextIndex: 'yes' } });
     assert.throws(() => readSettings(), /options\.reviewContextIndex must be a boolean/);
 
     const updated = applyReviewerPairs(
-      { version: 'cross-debate.config.v1', options: { reviewContextIndex: false } },
+      { version: 'cross-agent-review.config.v1', options: { reviewContextIndex: false } },
       { planPair: [{ cli: 'claude' }, { cli: 'codex' }], codePair: [{ cli: 'claude' }, { cli: 'codex' }], custom: true },
     );
     assert.equal(updated.options.reviewContextIndex, false);
@@ -68,7 +68,7 @@ test('reviewContextIndexEnabled defaults on, validates config.json options, hono
 });
 
 test('extractSymbols and findTouchedSymbols handle JS/TS, Python, Go, and hunk-header fallback accurately', async () => {
-  const { extractSymbols, findTouchedSymbols } = await import('../skills/cross-debate/scripts/lib/context-index.mjs');
+  const { extractSymbols, findTouchedSymbols } = await import('../skills/cross-agent-review/scripts/lib/context-index.mjs');
 
   const jsCode = [
     'export function computeScore(items) {',
@@ -264,8 +264,8 @@ test('extractSymbols and findTouchedSymbols handle JS/TS, Python, Go, and hunk-h
 });
 
 test('buildContextIndex indexes changed symbols, bounded direct callers, and matching tests without code bodies or quarantined files', async () => {
-  const { buildContextIndex } = await import('../skills/cross-debate/scripts/lib/context-index.mjs');
-  const { quarantineInstructions } = await import('../skills/cross-debate/scripts/review.mjs');
+  const { buildContextIndex } = await import('../skills/cross-agent-review/scripts/lib/context-index.mjs');
+  const { quarantineInstructions } = await import('../skills/cross-agent-review/scripts/review.mjs');
   const dir = makeTmp('debate-ctx-idx-');
   try {
     const repo = path.join(dir, 'repo');
@@ -355,7 +355,7 @@ test('buildContextIndex indexes changed symbols, bounded direct callers, and mat
 });
 
 test('buildBrief accepts optional CONTEXT_INDEX across main, debate, and final while keeping omitted briefs unchanged', async () => {
-  const { buildBrief } = await import('../skills/cross-debate/scripts/lib/briefs.mjs');
+  const { buildBrief } = await import('../skills/cross-agent-review/scripts/lib/briefs.mjs');
   const base = {
     BASE: 'base-sha', HEAD: 'head-sha', PR_TITLE: 't', PR_BODY: 'b', SPEC: 'none',
     STANDARDS: 'none', FINDINGS_JSON: '{"findings":[]}', DEBATE_JSON: '{"verdicts":[],"new_findings":[]}',
@@ -390,9 +390,9 @@ test('E2E: review --local creates and shares .debate-review/context-index.txt ac
     const captureFile = path.join(dir, 'captures.jsonl');
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(homeDir, { recursive: true });
-    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
-      version: 'cross-debate.config.v1',
+    fs.mkdirSync(path.join(xdgDir, 'cross-agent-review'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-agent-review', 'config.json'), JSON.stringify({
+      version: 'cross-agent-review.config.v1',
       lead: { cli: 'codex', model: 'stub-codex' },
       challenger: { cli: 'codex', model: 'stub-codex' },
     }));
@@ -502,7 +502,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100,
 });
 
 test('inlineOpencodeEnabled defaults off, honors 0/false/1/true, and skips OpenCode inlining while keeping Codex inlining and disk context-index', async () => {
-  const { inlineOpencodeEnabled } = await import('../skills/cross-debate/scripts/review.mjs');
+  const { inlineOpencodeEnabled } = await import('../skills/cross-agent-review/scripts/review.mjs');
   assert.equal(inlineOpencodeEnabled({}), false);
   assert.equal(inlineOpencodeEnabled({ DEBATE_INLINE_OPENCODE: '' }), false);
   assert.equal(inlineOpencodeEnabled({ DEBATE_INLINE_OPENCODE: '1' }), true);
@@ -527,9 +527,9 @@ test('inlineOpencodeEnabled defaults off, honors 0/false/1/true, and skips OpenC
     const captureFile = path.join(dir, 'oc-captures.jsonl');
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(homeDir, { recursive: true });
-    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
-      version: 'cross-debate.config.v1',
+    fs.mkdirSync(path.join(xdgDir, 'cross-agent-review'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-agent-review', 'config.json'), JSON.stringify({
+      version: 'cross-agent-review.config.v1',
       lead: { cli: 'codex', model: 'stub-codex' },
       challenger: { cli: 'opencode', model: 'stub/model' },
     }));
@@ -594,7 +594,7 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_1', part: { to
 });
 
 test('parseDiffHunks ignores in-hunk ---/+++ lines, decodes C-quoted paths, strips secret hunk headers, and prioritizes real callers over strings/refs', async () => {
-  const { parseDiffHunks, buildContextIndex } = await import('../skills/cross-debate/scripts/lib/context-index.mjs');
+  const { parseDiffHunks, buildContextIndex } = await import('../skills/cross-agent-review/scripts/lib/context-index.mjs');
 
   const headerVar = ['api', 'key'].join('_');
   const headerVal = ['never', 'leak', 'this', 'value'].join('-');
@@ -697,9 +697,9 @@ test('E2E failover: brief inlining follows the active fallback implementer in bo
     const homeDir = path.join(dir, 'debate-home');
     const xdgDir = path.join(dir, 'xdg');
     fs.mkdirSync(homeDir, { recursive: true });
-    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
-      version: 'cross-debate.config.v1',
+    fs.mkdirSync(path.join(xdgDir, 'cross-agent-review'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-agent-review', 'config.json'), JSON.stringify({
+      version: 'cross-agent-review.config.v1',
       lead: { cli: 'codex', model: 'm-cx-primary', fallbacks: ['fallback-oc'] },
       challenger: { cli: 'opencode', model: 'p/m-oc-primary', fallbacks: ['fallback-cx'] },
       lanes: {
@@ -784,7 +784,7 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-1', part: { to
 });
 
 test('buildContextIndex marks diff unavailable on git failure, parses newline filenames cleanly without root misattribution, and honors precollected trackedFiles', async () => {
-  const { buildContextIndex } = await import('../skills/cross-debate/scripts/lib/context-index.mjs');
+  const { buildContextIndex } = await import('../skills/cross-agent-review/scripts/lib/context-index.mjs');
   const dir = makeTmp('debate-ctx-r2-');
   try {
     const repo = path.join(dir, 'repo');

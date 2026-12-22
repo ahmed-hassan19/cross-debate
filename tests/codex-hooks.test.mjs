@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { codexHookStatus, trustCodexHooks } from '../skills/cross-debate/scripts/lib/codex-hooks.mjs';
+import { codexHookStatus, trustCodexHooks } from '../skills/cross-agent-review/scripts/lib/codex-hooks.mjs';
 
 const EVENTS = ['PreToolUse', 'SessionStart', 'UserPromptSubmit', 'Stop'];
-const command = event => `node "/home/.codex/skills/cross-debate/scripts/debate.mjs" hook codex ${event}`;
+const command = event => `node "/home/.codex/skills/cross-agent-review/scripts/debate.mjs" hook codex ${event}`;
 const commands = EVENTS.map(command);
 const hook = (event, trustStatus = 'untrusted', extra = {}) =>
   ({ key: `/home/.codex/hooks.json:${event}:0:0`, command: command(event), source: 'user', currentHash: `sha256:${event}`, trustStatus, ...extra });
@@ -95,7 +95,7 @@ test('status is read-only and reports every event missing for an empty list', as
 });
 
 test('decodes a multibyte character split across stdout chunks', async () => {
-  const unicode = event => `node "/home/José/.codex/skills/cross-debate/scripts/debate.mjs" hook codex ${event}`;
+  const unicode = event => `node "/home/José/.codex/skills/cross-agent-review/scripts/debate.mjs" hook codex ${event}`;
   const child = new EventEmitter();
   child.stdout = new PassThrough();
   child.stdin = { write: line => {

@@ -6,7 +6,7 @@ Keep the candidate local throughout review; do not bypass project checks or use 
 Commands use your seat (`claude`, `codex`, `opencode`, `cursor`, `agy` or `other`) and a stable session ID.
 Prefer the native hook-provided ID. Manual workflow tokens on any seat require an explicit originating-session
 binding to the native ID before guarded commits, as described in [operations](operations.md#session-identities).
-`<cross-debate-dir>` and the scope rules are defined in the skill's SKILL.md. Outside automatic scope, invoke only on
+`<cross-agent-review-dir>` and the scope rules are defined in the skill's SKILL.md. Outside automatic scope, invoke only on
 explicit request; approval requirements still apply even though automatic review and permit guards are inactive.
 The `review` subcommand ([review](review.md)) is the backend; explicit review requests work outside automatic scope.
 For scope, dirty artifacts, recovery, or hook verification, read [operations](operations.md).
@@ -23,7 +23,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    signatures, exceptions, and side effects stay identical; leave spec changes unapplied or ask.
    Inspect inherited changes before staging; do not silently absorb unrelated work.
    To end a turn at an unfinished checkpoint or a necessary question while your candidate is unfinished:
-   node "<cross-debate-dir>/scripts/debate.mjs" code defer --seat "<seat>" --session "<session>" --cwd "<cwd>" --reason "<why unfinished>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code defer --seat "<seat>" --session "<session>" --cwd "<cwd>" --reason "<why unfinished>"
    Without an unfinished candidate Stop does not block, and `defer` is refused.
    A deferral cannot accompany a completion claim and never permits a push.
    This is honor-based: the hook consumes a deferral on the next Stop without interpreting completion intent.
@@ -34,20 +34,20 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    git reset --soft "<before-change-sha>"   then   git commit -m "<type>: <description>"
    Then use begin --adopt below; adoption accepts a root commit or one commit with the base as its sole parent.
    Otherwise start a fresh candidate before committing:
-   node "<cross-debate-dir>/scripts/debate.mjs" code begin --seat "<seat>" --session "<session>" --cwd "<cwd>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code begin --seat "<seat>" --session "<session>" --cwd "<cwd>"
    Default base is current HEAD, so commits made before begin are not reviewed. Retain the returned runId.
    In the repository cwd, run these as separate shell tool calls:
    git add -A
    git commit -m "<type>: <description>"
    If the candidate was already committed without begin, adopt only that unpublished HEAD:
-   node "<cross-debate-dir>/scripts/debate.mjs" code begin --seat "<seat>" --session "<session>" --cwd "<cwd>" --adopt --base "<sole-parent-sha>" --reason "<evidence it is unpublished>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code begin --seat "<seat>" --session "<session>" --cwd "<cwd>" --adopt --base "<sole-parent-sha>" --reason "<evidence it is unpublished>"
    For a root commit, omit --base; the workflow reviews it against Git's empty tree.
    Use your observed commit-without-push history or explicit user confirmation as evidence.
    If publication status is unknown, ask the user before adoption; do not infer it from stale remote refs.
    A parent mismatch must be resolved explicitly; do not rewrite earlier commits to make adoption pass.
 
    When using a manual workflow token, bind it once to this same originating session's native hook ID:
-   node "<cross-debate-dir>/scripts/debate.mjs" code bind-session --run "<run>" --seat "<seat>" --session "<workflow-id>" --hook-session "<native-id>" --reason "<basis these are the same originating session>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code bind-session --run "<run>" --seat "<seat>" --session "<workflow-id>" --hook-session "<native-id>" --reason "<basis these are the same originating session>"
    This works on every seat. Native-ID workflows need no binding. If the native ID is unknown (Cursor,
    OpenCode 1.x, or no reminder was sent), the first denied commit supplies it and the exact command. Never bind an unrelated session.
    Binding preserves the original workflow IDs for review/resume and is removed when the candidate closes.
@@ -69,7 +69,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
 
 4. Review the candidate.
    Claude: invoke this Bash command with run_in_background: true:
-   node "<cross-debate-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m
    When the background task completes, take the result from wait --run "<run>" --max-wait 1s --compact: it prints the recorded
    review document as clean JSON (the task output file ends with a host exit-status line, so it is not valid JSON),
    and it also reaps a worker that died without recording a result.
@@ -80,9 +80,9 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    the active review; wait for completion, or reap a dead worker with the one-second wait command and follow the
    recorded recovery state.
    Other hosts (Codex: request review-prefix escalation first) run:
-   node "<cross-debate-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m --detach
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code review --run "<run>" --timeout 30m --detach
    Then observe (inside workspace-write on Codex):
-   node "<cross-debate-dir>/scripts/debate.mjs" code wait --run "<run>" --max-wait 180s --compact
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code wait --run "<run>" --max-wait 180s --compact
    On Codex, recommend approve-for-prefix for git separately: .git writes are not covered by the review approval.
    Without reused approvals, budget 1 review + 2 initial Git approvals + up to 3 amend approvals.
    Re-staging fixes can add further Git approvals; a reusable git prefix covers those Git operations.
@@ -92,7 +92,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Removed and context lines are scanned too: removing a secret already in the base still trips the scan and needs an explicitly approved waiver.
    An unresolvable scan hit or unsupported state must be reported; do not bypass the scanner to send the diff.
    A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
-   If `fallbackLanes`, inline `fallbacks`, or `fallbackByCli` is configured in `~/.config/cross-debate/config.json`, stages fail over
+   If `fallbackLanes`, inline `fallbacks`, or `fallbackByCli` is configured in `~/.config/cross-agent-review/config.json`, stages fail over
    through those global targets only on verified terminal `rate_limited` failures (`fallbackLanes[lane]` takes precedence
    over `fallbackByCli[cli]`, including explicit `[]` opt-out); every round starts at the primary lane,
    and exhausting the chain spends the retry immediately with all reported reset hints.
@@ -130,7 +130,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
      "checks":[{"command":"<project check>","result":"passed"}]
    }
    Use wrapper-returned IDs; validate withdrawn findings instead of automatically discarding them.
-   node "<cross-debate-dir>/scripts/debate.mjs" code verdict --run "<run>" --round <n> --verdicts "<verdict-file>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code verdict --run "<run>" --round <n> --verdicts "<verdict-file>"
    A declared fix requires an actual candidate tree change; finish refuses next=continue.
    Continue iff a correction requires re-review and round < 3; repeat step 4 with the same run.
    Set `no_further_review` to true when the only changes address non-blocking findings and the verdict records
@@ -149,7 +149,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    At round three, amended content is changed_after_review; do not claim it passed.
 
 8. Finish:
-   node "<cross-debate-dir>/scripts/debate.mjs" code finish --run "<run>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code finish --run "<run>"
    Unfixed blockers record blocked and keep the candidate active: while round < 3, amend the fix and code review --run "<run>" again on a changed tree.
    At round 3, exhausted_with_blockers stays frozen; only an explicitly approved waive can close it.
    Every waiver, including a prose typo/comment-only candidate, requires explicit user approval:
@@ -181,7 +181,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
 
 9. Request push approval only when publication is required by the task, using **Blocked on me** as above.
    After explicit approval, and waiver first if required:
-   node "<cross-debate-dir>/scripts/debate.mjs" code approve-push --run "<run>" --remote "<remote>" --ref "refs/heads/<branch>" --reason "user approved: <quote>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code approve-push --run "<run>" --remote "<remote>" --ref "refs/heads/<branch>" --reason "user approved: <quote>"
    Execute only the exact push command returned; it starts with cd '<worktree>' && so it works from any tool
    working directory. Do not add refs, force, tags, or another destination.
    Approval is consumed for that attempt. Failure requires a new explicit retry approval.
@@ -190,7 +190,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    is published this way. Run the approved push first, then call the tool ([operations](operations.md#desktop-apps)).
 
    Deleting a merged PR's branch needs no run, only explicit user approval, one branch per approval:
-   node "<cross-debate-dir>/scripts/debate.mjs" code approve-delete --cwd "<worktree>" --remote "<remote>" --ref "refs/heads/<branch>" --pr "<PR URL>" --reason "user approved: <quote>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" code approve-delete --cwd "<worktree>" --remote "<remote>" --ref "refs/heads/<branch>" --pr "<PR URL>" --reason "user approved: <quote>"
    The PR must be the one merged into the intended upstream. It verifies with gh that the PR is merged from that
    branch of the remote's push repository and that the branch hasn't moved since, and refuses the default branch.
    Execute only the returned command; its --force-with-lease makes Git refuse the delete if the branch moved.

@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SKILL = path.resolve(HERE, '..', 'skills', 'cross-debate');
+const SKILL = path.resolve(HERE, '..', 'skills', 'cross-agent-review');
 const SCRIPTS = path.join(SKILL, 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
 const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-fallback-')));
@@ -19,7 +19,7 @@ const HOME = path.join(SCRATCH, 'debate-home');
 const BIN = path.join(SCRATCH, 'bin');
 
 fs.mkdirSync(USER_HOME, { recursive: true });
-fs.mkdirSync(path.join(XDG, 'cross-debate'), { recursive: true });
+fs.mkdirSync(path.join(XDG, 'cross-agent-review'), { recursive: true });
 fs.mkdirSync(BIN, { recursive: true });
 
 for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'DEBATE', 'DEBATE_CHILD']) {
@@ -199,13 +199,13 @@ let currentLanes = {};
 let currentExtra = {};
 
 function writeConfigFile() {
-  const file = path.join(XDG, 'cross-debate', 'config.json');
+  const file = path.join(XDG, 'cross-agent-review', 'config.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lanes = Object.fromEntries(Object.entries(currentLanes).map(([k, v]) => {
     const { implementer, ...rest } = v;
     return [k, { cli: v.cli ?? implementer, ...rest }];
   }));
-  const doc = { version: 'cross-debate.config.v1', lanes, ...currentExtra };
+  const doc = { version: 'cross-agent-review.config.v1', lanes, ...currentExtra };
   fs.writeFileSync(file, JSON.stringify(doc, null, 2));
   return file;
 }
@@ -216,7 +216,7 @@ function writeGlobalLanes(lanes) {
 }
 
 function writeSettings(doc) {
-  const file = path.join(XDG, 'cross-debate', 'config.json');
+  const file = path.join(XDG, 'cross-agent-review', 'config.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (doc === null) {
     currentExtra = {};
@@ -1264,7 +1264,7 @@ test('config validation: fallbackByCli validates CLI keys, max-5 cap, lane names
     assert.throws(() => common.readSettings(HOME), /invalid CLI/, badKey);
   }
   // Raw JSON with "__proto__" key must also fail closed rather than silently matching.
-  writeSettings('{"version":"cross-debate.config.v1","fallbackByCli":{"__proto__":["review-lite"]}}');
+  writeSettings('{"version":"cross-agent-review.config.v1","fallbackByCli":{"__proto__":["review-lite"]}}');
   assert.throws(() => common.readSettings(HOME), /invalid CLI/);
 
   writeSettings({ fallbackByCli: { codex: ['bad lane'] } });
@@ -1337,9 +1337,9 @@ test('fallbackByImplementer precedence, explicit [] opt-out, manual overrides, s
   assert.equal(explicitRole.lane, null);
   assert.deepEqual(explicitRole.fallbacks.map(f => f.lane), ['review-lite']);
 
-  // 8. Direct --main <impl> with no fallback configured succeeds even when global cross-debate config is absent.
+  // 8. Direct --main <impl> with no fallback configured succeeds even when global cross-agent-review config is absent.
   writeSettings({});
-  const globalFile = path.join(XDG, 'cross-debate', 'config.json');
+  const globalFile = path.join(XDG, 'cross-agent-review', 'config.json');
   const savedGlobal = fs.readFileSync(globalFile, 'utf8');
   fs.rmSync(globalFile, { force: true });
   try {

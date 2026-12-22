@@ -8,7 +8,7 @@ import { askCli } from './model-catalog.mjs';
 
 const TIMEOUT_MS = 10_000; // app-server loads plugins before answering
 const ARGS = ['app-server', '--listen', 'stdio://'];
-const INITIALIZE = { id: 1, method: 'initialize', params: { clientInfo: { name: 'cross_debate', title: 'Cross Debate', version: '0.1.0' }, capabilities: {} } };
+const INITIALIZE = { id: 1, method: 'initialize', params: { clientInfo: { name: 'cross_agent_review', title: 'Cross-Agent Review', version: '0.1.0' }, capabilities: {} } };
 const LIST = 2, WRITE = 3, VERIFY = 4;
 
 const eventOf = command => command.trim().split(/\s+/).at(-1);

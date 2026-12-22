@@ -1,0 +1,24 @@
+{
+  "name": "cross-debate",
+  "version": "0.9.1",
+  "description": "Renamed to cross-agent-review. This package passes every command on to it.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ahmed-hassan19/cross-agent-review.git",
+    "directory": "compat/cross-debate"
+  },
+  "bin": {
+    "cross-debate": "cross-debate.mjs"
+  },
+  "files": [
+    "cross-debate.mjs"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "cross-agent-review": "^0.9.1"
+  }
+}

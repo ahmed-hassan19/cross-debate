@@ -16,11 +16,11 @@ review work outside automatic scope; this command does not change repository con
 
 ## Run it
 
-`<cross-debate-dir>` is defined in the skill's SKILL.md.
+`<cross-agent-review-dir>` is defined in the skill's SKILL.md.
 
 ```bash
-node "<cross-debate-dir>/scripts/debate.mjs" review --local [--base <ref>]
-node "<cross-debate-dir>/scripts/debate.mjs" review <pr-url | number> [--dry-run]
+node "<cross-agent-review-dir>/scripts/debate.mjs" review --local [--base <ref>]
+node "<cross-agent-review-dir>/scripts/debate.mjs" review <pr-url | number> [--dry-run]
 ```
 
 - If the user wants a review and there is no PR URL, run `--local` from the repo (or `--repo-dir`). Do not invent a
@@ -49,14 +49,14 @@ node "<cross-debate-dir>/scripts/debate.mjs" review <pr-url | number> [--dry-run
   A PR that edits them is held to the base rules; its edits are reviewed as code.
 - Efficiency findings are advisory and never block. Findings may carry a one-click GitHub `suggestion` when
   both reviewers stand behind the exact fix ([comment format](comment-format.md)).
-- The reviewers are two configured lanes, `review-main` and `review-debate` (from `~/.config/cross-debate/config.json`).
-  If either is missing the command says so; ask the user to run `npx --yes cross-debate` (or `debate.mjs setup`) in their
+- The reviewers are two configured lanes, `review-main` and `review-debate` (from `~/.config/cross-agent-review/config.json`).
+  If either is missing the command says so; ask the user to run `npx --yes cross-agent-review` (or `debate.mjs setup`) in their
   own terminal (`setup reviewers` proposes defaults non-interactively). Different reviewer choices can add model diversity;
   identical choices are supported but provide less diversity. For a one-off, pass
   `--main <cli>` or `--debate <cli>` (OpenCode needs a model, so use `--main-lane`/`--debate-lane`
   with a lane that binds one). Only the four built-in read-only reviewer CLIs (`claude`, `codex`, `opencode`,
   `agy`) are accepted.
-  Optional global fallback chains in `~/.config/cross-debate/config.json` (`fallbackLanes`, inline `fallbacks`, or `fallbackByCli`, see
+  Optional global fallback chains in `~/.config/cross-agent-review/config.json` (`fallbackLanes`, inline `fallbacks`, or `fallbackByCli`, see
   [operations](operations.md#opt-in-rate-limit-fallback-lanes)) fail over only on verified terminal `rate_limited`
   failures (including direct `--main <cli>` / `--debate <cli>` runs); if `main` fails over in stage 1,
   stage 3 (`final`) starts on that winner unless `review-final` is configured. Failed attempts are archived under `<outDir>/<role>.failovers/`, and

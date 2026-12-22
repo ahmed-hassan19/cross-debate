@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readHistory, aggregateHistory, renderMarkdown } from '../scripts/history-report.mjs';
-import { computeStats, statsRowFromRun } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { computeStats, statsRowFromRun } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 
 const finding = (id = 'F1') => ({ id, severity: 'blocking', status: 'agreed', claim: 'PRIVATE_SENTINEL' });
 const verdict = (id = 'F1', decision = 'confirm') => ({ id, verdict: decision, fixed: true });
@@ -148,7 +148,7 @@ test('stats since filters exported rows and kind filters audit totals without ch
     { schema: 'debate.stats.v1', recordType: 'audit', kind: 'code', seat: 'codex', at: '2026-01-01' }];
   assert.equal(computeStats(rows, { kind: 'code', since: 3_600_000 }).audits, 1);
   write(path.join(options.home, 'stats.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
-  const result = spawnSync(process.execPath, ['skills/cross-debate/scripts/debate.mjs', 'stats', '--kind', 'code', '--since', '1h', '--json'],
+  const result = spawnSync(process.execPath, ['skills/cross-agent-review/scripts/debate.mjs', 'stats', '--kind', 'code', '--since', '1h', '--json'],
     { encoding: 'utf8', env: { ...process.env, DEBATE_HOME: options.home } });
   assert.equal(result.status, 0, result.stderr);
   const doc = JSON.parse(result.stdout);

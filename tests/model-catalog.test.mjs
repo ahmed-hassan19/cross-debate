@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { agyEfforts, agyModels, claudeModels, codexModels, modelMenu } from '../skills/cross-debate/scripts/lib/model-catalog.mjs';
+import { agyEfforts, agyModels, claudeModels, codexModels, modelMenu } from '../skills/cross-agent-review/scripts/lib/model-catalog.mjs';
 
 test('model menus put CLI default first, one current choice per family, existing choice next, and custom last', () => {
   const claude = modelMenu('claude', ['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'], 'my-claude');

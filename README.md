@@ -126,7 +126,7 @@ Add `fallbackByCli` for a CLI-wide backup, `fallbackLanes` for a specific lane, 
 This backs up Codex reviewers across plans, commits, and PRs. Lane rules in `fallbackLanes` or inline `fallbacks`
 take priority over `fallbackByCli`. Run `npx --yes cross-debate setup doctor` to validate your config.
 
-[Fallback settings and recovery](skills/cross-debate/references/operations.md)
+[Fallback settings and recovery](skills/cross-agent-review/references/operations.md)
 
 ## Choose which projects get reviews
 
@@ -158,7 +158,7 @@ Check the reviewer choices, project scope and hooks. Verify CLI sign-in separate
 
 ---
 
-[Setup and removal](docs/setup.md) · [Configure reviewers](docs/configuration.md) · [Hook limits and recovery](skills/cross-debate/references/operations.md) · [Contribute](https://github.com/ahmed-hassan19/cross-debate/blob/main/CONTRIBUTING.md) · [MIT](LICENSE)
+[Setup and removal](docs/setup.md) · [Configure reviewers](docs/configuration.md) · [Hook limits and recovery](skills/cross-agent-review/references/operations.md) · [Contribute](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md) · [MIT](LICENSE)
 
 <details>
 <summary>Credits and licenses</summary>
@@ -173,6 +173,6 @@ Check the reviewer choices, project scope and hooks. Verify CLI sign-in separate
 - **Vercel Labs** for the [skills CLI](https://github.com/vercel-labs/skills), which informed the installer flow.
 
 Adapted code, with upstream commit references and license texts, is listed in
-[third-party notices](skills/cross-debate/THIRD_PARTY_NOTICES.md).
+[third-party notices](skills/cross-agent-review/THIRD_PARTY_NOTICES.md).
 
 </details>

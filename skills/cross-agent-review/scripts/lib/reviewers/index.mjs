@@ -1,5 +1,5 @@
 // reviewers/index.mjs — role resolution, read-only dispatch, and rate-limit failover across
-// cross-debate's four native reviewers (claude, codex, opencode, agy).
+// cross-agent-review's four native reviewers (claude, codex, opencode, agy).
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from '../shell.mjs';
@@ -57,7 +57,7 @@ export function resolveRole(role, { explicit, lane, cwd, home = debateHome() }, 
   const entry = config.lanes && config.lanes[lane];
   if (!entry) {
     const explicitHint = role === 'main' || role === 'debate' ? `, or pass --${role} <implementer>` : '';
-    throw new Error(`lane "${lane}" is not configured. Run npx --yes cross-debate (or ${cliCommand('setup')}) in your own terminal${explicitHint}`);
+    throw new Error(`lane "${lane}" is not configured. Run npx --yes cross-agent-review (or ${cliCommand('setup')}) in your own terminal${explicitHint}`);
   }
   return withFallbacks({ implementer: entry.implementer, lane, dials: laneDials(entry) });
 }

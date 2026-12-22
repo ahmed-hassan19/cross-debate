@@ -1,5 +1,5 @@
 // runner.mjs — shared async process engine, read-only tripwire, event scanner, and signal registry
-// for cross-debate's native read-only reviewers (Claude, Codex, OpenCode).
+// for cross-agent-review's native read-only reviewers (Claude, Codex, OpenCode).
 // Node built-ins only (Node 18+, macOS/Linux).
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';

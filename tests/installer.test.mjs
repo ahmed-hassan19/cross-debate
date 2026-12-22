@@ -5,14 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse } from '@rainbowatcher/toml-edit-js';
-import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-debate.mjs';
-import { proposeDefaultConfig } from '../skills/cross-debate/scripts/setup.mjs';
-import { shellQuote, resetOpencodeMajor } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-agent-review.mjs';
+import { proposeDefaultConfig } from '../skills/cross-agent-review/scripts/setup.mjs';
+import { shellQuote, resetOpencodeMajor } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
 const nativeCfg = {
-  version: 'cross-debate.config.v1',
+  version: 'cross-agent-review.config.v1',
   lead: { cli: 'claude' },
   challenger: { cli: 'codex' },
   lanes: { docs: { cli: 'claude', model: 'sonnet' } },
@@ -24,7 +24,7 @@ const json = file => JSON.parse(read(file));
 const plan = (extra = {}) => prepareInstall({ hosts: ['claude', 'codex'], config: nativeCfg, cwd: home, ...extra });
 
 beforeEach(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-debate-installer-')));
+  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-agent-review-installer-')));
   for (const key of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(key)) delete process.env[key];
   Object.assign(process.env, {
     HOME: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
@@ -36,8 +36,8 @@ beforeEach(() => {
     fs.chmodSync(path.join(home, 'bin', cli), 0o755);
   }
   fs.symlinkSync(git, path.join(home, 'bin', 'git'));
-  target = path.join(home, '.agents/skills/cross-debate');
-  config = path.join(home, '.config/cross-debate/config.json');
+  target = path.join(home, '.agents/skills/cross-agent-review');
+  config = path.join(home, '.config/cross-agent-review/config.json');
   settings = path.join(home, '.claude/settings.json'); hooks = path.join(home, '.codex/hooks.json');
   toml = path.join(home, '.codex/config.toml');
 });
@@ -93,7 +93,7 @@ test('install merges settings and comments; repeat installation preserves hooks 
   assert.equal(read(path.join(target, 'VERSION')).trim(), version);
   const installedVersion = spawnSync(process.execPath, [path.join(target, 'scripts/debate.mjs'), '--version'], { encoding: 'utf8' });
   assert.equal(installedVersion.status, 0, installedVersion.stderr);
-  assert.equal(installedVersion.stdout.trim(), `cross-debate ${version}`);
+  assert.equal(installedVersion.stdout.trim(), `cross-agent-review ${version}`);
   assert.equal(json(settings).theme, 'dark');
   assert.deepEqual(json(settings).permissions.deny, ['Read(secret)']);
   assert.ok(json(settings).permissions.allow.includes('Bash(git status)'));
@@ -111,7 +111,7 @@ test('install merges settings and comments; repeat installation preserves hooks 
 });
 
 test('command help works before installation without changing settings or calling reviewers', () => {
-  const entrypoint = path.resolve('bin/cross-debate.mjs');
+  const entrypoint = path.resolve('bin/cross-agent-review.mjs');
   for (const command of ['install', 'plan', 'code', 'review', 'scope', 'stats', 'setup']) {
     for (const flag of ['--help', '-h']) {
       const result = spawnSync(process.execPath, [entrypoint, command, flag], { encoding: 'utf8', timeout: 5000 });
@@ -126,11 +126,11 @@ test('command help works before installation without changing settings or callin
 });
 
 test('version works before installation and distinguishes an older installed skill', () => {
-  const args = [path.resolve('bin/cross-debate.mjs'), '--version'];
+  const args = [path.resolve('bin/cross-agent-review.mjs'), '--version'];
   const fresh = spawnSync(process.execPath, args, { encoding: 'utf8' });
   assert.equal(fresh.status, 0, fresh.stderr);
-  assert.match(fresh.stdout, /^cross-debate \d+\.\d+\.\d+\n$/);
-  write(path.join(target, 'SKILL.md'), 'name: cross-debate');
+  assert.match(fresh.stdout, /^cross-agent-review \d+\.\d+\.\d+\n$/);
+  write(path.join(target, 'SKILL.md'), 'name: cross-agent-review');
   write(path.join(target, 'VERSION'), '0.0.1\n');
   const older = spawnSync(process.execPath, args, { encoding: 'utf8' });
   assert.equal(older.status, 0, older.stderr);
@@ -152,11 +152,11 @@ test('a shared catalog parent stays linked and is installed only once', () => {
   applyInstall(plan()); applyInstall(plan());
   assert.equal(fs.readlinkSync(claudeSkills), shared);
   assert.equal(fs.lstatSync(target).isDirectory(), true);
-  assert.equal(fs.realpathSync(path.join(claudeSkills, 'cross-debate')), target);
+  assert.equal(fs.realpathSync(path.join(claudeSkills, 'cross-agent-review')), target);
 });
 
 test('reviewer settings changed during the wizard are not overwritten', async () => {
-  write(config, JSON.stringify(nativeCfg)); let failure = ''; const changed = JSON.stringify({ version: 'cross-debate.config.v1' });
+  write(config, JSON.stringify(nativeCfg)); let failure = ''; const changed = JSON.stringify({ version: 'cross-agent-review.config.v1' });
   const ui = {
     intro() {}, note() {}, isCancel: () => false, multiselect: async () => ['claude'],
     select: async () => { write(config, changed); return 'default'; },
@@ -246,7 +246,7 @@ test('Antigravity installs as an experimental host without a second skill link, 
   assert.deepEqual(proposeDefaultConfig(['claude', 'agy']).config.challenger, { cli: 'agy' });
   assert.equal(await install(wizard('custom'), home), 0);
   assert.ok(hosts.includes('Antigravity (experimental)'));
-  assert.match(json(path.join(home, '.gemini/config/hooks.json'))['cross-debate'].Stop[0].command, /\.agents\/skills\/cross-debate\/scripts\/debate\.mjs" hook agy Stop$/);
+  assert.match(json(path.join(home, '.gemini/config/hooks.json'))['cross-agent-review'].Stop[0].command, /\.agents\/skills\/cross-agent-review\/scripts\/debate\.mjs" hook agy Stop$/);
   assert.equal(fs.existsSync(path.join(home, '.gemini/config/skills')), false);
   assert.deepEqual(clis.map(option => option.label), ['Claude Code', 'Codex', 'Antigravity']);
   assert.deepEqual(json(config).lead, { cli: 'agy', model: 'gemini-x', effort: 'high' });
@@ -275,7 +275,7 @@ test('custom reviewers validate model input and persist models and reasoning eff
 });
 
 test('custom code reviewers can differ from plan reviewers and preserve existing options', async () => {
-  write(config, JSON.stringify({ version: 'cross-debate.config.v1', options: { reviewContextIndex: false } }));
+  write(config, JSON.stringify({ version: 'cross-agent-review.config.v1', options: { reviewContextIndex: false } }));
   const selections = ['custom', 'codex', 'other', 'claude', 'other', 'separate', 'codex', 'other', 'claude', 'other'];
   const answers = ['plan-codex', 'high', 'plan-claude', 'high', 'code-codex', 'low', 'code-claude', 'medium'];
   const initials = [];
@@ -309,15 +309,15 @@ for (const host of ['claude', 'codex', 'cursor', 'opencode', 'agy']) test(`${hos
   for (const phrase of ['Lead reviewer', 'Challenger', 'deep thinking']) assert.ok(intro.includes(phrase), phrase);
   assert.doesNotMatch(intro, /Reviewer 1/);
   const next = notes.find(note => note.title === 'Next').text;
-  assert.ok(next.includes(`Installed cross-debate ${json(path.resolve('package.json')).version} for `));
+  assert.ok(next.includes(`Installed cross-agent-review ${json(path.resolve('package.json')).version} for `));
   assert.match(next, /Current directory: Git repository; automatic reviews on/);
-  assert.match(next, /First review prompt: Use cross-debate/);
+  assert.match(next, /First review prompt: Use cross-agent-review/);
   assert.match(next, /Restart your agent/);
-  if (host === 'codex') assert.match(next, /In Codex, run \/hooks and trust the cross-debate hooks/, 'the stub codex has no app-server, so trust falls back');
+  if (host === 'codex') assert.match(next, /In Codex, run \/hooks and trust the cross-agent-review hooks/, 'the stub codex has no app-server, so trust falls back');
   if (host === 'cursor') assert.match(next, /Cursor \(experimental\): request reviews explicitly; hooks gate Git only\./);
   else assert.match(next, /enter plan mode and describe your task\. Plan and code reviews run automatically/);
   const hostHome = host === 'opencode' ? path.join(home, '.config/opencode') : path.join(home, host === 'agy' ? '.agents' : `.${host}`);
-  const installed = path.join(hostHome, 'skills/cross-debate/scripts/debate.mjs');
+  const installed = path.join(hostHome, 'skills/cross-agent-review/scripts/debate.mjs');
   assert.ok(next.includes(`node ${shellQuote(installed)} setup doctor --agent ${host}`));
   const result = spawnSync(process.execPath, [installed, 'setup', 'doctor', '--agent', host, '--cwd', home], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
@@ -381,7 +381,7 @@ test('fresh-home Codex install copies config.toml into a new backup root before 
     confirm: async () => true, cancel: message => assert.fail(message),
   };
   assert.equal(await install(ui, home), 0);
-  assert.match(notes['Ready to install'], /Codex: trust the cross-debate hooks added here \(only those\)/);
+  assert.match(notes['Ready to install'], /Codex: trust the cross-agent-review hooks added here \(only those\)/);
   assert.ok(infos.includes('Trusting Codex hooks…'));
   const root = infos.find(message => message.startsWith('Backups: ')).slice('Backups: '.length);
   const backup = path.join(root, 'config.toml.pre-trust');
@@ -411,7 +411,7 @@ test('handoff reports disabled automation and safely quotes a shell-sensitive pr
   assert.match(next, /Automatic reviews are on by default in Git projects; existing opt-outs stay in effect/);
   const optOut = next.split('\n').find(line => line.trim().startsWith('npx ') && line.includes('scope disable --cwd'));
   assert.ok(optOut.endsWith(`--cwd ${shellQuote(repo)}`));
-  const runnable = optOut.trim().replace('npx --yes cross-debate', `node ${shellQuote(path.resolve('bin/cross-debate.mjs'))}`);
+  const runnable = optOut.trim().replace('npx --yes cross-agent-review', `node ${shellQuote(path.resolve('bin/cross-agent-review.mjs'))}`);
   const disabled = spawnSync('/bin/sh', ['-c', runnable], { encoding: 'utf8' });
   assert.equal(disabled.status, 0, disabled.stderr);
   const state = JSON.parse(disabled.stdout);
@@ -437,11 +437,11 @@ test('an apply failure restores original settings and removes newly installed pa
   pending.changes.push({ file: path.join(blocker, 'child'), kind: 'text', value: 'fail', before: '', previous: null });
   assert.throws(() => applyInstall(pending), /ENOTDIR/);
   assert.equal(read(settings), original); assert.equal(read(config), beforeConfig); assert.equal(read(blocker), 'keep');
-  for (const file of [target, hooks, toml, path.join(home, '.claude/skills/cross-debate')]) assert.equal(fs.existsSync(file), false);
+  for (const file of [target, hooks, toml, path.join(home, '.claude/skills/cross-agent-review')]) assert.equal(fs.existsSync(file), false);
 });
 
 test('native prompt UI supports select, multiselect, text validation, confirm, and cancel', async () => {
-  const { createPrompt } = await import('../skills/cross-debate/scripts/lib/prompt.mjs');
+  const { createPrompt } = await import('../skills/cross-agent-review/scripts/lib/prompt.mjs');
   const queue = ['1,2', '2', 'bad value', 'good', 'y', 'q'];
   const ui = createPrompt({ read: () => queue.shift() ?? null, write: () => {}, tty: false });
   assert.deepEqual(await ui.multiselect({ message: 'Hosts', options: [{ value: 'claude', label: 'Claude' }, { value: 'codex', label: 'Codex' }], required: true }), ['claude', 'codex']);
@@ -483,7 +483,7 @@ test('a setup whose reviewers are all started by the agent installs without any 
   };
   assert.equal(await install(ui, home), 1);
   assert.match(cancelled, /Install and sign in to/);
-  write(config, JSON.stringify({ version: 'cross-debate.config.v1', lead, challenger: { ...lead, provider: 'amp', model: 'smart' } }));
+  write(config, JSON.stringify({ version: 'cross-agent-review.config.v1', lead, challenger: { ...lead, provider: 'amp', model: 'smart' } }));
   assert.equal(await install(ui, home), 0);
   assert.match(notes['Ready to install'], /Lead reviewer: +native \/ cursor \/ composer/);
   assert.match(notes['Ready to install'], /GitHub PR reviews will not run: review-main, review-debate/);

@@ -1,9 +1,9 @@
 # Reviewer configuration
 
 Use `npx --yes cross-debate` to change reviewers. Settings live in one global file:
-`~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`).
+`~/.config/cross-agent-review/config.json` (or `$XDG_CONFIG_HOME/cross-agent-review/config.json`).
 
-Cross Debate supports four built-in read-only reviewer CLIs: `claude`, `codex`, `opencode`, and `agy` (Antigravity).
+Cross-Agent Review supports four built-in read-only reviewer CLIs: `claude`, `codex`, `opencode`, and `agy` (Antigravity).
 Your seat is your host coding agent, or `other` for an [agent without its own setup](setup.md#agents-without-their-own-setup).
 Your agent can also [start reviewers itself](#native-reviewers).
 
@@ -34,7 +34,7 @@ Schema validation checks field syntax and types, not whether your signed-in prov
 
 ## Examples
 
-These are complete `cross-debate.config.v1` documents:
+These are complete `cross-agent-review.config.v1` documents:
 
 - [Two CLI reviewers](../examples/two-cli.json), Claude Code and Codex with their default models.
 - [One CLI](../examples/single-cli.json), two separate passes using Codex. Identical choices reduce model diversity.
@@ -42,7 +42,7 @@ These are complete `cross-debate.config.v1` documents:
   with values from your OpenCode configuration before use.
 - [Seat override](../examples/seat-override.json), overrides only Claude Code's primary plan reviewer.
 
-After editing `~/.config/cross-debate/config.json`, validate it with:
+After editing `~/.config/cross-agent-review/config.json`, validate it with:
 
 ```sh
 npx --yes cross-debate setup doctor
@@ -50,7 +50,7 @@ npx --yes cross-debate setup doctor
 
 ## Precedence
 
-Configuration is global-only. Project-local `.delegate/config.json` and `.cross-debate/config.json` files are ignored.
+Configuration is global-only. Project-local `.delegate/config.json` and `.cross-agent-review/config.json` files are ignored.
 
 Inside `config.json`, explicit entries under `lanes` override the lanes expanded from `lead` and `challenger`.
 For each plan pass, `<lane>-<seat>` wins by presence over its shared lane (`plan-main` or `plan-debate`);
@@ -58,15 +58,15 @@ a broken seat override fails preflight instead of falling back to the shared lan
 
 | Setting or path | Purpose |
 |---|---|
-| `~/.config/cross-debate/config.json` | Global reviewer config (`cross-debate.config.v1`), fallbacks, plugins, and options |
+| `~/.config/cross-agent-review/config.json` | Global reviewer config (`cross-agent-review.config.v1`), fallbacks, plugins, and options |
 | `DEBATE_HOME` | Plan/code state, locks, and receipts (default `~/.local/share/debate`) |
 | `DEBATE=off` | Disable hooks for one session |
 | `debate.mjs scope git-gate disable\|enable --cwd <repo>` | Keep automatic reviews while lifting or restoring the commit/push gate for one repository (`debate.gitGate`) |
-| `config.json` `opencodeKeepPlugins` | Absolute paths to `.js`/`.ts` plugins kept when OpenCode 2.x reviewers run isolated ([details](../skills/cross-debate/references/operations.md#opencode-isolation)) |
+| `config.json` `opencodeKeepPlugins` | Absolute paths to `.js`/`.ts` plugins kept when OpenCode 2.x reviewers run isolated ([details](../skills/cross-agent-review/references/operations.md#opencode-isolation)) |
 | `config.json` `options.reviewContextIndex` (`DEBATE_REVIEW_CONTEXT_INDEX`) | Precompute `.debate-review/context-index.txt` (touched symbols, bounded direct callers, and matching tests) for code reviews (`true` by default; set `false` or `DEBATE_REVIEW_CONTEXT_INDEX=0` to disable) |
 | `config.json` `options.planSessionReuse` (`DEBATE_PLAN_SESSION_REUSE`) | Reuse each plan reviewer's prior CLI session across rounds (`true` by default; set `false` or `DEBATE_PLAN_SESSION_REUSE=0` to start fresh every round) |
 | `config.json` `options.incrementalCodeReview` (`DEBATE_INCREMENTAL_CODE_REVIEW`) | Review small non-contract Round 2+ code amendments incrementally with `.debate-review/round-delta.patch` (`true` by default; set `false` or `DEBATE_INCREMENTAL_CODE_REVIEW=0` to disable) |
-| `config.json` `options.webLookup` (`DEBATE_WEB_LOOKUP`) | Let reviewers check outside facts online ([what each may do](../skills/cross-debate/references/operations.md#web-lookup); `true` by default; set `false` or `DEBATE_WEB_LOOKUP=0` to disable) |
+| `config.json` `options.webLookup` (`DEBATE_WEB_LOOKUP`) | Let reviewers check outside facts online ([what each may do](../skills/cross-agent-review/references/operations.md#web-lookup); `true` by default; set `false` or `DEBATE_WEB_LOOKUP=0` to disable) |
 | `config.json` `options.nativeReviewers` | Inside T3 Code and Orca, let your agent start the reviewers itself ([native reviewers](#native-reviewers); `false` by default) |
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
 | `~/.cache/debate-review/` | Standalone PR and local review artifacts |
@@ -76,8 +76,8 @@ automatic gates denied or blocked an action, grouped by plan or code, hook event
 
 ## Native reviewers
 
-Normally cross-debate runs reviewer CLIs in the background. In native mode your agent starts them instead, as threads in
-T3 Code, workers in Orca or its own subagents, so you can watch them work. Cross-debate still writes the briefs, scans
+Normally cross-agent-review runs reviewer CLIs in the background. In native mode your agent starts them instead, as threads in
+T3 Code, workers in Orca or its own subagents, so you can watch them work. Cross-Agent Review still writes the briefs, scans
 for secrets, validates the answers and issues the receipt.
 
 There are two ways to turn it on:
@@ -93,7 +93,7 @@ There are two ways to turn it on:
 Native reviewers are less strict than background ones:
 
 - They load your own settings and instructions, and have the permissions your app gives them. In Orca that can be full access.
-  Cross-debate checks afterwards whether your checkout has changed files, a new commit or another branch, and discards the
+  Cross-Agent Review checks afterwards whether your checkout has changed files, a new commit or another branch, and discards the
   review if so, but can't prevent it. Your own edits and commits during the review count too.
 - Your agent passes the answer on, so nothing proves which model wrote it. The receipt and the push request say so.
 - GitHub PR reviews never use them. Give a native lane a fallback such as `"fallbacks": [{ "cli": "codex" }]` if you
@@ -119,4 +119,4 @@ Add `review-final` under `lanes` to use a separate adjudicator for stage 3 of co
 reuses the stage 1 `review-main` reviewer (or whichever fallback won stage 1).
 
 Claude's native permission allowlist matches literal paths; `setup hooks --agent claude` prints entries for both
-the invoked catalog path and its resolved path. Workflow details live in [operations](../skills/cross-debate/references/operations.md).
+the invoked catalog path and its resolved path. Workflow details live in [operations](../skills/cross-agent-review/references/operations.md).

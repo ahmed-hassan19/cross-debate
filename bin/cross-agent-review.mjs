@@ -9,13 +9,14 @@ import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
   HOST_LABELS, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
   hookEntries, mergeHooks, opencodePlugin, chooseReviewers, hasOnlyNativeReviewers, reviewerReadiness,
-} from '../skills/cross-debate/scripts/setup.mjs';
-import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, parseConfigDocument } from '../skills/cross-debate/scripts/lib/config.mjs';
-import { trustCodexHooks } from '../skills/cross-debate/scripts/lib/codex-hooks.mjs';
-import { createPrompt } from '../skills/cross-debate/scripts/lib/prompt.mjs';
+  LEGACY_NAME, hasLegacyHooks, marker,
+} from '../skills/cross-agent-review/scripts/setup.mjs';
+import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, runningReview, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, activeConfigPath, legacyConfigPath, parseConfigDocument } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { trustCodexHooks } from '../skills/cross-agent-review/scripts/lib/codex-hooks.mjs';
+import { createPrompt } from '../skills/cross-agent-review/scripts/lib/prompt.mjs';
 
-const installCommand = 'npx --yes cross-debate';
+const installCommand = 'npx --yes cross-agent-review';
 /** `other` only needs the skill in ~/.agents/skills, which every installation writes. */
 const labels = { ...HOST_LABELS, other: 'Another agent that reads ~/.agents/skills (reviews on request, no hooks)' };
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -23,7 +24,8 @@ const json = value => `${JSON.stringify(value, null, 2)}\n`;
 const stat = file => { try { return fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 const read = file => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return ''; throw e; } };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const installDir = () => path.join(os.homedir(), '.agents', 'skills', 'cross-debate');
+const installDir = () => path.join(os.homedir(), '.agents', 'skills', 'cross-agent-review');
+const legacyInstallDir = () => path.join(os.homedir(), '.agents', 'skills', LEGACY_NAME);
 function physicalPath(file) {
   try { return fs.realpathSync(file); }
   catch (error) {
@@ -65,9 +67,30 @@ function validateHooks(doc, file) {
   }
 }
 function ownedSkill(file) {
-  return /^name: (?:cross-debate|debate)$/m.test(read(path.join(file, 'SKILL.md')))
+  return /^name: (?:cross-agent-review|cross-debate|debate)$/m.test(read(path.join(file, 'SKILL.md')))
     && fs.existsSync(path.join(file, 'scripts', 'debate.mjs'))
     && read(path.join(file, 'scripts', 'lib', 'common.mjs')).includes("'debate.run.v1'");
+}
+
+const isGeneratedPlugin = text => text.includes(marker('opencode'));
+
+/**
+ * What an installation from before 1.0 left on one host: the hook file that still runs the old folder, and the host's own
+ * link or copy of the skill. A host that shares ~/.agents/skills has no entry of its own; that folder goes last, once.
+ */
+function legacyParts(host) {
+  const { file } = hookEntries(host, path.join(installDir(), 'scripts', 'debate.mjs'));
+  const entry = path.join(path.dirname(hostSkillDir(host)), LEGACY_NAME);
+  const ownEntry = stat(entry) && slot(entry) !== slot(legacyInstallDir()) ? entry : null;
+  return {
+    hooks: hasLegacyHooks(host, read(file)) ? file : null,
+    entry: ownEntry && ownedSkill(ownEntry) ? ownEntry : null,
+    foreign: ownEntry && !ownedSkill(ownEntry) ? ownEntry : null,
+  };
+}
+function refuseDuringReview() {
+  const id = runningReview(debateHome());
+  if (id) throw new Error(`Review ${id} is still running from the old installation. Wait for it to finish, then rerun the installer.`);
 }
 
 /** Build every file change before the single Apply prompt. No discovery command writes to agent homes. */
@@ -83,7 +106,8 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
   const add = (file, kind, value) => {
     if (changes.some(change => slot(change.file) === slot(file))) return false;
     const previous = stat(file);
-    if (kind !== 'text' && previous && !ownedSkill(file)) throw new Error(`${file} already exists and is not a recognized cross-debate installation; move it aside first`);
+    const isOurs = () => (kind === 'remove' && previous.isFile() ? isGeneratedPlugin(read(file)) : ownedSkill(file));
+    if (kind !== 'text' && previous && !isOurs()) throw new Error(`${file} already exists and is not a recognized cross-agent-review installation; move it aside first`);
     if (kind === 'text' && previous && !previous.isFile()) throw new Error(`${file} is not a regular file; resolve it before installing`);
     const before = kind === 'text' ? read(file) : null;
     if (kind === 'text' && before === value) return false;
@@ -91,9 +115,9 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
     changes.push({ file, kind, value, before, previous });
     return true;
   };
-  if (configBefore !== undefined && read(globalConfigPath()) !== configBefore) throw new Error('Reviewer settings changed while the installer was open; rerun to review them.');
+  if (configBefore !== undefined && read(activeConfigPath()) !== configBefore) throw new Error('Reviewer settings changed while the installer was open; rerun to review them.');
   add(target, 'copy', SKILL_DIR);
-  add(globalConfigPath(), 'text', json(config));
+  add(globalConfigPath(), 'text', json(parsed.document));
   for (const host of hosts.filter(name => name !== 'other')) {
     const catalog = hostSkillDir(host);
     if (slot(catalog) !== slot(target)) add(catalog, 'link', target);
@@ -103,7 +127,7 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
       .map(file => `Bash(node ${JSON.stringify(file)}:*)`);
     const before = read(entries.file);
     if (host === 'opencode') {
-      if (before && !before.includes('debate.mjs" hook opencode')) throw new Error(`${entries.file} is not a generated cross-debate plugin`);
+      if (before && !isGeneratedPlugin(before)) throw new Error(`${entries.file} is not a generated cross-agent-review plugin`);
       add(entries.file, 'text', opencodePlugin(cli));
     } else {
       const doc = before ? JSON.parse(before) : {};
@@ -117,11 +141,23 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
       add(file, 'text', mergeCodex(read(file), debateHome()));
     }
   }
-  return { changes, cwd, target, codexCommands, codexHooksChanged };
+  // Everything from before 1.0 goes after the new files are in place, and the folder that old hooks run from goes last.
+  const legacy = Object.keys(HOST_LABELS).map(host => ({ host, ...legacyParts(host) }));
+  for (const { host, hooks } of legacy.filter(part => part.hooks && !hosts.includes(part.host))) {
+    if (host === 'opencode') add(hooks, 'remove');
+    else add(hooks, 'text', json(mergeHooks(host, JSON.parse(read(hooks)), { events: {} })));
+  }
+  for (const { entry } of legacy) if (entry) add(entry, 'remove');
+  if (ownedSkill(legacyInstallDir())) add(legacyInstallDir(), 'remove');
+  const movesFromOldName = changes.some(change => change.kind === 'remove');
+  if (movesFromOldName) refuseDuringReview();
+  return { changes, cwd, target, codexCommands, codexHooksChanged, movesFromOldName, leftAlone: legacy.flatMap(({ foreign }) => foreign ?? []),
+    movedHosts: legacy.filter(({ hooks, entry }) => hooks || entry).map(({ host }) => host) };
 }
 
 /** Back up user settings/config (never the owned skill dir or symlink referents); restore files if applying fails. */
 export function applyInstall(plan) {
+  if (plan.movesFromOldName) refuseDuringReview();
   const backupRoot = path.join(debateHome(), 'install-backups', randomUUID());
   const applied = [];
   try {
@@ -188,10 +224,10 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
     if (ui.isCancel(answer)) throw new Error('cancelled');
     return answer;
   };
-  ui.intro('cross-debate · Cross-agent review for plans, code, and pull requests');
+  ui.intro('cross-agent-review · Cross-agent review for plans, code, and pull requests');
   ui.note(rolesNote, 'Meet your two reviewers');
   try {
-    if (!onPath('git')) throw new Error('Install Git, then rerun cross-debate.');
+    if (!onPath('git')) throw new Error('Install Git, then rerun cross-agent-review.');
     const available = reviewerCLIs.filter(onPath);
     const homes = hostHomes();
     const detected = Object.keys(HOST_LABELS).filter(host => fs.existsSync(homes[host]) || onPath(host === 'cursor' ? 'cursor-agent' : host));
@@ -199,10 +235,10 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       message: 'Where do you work? Space to select, Enter to continue.', required: true,
       options: Object.entries(labels).map(([value, label]) => ({ value, label })), initialValues: detected,
     });
-    const configBefore = read(globalConfigPath());
+    const configBefore = read(activeConfigPath());
     const checked = parseConfigDocument(configBefore || json({ version: CONFIG_VERSION }));
     if (!checked.ok) throw new Error(checked.error);
-    if (!available.length && !hasOnlyNativeReviewers(checked.document)) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-debate.');
+    if (!available.length && !hasOnlyNativeReviewers(checked.document)) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-agent-review.');
     const config = await chooseReviewers(ui, { available, current: checked.document });
     const describe = lane => [lane.implementer, lane.provider, lane.model || 'CLI default model', lane.effort || lane.variant].filter(Boolean).join(' / ');
     const scope = repositoryScope(cwd);
@@ -234,8 +270,9 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       'Automatic reviews run in every Git project by default and consume reviewer-provider usage.',
       'Updating activates existing Git projects unless they already have an explicit opt-out.',
       'You can turn reviews off for any project after installing.',
-      '', 'Files to install or update:', ...plan.changes.map(change => compact(change.file)),
-      ...(plan.codexCommands ? ['', 'Codex: trust the cross-debate hooks added here (only those).'] : []),
+      '', 'Files to install or update:', ...plan.changes.map(change => `${compact(change.file)}${change.kind === 'remove' ? ' (remove, from cross-debate)' : ''}`),
+      ...plan.leftAlone.map(file => `Left alone, because it is not a cross-debate installation: ${compact(file)}`),
+      ...(plan.codexCommands ? ['', 'Codex: trust the cross-agent-review hooks added here (only those).'] : []),
       '', 'Existing settings are backed up. Reviewer sign-in is not checked.',
     ].join('\n'), 'Ready to install');
     if (!await ask('confirm', { message: 'Apply these changes?', initialValue: true })) throw new Error('cancelled');
@@ -261,20 +298,23 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
         : [...disableHint(), 'Turn them back on with "scope enable".']),
     ];
     ui.note([
-      `Installed cross-debate ${version} for ${hosts.map(host => labels[host]).join(', ')}.`,
+      `Installed cross-agent-review ${version} for ${hosts.map(host => labels[host]).join(', ')}.`,
       `Current directory: ${scope.identity ? `Git repository; automatic reviews ${effective ? 'on' : 'off'}` : 'not a Git repository; no automatic reviews'}.`,
-      'Restart your agent to load cross-debate.',
-      ...(hosts.includes('codex') ? [trusted ? 'Codex hooks trusted.' : 'In Codex, run /hooks and trust the cross-debate hooks.'] : []),
+      ...(plan.movesFromOldName ? [
+        `Moved from cross-debate. Restart ${plan.movedHosts.map(host => labels[host].replace(' (experimental)', '')).join(', ') || 'your agent'} now: sessions left open have no reviews or push checks until then.`,
+        ...(stat(legacyConfigPath()) ? [`Your settings are now in ${compact(globalConfigPath())}. The old ${compact(legacyConfigPath())} is no longer used; you can delete it.`] : []),
+      ] : ['Restart your agent to load cross-agent-review.']),
+      ...(hosts.includes('codex') ? [trusted ? 'Codex hooks trusted.' : 'In Codex, run /hooks and trust the cross-agent-review hooks.'] : []),
       'Verify from your project directory:',
       ...hosts.map(host => `node ${shellQuote(path.join(hostSkillDir(host), 'scripts', 'debate.mjs'))} setup doctor --agent ${host} --cwd ${shellQuote(cwd)}`),
       ...(effective && automaticHosts.length ? [`In ${automaticHosts.map(host => labels[host]).join(' and ')}, enter plan mode and describe your task. Plan and code reviews run automatically.`] : []),
       ...optOut,
-      ...(hosts.includes('other') ? ['In your other agent, ask for each review: cross-debate has no hooks there, so nothing runs or is blocked automatically.'] : []),
-      'First review prompt: Use cross-debate to review a plan for adding a small regression test in this project.',
+      ...(hosts.includes('other') ? ['In your other agent, ask for each review: cross-agent-review has no hooks there, so nothing runs or is blocked automatically.'] : []),
+      'First review prompt: Use cross-agent-review to review a plan for adding a small regression test in this project.',
       ...gitGateOnly.map(host => `${labels[host]}: request reviews explicitly; hooks gate Git only${host === 'opencode' ? `. Plan and code gates need OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later` : ''}.`),
       'Expect reviewer findings, the agent\'s verified decisions, and a review outcome. Sign-in and native hook execution still need an interactive check.',
     ].join('\n'), 'Next');
-    ui.outro('Installed. Your next agent session can use cross-debate.');
+    ui.outro('Installed. Your next agent session can use cross-agent-review.');
     return 0;
   } catch (error) {
     if (error.message === 'cancelled') { ui.cancel('Cancelled. No settings changed.'); return 0; }
@@ -286,12 +326,13 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
 async function main(argv) {
   const help = argv.includes('--help') || argv.includes('-h');
   if (['--version', '-v'].includes(argv[0])) {
-    console.log(`cross-debate ${version}`);
+    console.log(`cross-agent-review ${version}`);
     if (fs.existsSync(path.join(installDir(), 'SKILL.md'))) console.log(`Installed skill: ${skillVersion(installDir())}`);
+    else if (ownedSkill(legacyInstallDir())) console.log(`Installed skill: cross-debate ${skillVersion(legacyInstallDir())}; run ${installCommand} to upgrade`);
     return 0;
   }
   if (['--help', '-h'].includes(argv[0]) || (argv[0] === 'install' && help)) {
-    console.log(`cross-debate
+    console.log(`cross-agent-review
 
 Install or update:
   ${installCommand}
@@ -314,8 +355,11 @@ Run installation in your own terminal. Node 22+ is required.`);
   }
   let cli = path.join(installDir(), 'scripts', 'debate.mjs');
   if (!fs.existsSync(cli)) {
-    if (!help || !['plan', 'code', 'review', 'scope', 'stats', 'setup'].includes(argv[0])) throw new Error(`Install first: ${installCommand}`);
-    cli = path.join(SKILL_DIR, 'scripts', 'debate.mjs');
+    const isCommand = ['plan', 'code', 'review', 'native', 'scope', 'stats', 'setup'].includes(argv[0]);
+    const hasOldInstall = ownedSkill(legacyInstallDir());
+    // Until the upgrade, the old installation still answers, so an opt-out it printed keeps working.
+    if (isCommand && (help || hasOldInstall)) cli = path.join(help ? SKILL_DIR : legacyInstallDir(), 'scripts', 'debate.mjs');
+    else throw new Error(hasOldInstall ? `Run ${installCommand} once to finish the move from cross-debate. Your settings are kept.` : `Install first: ${installCommand}`);
   }
   const result = spawnSync(process.execPath, [cli, ...argv], { stdio: 'inherit' });
   if (result.error) throw result.error;

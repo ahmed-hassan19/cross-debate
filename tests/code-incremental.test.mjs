@@ -4,18 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import * as common from '../skills/cross-debate/scripts/lib/common.mjs';
-import { validateFindings, validateDebate, validateFinal } from '../skills/cross-debate/scripts/lib/validate.mjs';
+import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { validateFindings, validateDebate, validateFinal } from '../skills/cross-agent-review/scripts/lib/validate.mjs';
 import {
   canSkipFinal,
   synthesizeUnanimousFinal,
   shouldFallbackToFullReview,
-} from '../skills/cross-debate/scripts/review.mjs';
-import * as code from '../skills/cross-debate/scripts/code.mjs';
-import { applyReviewerPairs } from '../skills/cross-debate/scripts/setup.mjs';
+} from '../skills/cross-agent-review/scripts/review.mjs';
+import * as code from '../skills/cross-agent-review/scripts/code.mjs';
+import { applyReviewerPairs } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
 
-const CLI = path.resolve('skills/cross-debate/scripts/debate.mjs');
+const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -82,9 +82,9 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-' + stage, par
 `, { mode: 0o755 });
 
   const xdg = path.join(dir, 'xdg');
-  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
-  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
-    version: 'cross-debate.config.v1',
+  fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
+  fs.writeFileSync(path.join(xdg, 'cross-agent-review', 'config.json'), JSON.stringify({
+    version: 'cross-agent-review.config.v1',
     lead: { cli: 'codex', model: 'm-main' },
     challenger: { cli: 'opencode', model: 'p/m-debate' },
   }));
@@ -94,30 +94,30 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-' + stage, par
 test('readSettings validates incrementalCodeReview boolean, applyReviewerPairs preserves it, and incrementalCodeReviewEnabled honors env override', async () => {
   const home = makeTmp('debate-inc-settings-');
   const xdg = path.join(home, 'xdg');
-  const cfgFile = path.join(xdg, 'cross-debate', 'config.json');
+  const cfgFile = path.join(xdg, 'cross-agent-review', 'config.json');
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const writeCfg = (doc) => { fs.mkdirSync(path.dirname(cfgFile), { recursive: true }); fs.writeFileSync(cfgFile, JSON.stringify(doc)); };
   try {
     process.env.XDG_CONFIG_HOME = xdg;
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), false);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { incrementalCodeReview: true } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { incrementalCodeReview: true } });
     assert.equal(common.readSettings().incrementalCodeReview, true);
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), true);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: '0' }), false);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: 'false' }), false);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { incrementalCodeReview: false } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { incrementalCodeReview: false } });
     assert.equal(common.incrementalCodeReviewEnabled(home, {}), false);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: '1' }), true);
     assert.equal(common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: 'true' }), true);
     assert.throws(() => common.incrementalCodeReviewEnabled(home, { DEBATE_INCREMENTAL_CODE_REVIEW: 'maybe' }), /DEBATE_INCREMENTAL_CODE_REVIEW/);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { incrementalCodeReview: 'yes' } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { incrementalCodeReview: 'yes' } });
     assert.throws(() => common.readSettings(), /options\.incrementalCodeReview must be a boolean/);
 
     const updated = applyReviewerPairs(
-      { version: 'cross-debate.config.v1', options: { incrementalCodeReview: true } },
+      { version: 'cross-agent-review.config.v1', options: { incrementalCodeReview: true } },
       { planPair: [{ cli: 'claude' }, { cli: 'codex' }], codePair: [{ cli: 'claude' }, { cli: 'codex' }], custom: true },
     );
     assert.equal(updated.options.incrementalCodeReview, true);

@@ -12,7 +12,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { diffEntries } from './diff.mjs';
 import {
   CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES,
-  globalConfigPath, loadGlobalConfig, validateFallbackLanes, validateFallbackByCli,
+  activeConfigPath, loadGlobalConfig, validateFallbackLanes, validateFallbackByCli,
 } from './config.mjs';
 
 export { CLI_REGISTRY as IMPLEMENTER_BY_KEY, CLI_REGISTRY, LANE_NAME_RE, MAX_FALLBACK_LANES, validateFallbackLanes, validateFallbackByCli };
@@ -41,7 +41,7 @@ export function skillVersion(dir = SKILL_DIR) {
   try { return fs.readFileSync(path.join(dir, 'VERSION'), 'utf8').trim(); } catch { /* Manual checkout. */ }
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(dir, '..', '..', 'package.json'), 'utf8'));
-    if (pkg.name === 'cross-debate') return pkg.version;
+    if (pkg.name === 'cross-agent-review') return pkg.version;
   } catch { /* Standalone manual installation. */ }
   return 'unknown (manual install)';
 }
@@ -221,6 +221,18 @@ export function validateRunId(runId) {
   return runId;
 }
 export function runDir(home, runId) { return path.join(home, 'runs', validateRunId(runId)); }
+const MAX_REVIEW_MS = 6 * 3600_000; // far above any review timeout; an older record's pid may belong to another process by now
+/** The id of a run whose reviewers or judge are working right now, else null. */
+export function runningReview(home) {
+  let ids;
+  try { ids = fs.readdirSync(path.join(home, 'runs')); } catch { return null; }
+  return ids.find((id) => {
+    let run;
+    try { run = JSON.parse(fs.readFileSync(path.join(home, 'runs', id, 'run.json'), 'utf8')); } catch { return false; }
+    return (run?.rounds ?? []).flatMap(round => [...(round.attempts ?? []), ...(round.judge?.attempts ?? [])])
+      .some(attempt => attempt.status === 'running' && Date.now() - Date.parse(attempt.startedAt) < MAX_REVIEW_MS && isPidAlive(attempt.pid));
+  }) ?? null;
+}
 export function createRun(home, run) {
   const dir = runDir(home, run.runId);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1035,8 +1047,8 @@ export function laneDials(entry) {
 export function dialArgs(dials = {}) {
   return Object.entries(dials).flatMap(([field, value]) => [DIAL_FLAGS[field], String(value)]);
 }
-/** Global cross-debate configuration path (~/.config/cross-debate/config.json). */
-export const settingsPath = () => globalConfigPath();
+/** The configuration file in use (~/.config/cross-agent-review/config.json). */
+export const settingsPath = () => activeConfigPath();
 export function readSettings() {
   return loadGlobalConfig().settings;
 }
@@ -1091,7 +1103,7 @@ export function isolationHint(result) {
   let events = '';
   try { if (typeof result.eventsPath === 'string' && path.isAbsolute(result.eventsPath)) events = fs.readFileSync(result.eventsPath, 'utf8'); } catch { events = ''; }
   if (!/provider\.no-route|model unavailable/i.test(`${result.error ?? ''}\n${result.finalMessage ?? ''}\n${events}`)) return null;
-  return `the isolated OpenCode reviewer cannot reach its model; if a plugin defines its provider, add its absolute path to opencodeKeepPlugins in ${globalConfigPath()}, then run setup doctor`;
+  return `the isolated OpenCode reviewer cannot reach its model; if a plugin defines its provider, add its absolute path to opencodeKeepPlugins in ${activeConfigPath()}, then run setup doctor`;
 }
 /** Resolve Codex user-instruction isolation toggle: DEBATE_CODEX_ISOLATE env (default true). */
 export function codexIsolationEnabled(env = process.env) {
