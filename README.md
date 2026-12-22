@@ -58,7 +58,8 @@ If the right fix depends on a product decision, your agent can ask you before re
 - **Other changes**, including fixes for issues both reviewers missed, go back for review. The limit is **three rounds** in total.
 - **No edits or round three reached.** Review stops even if the score is below 8. Check the final report for unresolved concerns.
 
-In Cursor (experimental) or an older OpenCode, ask explicitly with `Use cross-debate to review this plan.`
+In Cursor (experimental), an older OpenCode or any other agent that reads `~/.agents/skills`, ask explicitly with
+`Use cross-debate to review this plan.`
 
 ### Check the commit
 

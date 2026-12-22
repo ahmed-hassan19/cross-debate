@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
-  HOST_LABELS as labels, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
+  HOST_LABELS, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
   hookEntries, mergeHooks, opencodePlugin, chooseReviewers, reviewerReadiness,
 } from '../skills/cross-debate/scripts/setup.mjs';
 import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-debate/scripts/lib/common.mjs';
@@ -16,6 +16,8 @@ import { trustCodexHooks } from '../skills/cross-debate/scripts/lib/codex-hooks.
 import { createPrompt } from '../skills/cross-debate/scripts/lib/prompt.mjs';
 
 const installCommand = 'npx --yes cross-debate';
+/** `other` only needs the skill in ~/.agents/skills, which every installation writes. */
+const labels = { ...HOST_LABELS, other: 'Another agent that reads ~/.agents/skills (reviews on request, no hooks)' };
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const json = value => `${JSON.stringify(value, null, 2)}\n`;
 const stat = file => { try { return fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
@@ -92,7 +94,7 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
   if (configBefore !== undefined && read(globalConfigPath()) !== configBefore) throw new Error('Reviewer settings changed while the installer was open; rerun to review them.');
   add(target, 'copy', SKILL_DIR);
   add(globalConfigPath(), 'text', json(config));
-  for (const host of hosts) {
+  for (const host of hosts.filter(name => name !== 'other')) {
     const catalog = hostSkillDir(host);
     if (slot(catalog) !== slot(target)) add(catalog, 'link', target);
     const cli = path.join(catalog, 'scripts', 'debate.mjs');
@@ -193,7 +195,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
     const available = reviewerCLIs.filter(onPath);
     if (!available.length) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-debate.');
     const homes = hostHomes();
-    const detected = Object.keys(labels).filter(host => fs.existsSync(homes[host]) || onPath(host === 'cursor' ? 'cursor-agent' : host));
+    const detected = Object.keys(HOST_LABELS).filter(host => fs.existsSync(homes[host]) || onPath(host === 'cursor' ? 'cursor-agent' : host));
     const hosts = await ask('multiselect', {
       message: 'Where do you work? Space to select, Enter to continue.', required: true,
       options: Object.entries(labels).map(([value, label]) => ({ value, label })), initialValues: detected,
@@ -247,7 +249,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
     }
     if (backup) ui.log.info(`Backups: ${backup}`);
     const gitGateOnly = hosts.filter(host => host === 'cursor' || (host === 'opencode' && opencodeHasSessionHooks() === false));
-    const automaticHosts = hosts.filter(host => !gitGateOnly.includes(host));
+    const automaticHosts = hosts.filter(host => host !== 'other' && !gitGateOnly.includes(host));
     const effective = repositoryScope(cwd).effective;
     const scopeCommand = action => `  ${installCommand} scope ${action} --cwd ${shellQuote(scope.identity.worktreeRoot)}`;
     const disableHint = () => ['To turn them off for one project:', scopeCommand('disable')];
@@ -266,6 +268,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       ...hosts.map(host => `node ${shellQuote(path.join(hostSkillDir(host), 'scripts', 'debate.mjs'))} setup doctor --agent ${host} --cwd ${shellQuote(cwd)}`),
       ...(effective && automaticHosts.length ? [`In ${automaticHosts.map(host => labels[host]).join(' and ')}, enter plan mode and describe your task. Plan and code reviews run automatically.`] : []),
       ...optOut,
+      ...(hosts.includes('other') ? ['In your other agent, ask for each review: cross-debate has no hooks there, so nothing runs or is blocked automatically.'] : []),
       'First review prompt: Use cross-debate to review a plan for adding a small regression test in this project.',
       ...gitGateOnly.map(host => `${labels[host]}: request reviews explicitly; hooks gate Git only${host === 'opencode' ? `. Plan and code gates need OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later` : ''}.`),
       'Expect reviewer findings, the agent\'s verified decisions, and a review outcome. Sign-in and native hook execution still need an interactive check.',

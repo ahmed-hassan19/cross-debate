@@ -3,7 +3,7 @@
 Only you communicate with the user. Verify every source finding, including withdrawn findings.
 Never push without explicit candidate-and-destination approval; never amend published history.
 Keep the candidate local throughout review; do not bypass project checks or use --no-verify.
-Commands use your seat (`claude`, `codex`, `cursor`, `opencode` or `agy`) and a stable session ID.
+Commands use your seat (`claude`, `codex`, `cursor`, `opencode`, `agy` or `other`) and a stable session ID.
 Prefer the native hook-provided ID. Manual workflow tokens on any seat require an explicit originating-session
 binding to the native ID before guarded commits, as described in [operations](operations.md#session-identities).
 `<cross-debate-dir>` and the scope rules are defined in the skill's SKILL.md. Outside automatic scope, invoke only on

@@ -22,7 +22,8 @@ export const STATS_SCHEMA = 'debate.stats.v1';
 export const LEDGER_SCHEMA = 'debate.ledger.v1';
 export const SESSION_SCHEMA = 'debate.session.v1';
 export const REVIEW_SCHEMA = 'debate-plan.review.v1';
-export const SEATS = ['claude', 'codex', 'cursor', 'opencode', 'agy'];
+/** `other` is any agent that reads ~/.agents/skills: it reviews on request and has no hooks. */
+export const SEATS = ['claude', 'codex', 'cursor', 'opencode', 'agy', 'other'];
 export const MAX_ROUNDS = 3;
 export const RECEIPT_TTL_MS = 24 * 3600 * 1000;
 export const LOCK_STALE_MS = 60_000;
@@ -979,6 +980,12 @@ function consumeApproval(home, identity, approval, eventType, denyDefault) {
 
 // ---------- native reviewers and lanes ----------
 
+/** JSON.parse, except that a backslash which starts no JSON escape stands for itself: Gemini also escapes Markdown characters. */
+function parseReviewerJson(text) {
+  try { return JSON.parse(text); } catch {
+    return JSON.parse(text.replace(/\\(u[\da-fA-F]{4}|["\\/bfnrt])?/g, (match, escape) => (escape ? match : '\\\\')));
+  }
+}
 /**
  * Pull the JSON document out of a reviewer's final message; the last ```json block that parses wins. A block can
  * contain ``` inside a JSON string, so each opening fence is tried against every later fence, longest span first.
@@ -991,16 +998,16 @@ export function extractJson(message) {
   for (const open of openings) {
     const start = open + '```json'.length;
     for (const close of fences.filter(f => f >= start).reverse()) {
-      try { return JSON.parse(text.slice(start, close)); } catch { /* shorter span */ }
+      try { return parseReviewerJson(text.slice(start, close)); } catch { /* shorter span */ }
     }
     // Recover complete JSON when a reviewer omits only the trailing closing ``` fence.
     const rest = text.slice(start).trim();
     if (rest.startsWith('{') && rest.endsWith('}')) {
-      try { return JSON.parse(rest); } catch { /* malformed or truncated */ }
+      try { return parseReviewerJson(rest); } catch { /* malformed or truncated */ }
     }
   }
   if (openings.length) return null;
-  try { return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch { return null; }
+  try { return parseReviewerJson(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch { return null; }
 }
 export function childEnv(extra = {}) { return { ...process.env, DEBATE_CHILD: '1', ...extra, CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' }; }
 export function loadLaneConfig(_cwd) {

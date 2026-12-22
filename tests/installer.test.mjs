@@ -325,6 +325,35 @@ for (const host of ['claude', 'codex', 'cursor', 'opencode', 'agy']) test(`${hos
   if (host === 'codex') assert.match(result.stdout, /! codex hook trust: unverified: Codex app-server unavailable/);
 });
 
+test('another agent gets the shared skill without hooks, and is told to ask for reviews', async () => {
+  const notes = {};
+  const ui = {
+    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; },
+    multiselect: async ({ options, initialValues }) => {
+      assert.ok(!initialValues.includes('other'), 'it cannot be detected');
+      assert.match(options.at(-1).label, /reads ~\/\.agents\/skills/);
+      return ['other'];
+    },
+    select: async () => 'default', confirm: async () => true, cancel: message => assert.fail(message),
+  };
+  assert.equal(await install(ui, home), 0);
+  assert.ok(fs.existsSync(path.join(target, 'SKILL.md')));
+  for (const file of [settings, hooks, toml]) assert.equal(fs.existsSync(file), false, file);
+  assert.match(notes.Next, /ask for each review/);
+  assert.doesNotMatch(notes.Next, /enter plan mode/);
+  // The printed check looks at this agent's own plan reviewers, and asks for no hooks.
+  const [, args] = notes.Next.match(/debate\.mjs'? (setup doctor .*)$/m);
+  const doctor = () => spawnSync('/bin/sh', ['-c', `"${process.execPath}" "${path.join(target, 'scripts/debate.mjs')}" ${args}`], { encoding: 'utf8' });
+  let result = doctor();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /plan pairing: seat other: plan reviewers/);
+  assert.doesNotMatch(result.stdout, /hooks \w+:|Codex manual check|seat claude/);
+  write(config, JSON.stringify({ ...json(config), lanes: { 'plan-main-other': { cli: 'opencode', model: 'a/b' } } }));
+  result = doctor();
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /✗ lane plan-main-other: .*opencode is not on PATH/);
+});
+
 test('the OpenCode wizard promises automatic reviews on 2.x builds with session hooks and the Git gate only on older ones', async () => {
   assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
   for (const [version, gitGateOnly] of [['1.17.13', true], ['2.2.0', true], ['2.2.1', false]]) {

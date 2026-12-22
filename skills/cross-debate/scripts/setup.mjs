@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  CLI, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, CLI_REGISTRY,
+  CLI, SEATS, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, CLI_REGISTRY,
   onPath, planLaneNames, usage, parseArgs, debateHome, probeWritable,
   loadLaneConfig, skillVersion, repositoryScope, opencodeMajor, opencodeVersion, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN, readSettings,
 } from './lib/common.mjs';
@@ -27,7 +27,7 @@ Usage:
   setup                                          interactive setup wizard (manual clones)
   setup reviewers [--opencode-model <p/m>] [--write]
   setup hooks --agent claude|codex|cursor|opencode|agy [--write]
-  setup doctor [--agent claude|codex|cursor|opencode|agy] [--cwd <dir>]
+  setup doctor [--agent claude|codex|cursor|opencode|agy|other] [--cwd <dir>]
 
 Recommended installer: npx --yes cross-debate (Node 22+) in your own terminal.
 Global reviewer config lives at ~/.config/cross-debate/config.json (or $XDG_CONFIG_HOME/cross-debate/config.json).
@@ -105,7 +105,7 @@ export function hostHomes(env = process.env) {
 }
 /** Where a host finds the skill. Antigravity reads the shared ~/.agents/skills itself, so a link would list it twice. */
 export function hostSkillDir(host) {
-  return path.join(host === 'agy' ? path.join(os.homedir(), '.agents') : hostHomes()[host], 'skills', 'cross-debate');
+  return path.join(['agy', 'other'].includes(host) ? path.join(os.homedir(), '.agents') : hostHomes()[host], 'skills', 'cross-debate');
 }
 const claudeHome = () => hostHomes().claude;
 const codexHome = () => hostHomes().codex;
@@ -774,7 +774,7 @@ async function codexTrustRow(file) {
 }
 
 export async function doctorCommand(flags) {
-  if (flags.agent !== undefined && !AGENTS.includes(flags.agent)) throw usage(`--agent must be one of ${AGENTS.join('|')}`);
+  if (flags.agent !== undefined && !SEATS.includes(flags.agent)) throw usage(`--agent must be one of ${SEATS.join('|')}`);
   const seats = flags.agent ? [flags.agent] : AGENTS;
   const cwd = path.resolve(flags.cwd || process.cwd());
   const rows = [];
@@ -819,7 +819,7 @@ export async function doctorCommand(flags) {
   add('warn', 'reviewer sign-in', 'unverified; sign in using each configured CLI in your own terminal (doctor does not launch reviewers)');
   const writable = probeWritable(debateHome());
   add(writable ? 'fail' : 'ok', 'DEBATE_HOME', writable || debateHome());
-  for (const agent of seats) {
+  for (const agent of seats.filter(seat => AGENTS.includes(seat))) {
     const { file } = hookEntries(agent, invokedCli());
     let present = false;
     try { const text = fs.readFileSync(file, 'utf8'); present = text.includes(marker(agent)) || text.includes(JSON.stringify(marker(agent)).slice(1, -1)); } catch { present = false; }

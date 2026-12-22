@@ -64,6 +64,7 @@ baselines before removing the alias with active state. Never bind an unrelated c
 | OpenCode 1.x and older 2.x | Yes | No | CLI only | Yes |
 | Antigravity (`agy`) | Yes, experimental | Yes, experimental | Yes | Yes |
 | Cursor | Yes, experimental | No | CLI only | Yes |
+| Any other agent (seat `other`) | No | No | CLI only | Not needed |
 
 ## Lost originating session
 
@@ -257,10 +258,11 @@ The offline suite exercises every host adapter, lifecycle gates, scope transitio
 | OpenCode 2.2.1+ | a generated plugin: the `prompt`, `context` and `experimental.idle` session hooks; the tool hook names the session and the shell's `create.before` hook gates the directory the command runs in | final `proposed_plan` at idle, for the `plan` agent | yes | yes |
 | Antigravity `agy` (experimental) | SessionStart, PreInvocation, PreToolUse (`run_command`), Stop | final `proposed_plan` at Stop, for `/plan` prompts | yes | yes |
 | OpenCode 1.x and 2.x builds without session hooks | the same plugin on 2.x; `tool.execute.before` on 1.x | manual use only | no | yes |
+| Any other agent that reads `~/.agents/skills` (seat `other`) | none | manual use only | no | no |
 
 `setup hooks --agent <host>` prints the exact entries; `setup doctor` reports which are installed. The OpenCode plugin uses the 2.x plugin API (`shell` tool) unless `opencode --version` reports 1.x, which gets the 1.x API (`bash` tool); doctor warns when the installed plugin's API does not match the installed OpenCode, because OpenCode then never loads the gate. It also warns when the plugin predates the plan and code gates, or when the installed OpenCode is older than 2.2.1. Every hook runs `debate.mjs hook <host> <event>`, exits 0 on internal errors (fail open), and passes unmapped events through. Claude reminds only in plan mode or while it owns an active candidate; Codex, OpenCode and Antigravity receive a plan or code instruction on every prompt. Antigravity reads the shared `~/.agents/skills` directory, so the installer adds its hooks but no skill link.
 
-On OpenCode 2.2.1+ and Antigravity, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, or in opted-out repositories. There, invoke the plan and code workflows yourself with `--seat cursor` or `--seat opencode`, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `baseline`, `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
+On OpenCode 2.2.1+ and Antigravity, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, to agents with the seat `other`, or in opted-out repositories. There, invoke the plan and code workflows yourself with your seat, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `baseline`, `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
 
 ## Removal
 

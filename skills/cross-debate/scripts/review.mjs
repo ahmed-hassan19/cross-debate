@@ -571,6 +571,13 @@ export function gateSuggestion(a, f) {
 
 // ============================================================ flow
 
+/** These win over `git -C`, so commands meant for the disposable checkout would change the user's repository. */
+function assertNoGitRedirect(env = process.env) {
+  const name = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY'].find(key => env[key])
+    ?? (path.isAbsolute(env.GIT_INDEX_FILE ?? '') ? 'GIT_INDEX_FILE' : null);
+  if (name) throw new Error(`cannot review while ${name} points Git at one repository; unset ${name} and retry`);
+}
+
 export async function runReview(rawOpts, { quiet = false } = {}) {
   const opts = {
     mainLane: 'review-main',
@@ -591,6 +598,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
     let repoDirForRoles;
     const auth = { args: [], env: process.env };
     const printOnly = Boolean(opts.local || opts.dryRun);
+    assertNoGitRedirect();
 
     if (opts.local) {
       const given = opts.repoDir
