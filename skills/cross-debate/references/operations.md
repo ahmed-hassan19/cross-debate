@@ -264,6 +264,26 @@ The offline suite exercises every host adapter, lifecycle gates, scope transitio
 
 On OpenCode 2.2.1+ and Antigravity, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, to agents with the seat `other`, or in opted-out repositories. There, invoke the plan and code workflows yourself with your seat, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `baseline`, `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
 
+### Desktop apps
+
+T3 Code and Orca start the real CLIs with your own settings, so the hooks above run there too. `lib/apps.mjs` lists where
+an app differs from a terminal:
+
+| App | Plans | Commits and pushes | Not gated |
+|---|---|---|---|
+| T3 Code | Users cannot turn on plan mode, so their threads have no plan gate; a thread an agent starts in plan mode is gated as usual. Claude threads get a reminder with every prompt; Codex threads get none, because T3 does not tell Codex hooks that they run in T3. | As in a terminal. In Claude and Codex threads, `pull_request_create` is also denied until its branch is published. | `pull_request_create` in OpenCode and Antigravity threads; Antigravity threads as a whole, because T3 gives them their own profile without our hooks |
+| Orca (experimental) | As in a terminal, with `/plan` in Claude and Codex chats | As in a terminal | Sessions under an extra Codex account, which has its own `CODEX_HOME` |
+
+In T3 Code, cross-review every plan before you present it for approval, whether or not a reminder appeared.
+
+`pull_request_create` pushes the thread's branch itself. The hook allows it when the local branch and its
+remote-tracking branch are the same commit, so the tool has nothing new to push. Otherwise get approval, run the push from
+`code approve-push`, and call the tool again. It is also denied on a detached HEAD, when the remote is unclear (set
+`remote.pushDefault`), with `private: true` (which pushes to another repository), and with the `environmentId` of another
+machine. Uncommitted files do not matter, because the tool never commits.
+
+Buttons in an app's own window, such as push or create pull request, are the user's own actions. No hook sees them.
+
 ## Removal
 
 If you need automatic reviews off before removing the hooks, run `npx --yes cross-debate scope disable --cwd "/path/to/project"` for each clone. If a candidate is active, finish it or explicitly waive it before disabling. Linked worktrees share the opt-out.

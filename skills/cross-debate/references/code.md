@@ -3,7 +3,7 @@
 Only you communicate with the user. Verify every source finding, including withdrawn findings.
 Never push without explicit candidate-and-destination approval; never amend published history.
 Keep the candidate local throughout review; do not bypass project checks or use --no-verify.
-Commands use your seat (`claude`, `codex`, `cursor`, `opencode`, `agy` or `other`) and a stable session ID.
+Commands use your seat (`claude`, `codex`, `opencode`, `cursor`, `agy` or `other`) and a stable session ID.
 Prefer the native hook-provided ID. Manual workflow tokens on any seat require an explicit originating-session
 binding to the native ID before guarded commits, as described in [operations](operations.md#session-identities).
 `<cross-debate-dir>` and the scope rules are defined in the skill's SKILL.md. Outside automatic scope, invoke only on
@@ -198,6 +198,8 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s --compac
    working directory. Do not add refs, force, tags, or another destination.
    Approval is consumed for that attempt. Failure requires a new explicit retry approval.
    Never infer publication success from a timeout. Never amend a candidate after publication approval.
+   A desktop app's own pull request tool (T3 Code's `pull_request_create`) pushes too, so it is denied until the branch
+   is published this way. Run the approved push first, then call the tool ([operations](operations.md#desktop-apps)).
 
    Deleting a merged PR's branch needs no run, only explicit user approval, one branch per approval:
    node "<cross-debate-dir>/scripts/debate.mjs" code approve-delete --cwd "<worktree>" --remote "<remote>" --ref "refs/heads/<branch>" --pr "<PR URL>" --reason "user approved: <quote>"

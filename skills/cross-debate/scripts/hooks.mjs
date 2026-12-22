@@ -11,6 +11,7 @@ import {
   startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, checkReceipt, planPathFromTranscript, agyTurnFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
   repositoryScope, worktreeRoots, gitCommonDir, treeOf, remoteContains, git, appendAuditRow,
 } from './lib/common.mjs';
+import { activeApp, appForPushTool, appPushDecision } from './lib/apps.mjs';
 import { gitlinkEntries } from './lib/local.mjs';
 import { needsUserDecision } from './lib/recovery.mjs';
 
@@ -22,7 +23,8 @@ const DEADLINE_MS = 8000;
 const TERMINAL = new Set(['passed', 'waived']);
 
 // ---------- host adapters ----------
-// parse(payload) → { sessionId, cwd, permissionMode, tool: 'shell'|'exit_plan'|null, command, toolCwd, transcriptPath,
+// parse(payload) → { sessionId, cwd, permissionMode, tool: 'shell'|'app_push'|'exit_plan'|null, command, toolCwd, transcriptPath,
+// toolName and toolInput for app_push (a desktop app's own push tool, see lib/apps.mjs),
 // subagent, stopHookActive, lastMessage }, plus prompt (null: no new user prompt) from hosts whose reminder event fires
 // per model call, and unsettled when a Stop is not the end of a turn. render(event, { kind: 'deny'|'block'|'context', text }) → host output.
 
@@ -38,11 +40,12 @@ function commandFromToolInput(input) {
   return null;
 }
 const str = (v) => (typeof v === 'string' && v ? v : null);
-function agentParse(payload, subagent, { includeBackgroundTasks = false } = {}) {
-  const input = payload.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : {};
-  const tool = payload.tool_name === 'Bash' ? 'shell' : payload.tool_name === 'ExitPlanMode' ? 'exit_plan' : null;
+function agentParse(agent, payload, subagent, { includeBackgroundTasks = false } = {}) {
+  const toolInput = payload.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : null;
+  const input = toolInput ?? {};
+  const tool = payload.tool_name === 'Bash' ? 'shell' : payload.tool_name === 'ExitPlanMode' ? 'exit_plan' : appForPushTool(agent, payload.tool_name) ? 'app_push' : null;
   return {
-    sessionId: payload.session_id, cwd: str(payload.cwd), permissionMode: payload.permission_mode ?? null, tool,
+    sessionId: payload.session_id, cwd: str(payload.cwd), permissionMode: payload.permission_mode ?? null, tool, toolName: payload.tool_name, toolInput,
     command: tool === 'shell' ? commandFromToolInput(payload.tool_input) : null, toolCwd: str(input.cwd) || str(input.workdir),
     transcriptPath: str(payload.transcript_path), subagent, stopHookActive: Boolean(payload.stop_hook_active),
     lastMessage: payload.last_assistant_message ?? null,
@@ -58,8 +61,8 @@ const AGENT_EVENTS = { SessionStart: 'SessionStart', UserPromptSubmit: 'UserProm
 const denyOnly = (render) => (event, result) => (result.kind === 'deny' ? render(result.text) : null);
 /** planGate: where a finished plan is enforced ('tool' = ExitPlanMode, 'stop' = the final proposed_plan). */
 export const HOSTS = {
-  claude: { events: AGENT_EVENTS, planGate: 'tool', remindAlways: false, parse: p => agentParse(p, Boolean(p.agent_id), { includeBackgroundTasks: true }), render: agentRender },
-  codex: { events: AGENT_EVENTS, planGate: 'stop', remindAlways: true, parse: p => agentParse(p, Boolean(p.subagent)), render: agentRender },
+  claude: { events: AGENT_EVENTS, planGate: 'tool', remindAlways: false, parse: p => agentParse('claude', p, Boolean(p.agent_id), { includeBackgroundTasks: true }), render: agentRender },
+  codex: { events: AGENT_EVENTS, planGate: 'stop', remindAlways: true, parse: p => agentParse('codex', p, Boolean(p.subagent)), render: agentRender },
   // Experimental: the Git commit/push gate only.
   cursor: {
     events: { beforeShellExecution: 'PreToolUse' }, planGate: null, remindAlways: false,
@@ -120,10 +123,13 @@ function onSessionStart({ seat, sessionId, cwd, input, home, gitOpts }) {
 function planReminder(host, seat, sessionId, cwd) {
   return `debate-plan: this session is in plan mode. Before presenting the final plan${host.planGate === 'tool' ? ' (ExitPlanMode is gated)' : ' (put the finished plan inside <proposed_plan> tags in your final message; it is gated at Stop)'}, cross-review it with two reviewer lanes by following ${PLAN_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}. Command: ${plan('<subcommand>')}.`;
 }
+function appPlanReminder(app, seat, sessionId, cwd) {
+  return `debate-plan: ${app.label} has no plan mode, so nothing checks a plan in this session. Before presenting a plan for approval, cross-review it by following ${PLAN_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}. Command: ${plan('<subcommand>')}.`;
+}
 function codeReminder(seat, sessionId, cwd, active) {
   return `debate-code: before reporting implementation complete, review the local candidate commit by following ${CODE_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}.${active ? ` This session owns active candidate run ${active.runId} (base ${active.baseSha.slice(0, 12)}); corrections must amend that candidate.` : ''} Command: ${code('<subcommand>')}. Never push without explicit user approval.`;
 }
-function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, gitOpts }) {
+function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, env, gitOpts }) {
   if (input.prompt !== undefined && (input.prompt === null || loadSession(home, seat, sessionId)?.prompt === input.prompt)) return { output: null, note: 'no new user prompt' };
   const session = updateSession(home, seat, sessionId, (s) => { s.generation += 1; if (input.prompt) s.prompt = input.prompt; s.transcriptPath = input.transcriptPath || s.transcriptPath; s.cwd = cwd; return s; });
   const scope = repositoryScope(cwd, { home, ...gitOpts });
@@ -140,12 +146,14 @@ function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, gitOpts }
     if (ownsCandidate(ledger.active, key)) active = ledger.active;
   }
   const planMode = input.permissionMode === 'plan';
-  if (!host.remindAlways) {
-    if (planMode) return { output: context(planReminder(host, seat, sessionId, cwd)), note: 'plan reminder' };
-    if (active) return { output: context(codeReminder(seat, sessionId, cwd, active)), note: 'active candidate reminder' };
-    return { output: null, note: 'no reminder' };
-  }
-  return { output: context(planMode ? planReminder(host, seat, sessionId, cwd) : codeReminder(seat, sessionId, cwd, active)), note: planMode ? 'plan instruction' : 'code instruction' };
+  if (planMode) return { output: context(planReminder(host, seat, sessionId, cwd)), note: host.remindAlways ? 'plan instruction' : 'plan reminder' };
+  const app = activeApp(env);
+  const reminders = [
+    ...(app && !app.hasPlanMode ? [appPlanReminder(app, seat, sessionId, cwd)] : []),
+    ...(host.remindAlways || active ? [codeReminder(seat, sessionId, cwd, active)] : []),
+  ];
+  if (!reminders.length) return { output: null, note: 'no reminder' };
+  return { output: context(reminders.join('\n')), note: host.remindAlways ? 'code instruction' : active ? 'active candidate reminder' : 'app plan reminder' };
 }
 function exitPlanGate({ seat, sessionId, cwd, input, home, now }) {
   if (input.permissionMode !== 'plan') return { output: null, note: 'not plan mode' };
@@ -173,8 +181,14 @@ function exitPlanGate({ seat, sessionId, cwd, input, home, now }) {
   return denial(lastReason);
 }
 function onPreToolUse(ctx) {
-  const { host, input, cwd, home, gitOpts, seat, sessionId } = ctx;
+  const { host, input, cwd, home, env, gitOpts, seat, sessionId } = ctx;
   if (host.planGate === 'tool' && input.tool === 'exit_plan') return repositoryScope(cwd, { home, ...gitOpts }).effective ? exitPlanGate(ctx) : { output: null, note: 'outside automatic scope' };
+  if (input.tool === 'app_push') {
+    // The app pushes from the directory it started the session in; Claude's cwd also follows cd and EnterWorktree.
+    const startedIn = (seat === 'claude' && env.CLAUDE_PROJECT_DIR) || cwd;
+    const decision = appPushDecision({ app: appForPushTool(seat, input.toolName), toolName: input.toolName, input: input.toolInput, cwd: startedIn, home, gitOpts });
+    return decision.decision === 'deny' ? { output: deny(decision.reason), note: 'denied' } : { output: null, note: 'pass' };
+  }
   if (input.tool !== 'shell') return { output: null, note: 'not a shell tool' };
   if (!input.command) return { output: null, note: 'no command' };
   if (input.cwdUnknown && analyzeCommand(input.command).mutations.length) {
@@ -511,6 +525,9 @@ function onStop(ctx) {
   return codeStopGate({ ...ctx, identity: scope.identity });
 }
 
+/** Tools the Git gate checks, in subagents too; every other subagent event is skipped. */
+const isGitGateTool = (tool) => tool === 'shell' || tool === 'app_push';
+
 /**
  * Dispatch one hook event for a host. Returns { output, note }; output null means pass-through with no stdout.
  * `emit` receives the rendered output before the gate decision is recorded, so a slow stats write cannot hold it back.
@@ -524,14 +541,14 @@ export function handleHook(agent, event, payload, { home = debateHome(), env = p
   if (env.DEBATE === 'off' || automationOff(home)) return { output: null, note: 'automation off' };
   if (!payload || typeof payload !== 'object') return { output: null, note: 'no payload' };
   const input = host.parse(payload);
-  if (input.subagent && !(internal === 'PreToolUse' && input.tool === 'shell')) return { output: null, note: 'subagent' };
+  if (input.subagent && !(internal === 'PreToolUse' && isGitGateTool(input.tool))) return { output: null, note: 'subagent' };
   const { sessionId } = input;
   if (typeof sessionId !== 'string' || !SESSION_RE.test(sessionId)) return { output: null, note: 'payload has no valid session_id' };
   const cwd = input.cwd || process.cwd();
   const deadline = now + DEADLINE_MS;
   const gitOpts = { timeout: Math.max(500, deadline - Date.now()) };
   ensureHome(home);
-  const ctx = { host, seat: agent, event: internal, sessionId, cwd, input, home, now, deadline, gitOpts };
+  const ctx = { host, seat: agent, event: internal, sessionId, cwd, input, home, env, now, deadline, gitOpts };
   const handlers = { SessionStart: onSessionStart, UserPromptSubmit: onUserPromptSubmit, PreToolUse: onPreToolUse, Stop: onStop };
   const { output, note } = handlers[internal](ctx);
   const rendered = output ? host.render(event, output) : null;

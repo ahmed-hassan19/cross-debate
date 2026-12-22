@@ -301,7 +301,7 @@ Other commands:
   scope enable                Re-enable automatic reviews in this Git project
   scope disable               Opt this Git project and linked worktrees out
   scope status                Check automatic review status
-  setup doctor --agent codex  Check one host (or claude, cursor, opencode, agy)
+  setup doctor --agent codex  Check one host (or claude, opencode, cursor, agy)
   review <PR URL> --dry-run    Run models without posting the PR review
 
 Run installation in your own terminal. Node 22+ is required.`);
