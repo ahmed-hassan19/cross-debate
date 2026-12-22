@@ -15,12 +15,15 @@ For scope, dirty artifacts, recovery, or hook verification, read [operations](op
 completes, reads the result with `code wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `code wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion).
 
 1. Complete implementation and run the project's relevant checks before reporting completion.
+   Review every change you made before you report it complete. No hook stops a turn that ends with changes you never
+   began a review for, so this step is yours to remember.
    Before those checks, do one brief complexity pass on substantial new code, abstractions, or duplicated logic
    (skip straightforward changes): remove unnecessary indirection or dead helpers only when behavior, public
    signatures, exceptions, and side effects stay identical; leave spec changes unapplied or ask.
    Inspect inherited changes before staging; do not silently absorb unrelated work.
-   For an unfinished checkpoint or necessary question:
+   To end a turn at an unfinished checkpoint or a necessary question while your candidate is unfinished:
    node "<cross-debate-dir>/scripts/debate.mjs" code defer --seat "<seat>" --session "<session>" --cwd "<cwd>" --reason "<why unfinished>"
+   Without an unfinished candidate Stop does not block, and `defer` is refused.
    A deferral cannot accompany a completion claim and never permits a push.
    This is honor-based: the hook consumes a deferral on the next Stop without interpreting completion intent.
    Do not use `defer` merely because a review worker is running in the background. A deferral does not wait
@@ -31,7 +34,7 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s --compac
    Then use begin --adopt below; adoption accepts a root commit or one commit with the base as its sole parent.
    Otherwise start a fresh candidate before committing:
    node "<cross-debate-dir>/scripts/debate.mjs" code begin --seat "<seat>" --session "<session>" --cwd "<cwd>"
-   Default base is current HEAD, not the session's original baseline. Retain the returned runId.
+   Default base is current HEAD, so commits made before begin are not reviewed. Retain the returned runId.
    In the repository cwd, run these as separate shell tool calls:
    git add -A
    git commit -m "<type>: <description>"
@@ -48,28 +51,12 @@ completes, reads the result with `code wait --run "<run>" --max-wait 1s --compac
    OpenCode 1.x, or no reminder was sent), the first denied commit supplies it and the exact command. Never bind an unrelated session.
    Binding preserves the original workflow IDs for review/resume and is removed when the candidate closes.
 
-3. Active owners must continue their existing candidate. After its commit, use review --run <run>;
-   baseline registration is refused while this session owns it. An unchanged-checkout checkpoint still
-   passes for a new/open candidate, but running, verdict, next-round, failure and finish obligations do not.
-   Without a baseline, a session that owns no candidate in this repository's worktrees can stop on a clean checkout when HEAD is reachable
-   from a local remote-tracking ref or its commit or tree has a passed or waived receipt in any worktree of the repository.
-   Uncommitted submodule edits, unreadable directories, or index flags that hide tracked changes prevent this check from passing.
-   If a non-owner Stop reports no session baseline, explicitly register the known before-change commit:
-   node "<cross-debate-dir>/scripts/debate.mjs" code baseline --seat "<seat>" --session "<session>" --cwd "<cwd>" --base "<before-change-sha>" --reason "<basis for this baseline>"
-   HEAD is acceptable only when nothing changed; registration is audited.
-   For an already-created non-root candidate, use its intended sole parent and then the adoption command.
-   On a promotion turn (merge, pull, or checkout of reviewed work) Stop passes on its own when HEAD moved only by
-   published commits, commits receipted in any worktree of the repository, or merge commits. Otherwise register
-   the promoted HEAD: baseline --base "<HEAD>" --reason "promotion: <what was merged and where it was reviewed>".
-   Never create a no-op candidate to re-review promoted work.
-
-   An inspecting session with no outstanding implementation changes of its own can declare:
-   node "<cross-debate-dir>/scripts/debate.mjs" code observe --cwd "<cwd>" --seat "<seat>" --session "<session>" --reason "<basis from this session's actions>"
-   Without a baseline this declaration covers the entire session. It needs no per-use user approval.
-   Active owners cannot observe. Sessions with unfinished edits must review or use a legitimate checkpoint
-   deferral. The acknowledgement permits one Stop at this HEAD, branch and fingerprint in this prompt
-   generation, including a repeated Stop after a block. It never resets a baseline, certifies implementation,
-   closes a review or approves publication.
+3. Active owners must continue their existing candidate. After its commit, use review --run <run>.
+   Stop blocks once per prompt while a candidate you began is unfinished, in any worktree of this repository, and
+   names its next step. A candidate whose worktree is still clean at its base passes.
+   Changes without a candidate, and other sessions' candidates, never block you: Git cannot tell which session made a
+   change. Never begin a candidate for work you did not do in this session, such as commits you merged, pulled or
+   rebased that were already reviewed.
 
    Enabled Git hooks on every host require the effective native owner for commit/amend, including shell
    events marked as subagents. A manual token needs the explicit binding above; a denial gives the native

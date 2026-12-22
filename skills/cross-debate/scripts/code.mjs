@@ -1,5 +1,5 @@
 // code.mjs — `debate.mjs code`: review a local candidate commit with the `review --local` backend before completion reporting.
-// Candidate lifecycle: begin (or adopt) → commit/amend → review → verdict → finish; waive, defer, baseline and
+// Candidate lifecycle: begin (or adopt) → commit/amend → review → verdict → finish; waive, defer and
 // approve-push/approve-delete are audited bookkeeping. Commands print one JSON document; diagnostics go to stderr.
 // Exit 0: structured result (including preflight/backend failures); 2: usage/config error; 1: internal failure.
 // Importing this module has no side effects.
@@ -13,7 +13,7 @@ import {
   debateHome, ensureHome, requireWritableHome, readJsonIfExists, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, loadLedger, updateLedger, auditEvent, validateSeat, sessionIdFor, sessionKey, ownsCandidate, validateSessionId, validateRunId,
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
-  commitsInRange as listCommits, startFingerprint, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
+  commitsInRange as listCommits, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
   loadLaneConfig, readSettings, incrementalCodeReviewEnabled, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
@@ -32,8 +32,6 @@ export const TERMINAL_OUTCOMES = new Set(['passed', 'waived']);
 const HELP = `debate.mjs code — review a local candidate commit with the review backend before completion reporting
 
 Usage:
-  baseline --cwd <dir> --seat <seat> --session <id> --base <commit> --reason <text>
-  observe --cwd <dir> --seat <seat> --session <id> --reason <text>
   bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <text>
   begin --cwd <dir> --seat <seat> --session <id> [--base <commit>]
   begin --cwd <dir> --seat <seat> --session <id> --adopt [--base <commit>] --reason <unpublished-evidence>
@@ -62,7 +60,7 @@ export function newCodeRun({ seat, sessionId, cwd, identity, baseSha, branch, ad
     createdAt: now, updatedAt: now, finishedAt: null, status: 'new', stopReason: null, outcome: null, retryUsed: false,
     timeout, rounds: [], warnings: [], preflight: null,
     code: { repoKey: identity.repoKey, worktreeRoot: identity.worktreeRoot, gitDir: identity.gitDir, baseSha, branch, phase: adopted ? 'candidate' : 'awaiting_commit', candidateCommit, candidateTree, adopted, adoptionEvidence, commitsInRange, reviewedTree: null, reviewedCommit: null, checks: [], secretScan: null, nothingToReview: false },
-    approvals: [], waiver: null, operations: { baselineEvents: [], deferrals: [] },
+    approvals: [], waiver: null, operations: { deferrals: [] },
   };
 }
 function sumAgents(agents) {
@@ -252,40 +250,7 @@ function requireActive(home, run) {
   if (!ledger || !ledger.active || ledger.active.runId !== run.runId) throw usage(`run ${run.runId} is not the active candidate of ${run.code.worktreeRoot}${ledger && ledger.active ? ` (active: ${ledger.active.runId})` : ''}`);
   return ledger;
 }
-function baselineFor(ledger, key) { return ledger && ledger.baselines ? ledger.baselines[key] || null : null; }
-function baselineRecord({ seat, sessionId, root, headSha: sha, source, reason, runId }) {
-  return { seat, sessionId, headSha: sha, branch: branchOf(root), startFingerprint: startFingerprint(root), at: nowIso(), source, reason: reason ?? null, runId: runId ?? null, eventId: newEventId() };
-}
-
-// ---------- baseline / begin / adoption ----------
-
-function baselineCommand(flags) {
-  const home = debateHome();
-  requireWritableHome(home);
-  const seat = validateSeat(flags.seat);
-  const sessionId = sessionIdFor(seat, flags.session);
-  const cwd = resolveCwdArg(flags.cwd);
-  if (!flags.base) throw usage('--base <commit> is required');
-  if (!flags.reason || !flags.reason.trim()) throw usage('--reason <text> is required');
-  const identity = identityFor(cwd);
-  const root = identity.worktreeRoot;
-  const base = resolveCommit(root, flags.base);
-  if (!base) throw usage(`--base ${flags.base} is not a commit`);
-  const key = sessionKey(seat, sessionId);
-  const head = headSha(root);
-  const record = baselineRecord({ seat, sessionId, root, headSha: base, source: 'explicit', reason: flags.reason });
-  let event;
-  updateLedger(home, identity, (l) => {
-    if (ownsCandidate(l.active, key)) throw usage(`this session owns active candidate ${l.active.runId}; continue its review instead of resetting the baseline`);
-    l.baselines[key] = record;
-    event = auditEvent(l, { type: 'baseline_registered', seat, sessionId, headSha: base, currentHead: head, reason: flags.reason, eventId: record.eventId });
-    return l;
-  });
-  const session = updateSession(home, seat, sessionId, (s) => { s.cwd = s.cwd || cwd; return s; });
-  appendAuditRow(home, { type: 'baseline_registered', eventId: record.eventId, kind: 'code', seat, sessionId, generation: session.generation, repoKey: identity.repoKey, headSha: base, currentHead: head, reason: flags.reason, at: record.at });
-  printJson({ ok: true, baseline: record, currentHead: head, headMatchesBase: head === base, repoKey: identity.repoKey, worktreeRoot: root, audit: event });
-  return 0;
-}
+// ---------- begin / adoption ----------
 
 export function adoptionCheck(root, { baseArg, reason }) {
   const head = headSha(root);
@@ -373,7 +338,7 @@ function beginCommand(flags) {
   const session = updateSession(home, seat, sessionId, (s) => { s.codeRuns.push(run.runId); s.cwd = s.cwd || cwd; return s; });
   if (run.code.adopted) appendAuditRow(home, { type: 'candidate_adopted', eventId: newEventId(), kind: 'code', runId: run.runId, seat, sessionId, generation: session.generation, repoKey: identity.repoKey, baseSha: run.code.baseSha, candidateCommit: head, commitsInRange: run.code.commitsInRange, reason: flags.reason, at: nowIso() });
   upsertStatsRow(home, statsRowFromRun(run));
-  printJson({ ok: true, runId: run.runId, status: run.code.phase, baseSha: run.code.baseSha, branch, candidateCommit: run.code.candidateCommit, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, worktreeRoot: root, repoKey: identity.repoKey, baselineForSession: baselineFor(existing, key) ? baselineFor(existing, key).headSha : null, warnings: run.warnings, ...(['opencode', 'cursor'].includes(seat) ? { sessionBinding: `Use the native hook session ID directly${seat === 'opencode' ? ' (the cross-debate reminder in your instructions names it)' : ''}, or explicitly bind this manual token with code bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <basis>. If unknown, the first denied commit will supply the native ID and exact command.` } : {}), next: run.code.adopted ? 'review --run <id>' : 'git add -A; git commit -m "<type>: <description>" (separate tool calls), then review --run <id>' });
+  printJson({ ok: true, runId: run.runId, status: run.code.phase, baseSha: run.code.baseSha, branch, candidateCommit: run.code.candidateCommit, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, worktreeRoot: root, repoKey: identity.repoKey, warnings: run.warnings, ...(['opencode', 'cursor'].includes(seat) ? { sessionBinding: `Use the native hook session ID directly${seat === 'opencode' ? ' (the cross-debate reminder in your instructions names it)' : ''}, or explicitly bind this manual token with code bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <basis>. If unknown, the first denied commit will supply the native ID and exact command.` } : {}), next: run.code.adopted ? 'review --run <id>' : 'git add -A; git commit -m "<type>: <description>" (separate tool calls), then review --run <id>' });
   return 0;
 }
 
@@ -881,13 +846,7 @@ function closeCandidate(home, run, identity, outcome, extra = {}) {
     const owns = l.active && l.active.runId === run.runId;
     if (recorded && !owns) return l;
     if (!recorded) l.receipts.push({ runId: run.runId, sessionKey: key, seat: run.seat, sessionId: run.sessionId, commitSha: run.code.candidateCommit, treeId: run.code.candidateTree, baseSha: run.code.baseSha, outcome, finishedAt: run.finishedAt, ...extra });
-    if (TERMINAL_OUTCOMES.has(outcome) && owns) {
-      const native = l.active.hookSessionId;
-      const record = { seat: run.seat, root: identity.worktreeRoot, headSha: run.code.candidateCommit, source: outcome === 'waived' ? 'waive' : 'finish', runId: run.runId };
-      l.baselines[key] = baselineRecord({ ...record, sessionId: run.sessionId });
-      if (native && native !== run.sessionId) l.baselines[l.active.hookSessionKey] = baselineRecord({ ...record, sessionId: native });
-      l.active = null;
-    }
+    if (TERMINAL_OUTCOMES.has(outcome) && owns) l.active = null;
     auditEvent(l, { type: outcome === 'waived' ? 'candidate_waived' : 'candidate_finished', runId: run.runId, seat: run.seat, sessionId: run.sessionId, outcome, commitSha: run.code.candidateCommit });
     return l;
   });
@@ -935,7 +894,7 @@ function finishCommand(flags) {
   closeCandidate(home, finished, identity, outcome, unreviewedAmendment ? { unreviewedAmendment: true, reviewedCommit: finished.code.reviewedCommit } : {});
   upsertStatsRow(home, statsRowFromRun(finished));
   const last = currentRound(finished);
-  printJson({ ok: true, runId: run.runId, outcome, candidateCommit: state.head, candidateTree: tree, baseSha: run.code.baseSha, branch: run.code.branch, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, rounds: finished.rounds.length, unresolvedFindings: unresolvedBlockers(finished), checks: finished.code.checks, unreviewedAmendment, candidateClosed: TERMINAL_OUTCOMES.has(outcome), baselineAdvanced: TERMINAL_OUTCOMES.has(outcome), warnings: [...finished.warnings, ...(last ? last.warnings : [])], note: 'the candidate commit remains local; pushing requires approve-push after explicit user approval' });
+  printJson({ ok: true, runId: run.runId, outcome, candidateCommit: state.head, candidateTree: tree, baseSha: run.code.baseSha, branch: run.code.branch, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, rounds: finished.rounds.length, unresolvedFindings: unresolvedBlockers(finished), checks: finished.code.checks, unreviewedAmendment, candidateClosed: TERMINAL_OUTCOMES.has(outcome), warnings: [...finished.warnings, ...(last ? last.warnings : [])], note: 'the candidate commit remains local; pushing requires approve-push after explicit user approval' });
   return 0;
 }
 function waiveCommand(flags) {
@@ -979,7 +938,7 @@ function waiveCommand(flags) {
   });
   appendAuditRow(home, { type: 'waiver', eventId: waiver.eventId, kind: 'code', runId: run.runId, seat: run.seat, sessionId: run.sessionId, generation: waiver.generation, repoKey: identity.repoKey, commitSha: state.head, waivedFrom: waiver.waivedFrom, reason: flags.reason, at: now });
   upsertStatsRow(home, statsRowFromRun(finished));
-  printJson({ ok: true, runId: run.runId, outcome: finished.outcome, waivedFrom: waiver.waivedFrom, candidateCommit: finished.code.candidateCommit, waiver, candidateClosed: true, baselineAdvanced: !abandoned, note: abandoned ? 'unchanged candidate abandoned; no review receipt or publication approval was created' : 'a waiver never authorizes a push' });
+  printJson({ ok: true, runId: run.runId, outcome: finished.outcome, waivedFrom: waiver.waivedFrom, candidateCommit: finished.code.candidateCommit, waiver, candidateClosed: true, note: abandoned ? 'unchanged candidate abandoned; no review receipt or publication approval was created' : 'a waiver never authorizes a push' });
   return 0;
 }
 function bindSessionCommand(flags) {
@@ -1009,33 +968,6 @@ function bindSessionCommand(flags) {
   printJson({ ok: true, runId: run.runId, sessionId, hookSessionId: ledger.active.hookSessionId, idempotent: !event, declaration: 'Both IDs identify this same originating session; original workflow and recovery IDs are unchanged.' });
   return 0;
 }
-function observeCommand(flags) {
-  const home = debateHome();
-  requireWritableHome(home);
-  const seat = validateSeat(flags.seat);
-  const sessionId = sessionIdFor(seat, flags.session);
-  const cwd = resolveCwdArg(flags.cwd);
-  if (!flags.reason || !flags.reason.trim()) throw usage('--reason <text> is required');
-  const identity = identityFor(cwd);
-  updateSession(home, seat, sessionId, s => { s.cwd ||= cwd; return s; });
-  const key = sessionKey(seat, sessionId);
-  let acknowledgement;
-  updateLedger(home, identity, l => {
-    if (ownsCandidate(l.active, key)) throw usage('active candidate owners must complete their review or use a legitimate checkpoint deferral');
-    const generation = loadSession(home, seat, sessionId).generation;
-    const root = identity.worktreeRoot;
-    const head = headSha(root);
-    if (!head) throw usage('cannot acknowledge a checkout without a readable HEAD');
-    acknowledgement = { eventId: newEventId(), seat, sessionId, sessionKey: key, generation, reason: flags.reason, at: nowIso(), headSha: head, branch: branchOf(root, { strict: true }), fingerprint: startFingerprint(root, { strict: true }), consumed: false };
-    l.observerAcknowledgements = (l.observerAcknowledgements || []).filter(a => a.sessionKey !== key || a.consumed || a.invalidatedAt);
-    l.observerAcknowledgements.push(acknowledgement);
-    auditEvent(l, { type: 'observer_acknowledged', ...acknowledgement });
-    return l;
-  });
-  appendAuditRow(home, { type: 'observer_acknowledged', kind: 'code', repoKey: identity.repoKey, ...acknowledgement });
-  printJson({ ok: true, acknowledgement, declaration: 'This session has no outstanding implementation changes of its own in this worktree, covering the entire session if no baseline exists.', scope: 'one Stop in this prompt generation at this checkout snapshot; no review or publication approval' });
-  return 0;
-}
 function deferCommand(flags) {
   const home = debateHome();
   requireWritableHome(home);
@@ -1048,19 +980,20 @@ function deferCommand(flags) {
   const generation = session ? session.generation : 0;
   const key = sessionKey(seat, sessionId);
   const deferral = { eventId: newEventId(), sessionKey: key, seat, sessionId, generation, reason: flags.reason, at: nowIso(), consumed: false, consumedAt: null };
-  let activeRun = null;
+  let activeRun;
   updateLedger(home, identity, (l) => {
-    if (l.active?.sessionKey === key && l.active.hookSessionId) {
+    if (!ownsCandidate(l.active, key)) throw usage(`this session has no unfinished review in ${identity.worktreeRoot}; if Stop blocked this session, pass the worktree that Stop named as --cwd`);
+    if (l.active.sessionKey === key && l.active.hookSessionId) {
       const native = l.active.hookSessionId;
       Object.assign(deferral, { workflowSessionId: sessionId, workflowSessionKey: key, sessionId: native, sessionKey: l.active.hookSessionKey, generation: loadSession(home, seat, native)?.generation ?? 0 });
     }
     l.deferrals = l.deferrals.filter(d => !(d.sessionKey === deferral.sessionKey && !d.consumed));
     l.deferrals.push(deferral);
     auditEvent(l, { type: 'deferral', ...deferral });
-    if (ownsCandidate(l.active, key)) activeRun = l.active.runId;
+    activeRun = l.active.runId;
     return l;
   });
-  if (activeRun) { try { const run = updateRun(home, activeRun, (r) => { r.operations.deferrals.push({ eventId: deferral.eventId, generation: deferral.generation, reason: flags.reason, at: deferral.at }); return r; }); upsertStatsRow(home, statsRowFromRun(run)); } catch (e) { log(`could not record deferral on run ${activeRun}: ${e.message}`); } }
+  try { const run = updateRun(home, activeRun, (r) => { r.operations.deferrals.push({ eventId: deferral.eventId, generation: deferral.generation, reason: flags.reason, at: deferral.at }); return r; }); upsertStatsRow(home, statsRowFromRun(run)); } catch (e) { log(`could not record deferral on run ${activeRun}: ${e.message}`); }
   appendAuditRow(home, { type: 'deferral', ...deferral, kind: 'code', runId: activeRun, repoKey: identity.repoKey });
   printJson({ ok: true, deferral, scope: 'this prompt generation only; consumed by the next Stop', note: 'a deferral cannot accompany a completion claim and never permits a push' });
   return 0;
@@ -1181,7 +1114,6 @@ export async function main(argv) {
   if (flags.compact && cmd !== 'wait') throw usage('--compact requires code wait');
   ensureHome(debateHome());
   switch (cmd) {
-    case 'baseline': return baselineCommand(flags);
     case 'begin': return withRepositoryScopeLock(resolveCwdArg(flags.cwd), () => beginCommand(flags));
     case 'review': return reviewCommand(flags);
     case 'resume': return reviewCommand({ ...flags, resume: true });
@@ -1189,7 +1121,6 @@ export async function main(argv) {
     case 'verdict': return verdictCommand(flags);
     case 'finish': return finishCommand(flags);
     case 'defer': return deferCommand(flags);
-    case 'observe': return observeCommand(flags);
     case 'bind-session': return bindSessionCommand(flags);
     case 'waive': return waiveCommand(flags);
     case 'approve-push': return withRepositoryScopeLock(loadRun(debateHome(), validateRunId(flags.run)).cwd, () => approvePushCommand(flags));
