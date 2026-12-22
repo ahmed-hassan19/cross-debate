@@ -13,6 +13,7 @@ export const MAX_FALLBACK_LANES = 5;
 const SAFE_CLAUDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@/[\]-]*$/;
 const SAFE_SHELL_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const SAFE_OPENCODE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@~/#-]*$/;
+const SAFE_NATIVE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@~/#[\]-]*$/;
 const BARE_TOKEN = /^[a-z][a-z0-9-]*$/i;
 /** Antigravity lists each model once per effort (gemini-4-carbon-high); the name without the suffix takes `effort`. */
 export const AGY_MODEL_EFFORT = /-(low|medium|high|xhigh)$/;
@@ -22,6 +23,8 @@ export const CLI_REGISTRY = Object.freeze({
   codex: Object.freeze({ key: 'codex', binary: 'codex', supports: ['model', 'effort'] }),
   opencode: Object.freeze({ key: 'opencode', binary: 'opencode', supports: ['model', 'variant'] }),
   agy: Object.freeze({ key: 'agy', binary: 'agy', supports: ['model', 'effort'] }),
+  // No CLI: the agent starts this reviewer with whatever its app offers and hands the answer back (reviewers/native.mjs).
+  native: Object.freeze({ key: 'native', binary: null, supports: ['provider', 'model', 'effort'] }),
 });
 
 const TOP_LEVEL_KEYS = new Set([
@@ -35,7 +38,7 @@ const TOP_LEVEL_KEYS = new Set([
   'options',
 ]);
 
-const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup']);
+const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup', 'nativeReviewers']);
 
 export function globalConfigPath() {
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
@@ -64,7 +67,7 @@ function validateModel(cli, value, where, label) {
     }
     return null;
   }
-  if (!SAFE_SHELL_MODEL.test(value)) {
+  if (!(cli === 'native' ? SAFE_NATIVE_MODEL : SAFE_SHELL_MODEL).test(value)) {
     return `${label}: ${where}.model has unsupported characters for ${cli} (allowed: letters, digits, . _ : / -)`;
   }
   return null;
@@ -74,7 +77,7 @@ export function validateReviewerSpec(spec, where, label = 'config', { allowFallb
   if (!isPlainObject(spec)) return `${label}: ${where} must be an object`;
   const cli = spec.cli;
   if (typeof cli !== 'string' || !Object.hasOwn(CLI_REGISTRY, cli)) {
-    return `${label}: ${where}.cli must be one of: ${REVIEWER_CLIS.join(', ')}`;
+    return `${label}: ${where}.cli must be one of: ${Object.keys(CLI_REGISTRY).join(', ')}`;
   }
   const allowed = new Set(['cli', ...CLI_REGISTRY[cli].supports, ...(allowFallbacks ? ['fallbacks'] : [])]);
   for (const field of Object.keys(spec)) {
@@ -88,6 +91,9 @@ export function validateReviewerSpec(spec, where, label = 'config', { allowFallb
   if (cli === 'opencode' && (typeof spec.model !== 'string' || !spec.model)) {
     return `${label}: ${where}: opencode requires model (provider/model)`;
   }
+  if (cli === 'native' && (typeof spec.provider !== 'string' || !BARE_TOKEN.test(spec.provider) || spec.provider === 'native' || !spec.model)) {
+    return `${label}: ${where}: native requires provider (the agent that answers, e.g. codex) and model`;
+  }
   if (spec.model !== undefined) {
     const err = validateModel(cli, spec.model, where, label);
     if (err) return err;
@@ -97,7 +103,7 @@ export function validateReviewerSpec(spec, where, label = 'config', { allowFallb
     if (cli === 'claude' && !CLAUDE_EFFORT.includes(spec.effort)) {
       return `${label}: ${where}.effort must be one of: ${CLAUDE_EFFORT.join(', ')}`;
     }
-    if ((cli === 'codex' || cli === 'agy') && !BARE_TOKEN.test(spec.effort)) {
+    if (['codex', 'agy', 'native'].includes(cli) && !BARE_TOKEN.test(spec.effort)) {
       return `${label}: ${where}.effort must be a bare token`;
     }
     const named = cli === 'agy' && spec.model?.match(AGY_MODEL_EFFORT);
@@ -149,7 +155,7 @@ export function validateFallbackByCli(map, label = 'config') {
   if (!isPlainObject(map)) throw new Error(`${label}: fallbackByCli must be an object mapping CLI keys to fallback arrays`);
   for (const [cli, list] of Object.entries(map)) {
     if (!Object.hasOwn(CLI_REGISTRY, cli)) {
-      throw new Error(`${label}: fallbackByCli has invalid CLI ${JSON.stringify(cli)} (expected one of: ${REVIEWER_CLIS.join(', ')})`);
+      throw new Error(`${label}: fallbackByCli has invalid CLI ${JSON.stringify(cli)} (expected one of: ${Object.keys(CLI_REGISTRY).join(', ')})`);
     }
     const err = validateFallbackList(list, `fallbackByCli.${cli}`, label);
     if (err) throw new Error(err);
@@ -206,6 +212,7 @@ export function parseConfigDocument(raw, label = 'config') {
 /** Convert a native reviewer spec (`{ cli, model?, effort?, variant? }`) into the internal lane entry shape. */
 export function toLaneEntry(spec) {
   const entry = { implementer: spec.cli, source: 'global' };
+  if (spec.provider !== undefined) entry.provider = spec.provider;
   if (spec.model !== undefined) entry.model = spec.model;
   if (spec.effort !== undefined) entry.effort = spec.effort;
   if (spec.variant !== undefined) entry.variant = spec.variant;
@@ -247,6 +254,7 @@ export function materializeConfig(doc) {
     ...(doc?.options?.planSessionReuse !== undefined ? { planSessionReuse: doc.options.planSessionReuse } : {}),
     ...(doc?.options?.incrementalCodeReview !== undefined ? { incrementalCodeReview: doc.options.incrementalCodeReview } : {}),
     ...(doc?.options?.webLookup !== undefined ? { webLookup: doc.options.webLookup } : {}),
+    ...(doc?.options?.nativeReviewers !== undefined ? { nativeReviewers: doc.options.nativeReviewers } : {}),
   };
 
   return { lanes: { ...lanes }, settings };

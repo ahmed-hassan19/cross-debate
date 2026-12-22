@@ -226,6 +226,17 @@ async function opencode2Sessions(name, sessions) {
   return { prompt, idle, reminder, generation, sent, reads, registered };
 }
 
+test('the OpenCode 2.x plugin passes the prompt text on, so a reviewer another agent started is recognised', async () => {
+  const oc = await opencode2Sessions('plugin-v2-reviewer', { ses_rev: { directory: enrolledRepo('oc-reviewer'), agent: 'plan' } });
+  const id = `native-${'a'.repeat(32)}`, file = path.join(HOME, 'native', `${id}.json`);
+  common.writeJson(file, { schema: 'debate.native-request.v1', id, runId: 'r', seat: 'claude', sessionId: 'owner', task: `Cross-debate review request ${id}.`, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), pid: process.pid });
+  await oc.prompt('ses_rev', `Cross-debate review request ${id}.`);
+  assert.equal(await oc.reminder('ses_rev'), '');
+  fs.rmSync(file);
+  await oc.prompt('ses_rev', 'plan something');
+  assert.match(await oc.reminder('ses_rev'), /debate-plan: this session is in plan mode/);
+});
+
 test('the OpenCode 2.x plugin reminds at each prompt and blocks an unfinished review once per user prompt', async () => {
   const repo = enrolledRepo('oc-idle');
   const oc = await opencode2Sessions('plugin-v2-idle', { ses_idle: { directory: repo } });

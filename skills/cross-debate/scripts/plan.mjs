@@ -23,6 +23,7 @@ import {
 } from './lib/recovery.mjs';
 import { prepareJudge, judgeAttempt, judgeDoc, failJudge, setJudgePid, runJudgeAttempt, validateJudgeRulings } from './lib/plan-judge.mjs';
 import { buildPlanDiff } from './lib/plan-diff.mjs';
+import { handOutRequests, hasNewRequests, nativeReceipt, nativeReviewers, nativeWarnings, openNative } from './lib/reviewers/native.mjs';
 export { setAttemptPid };
 export const TEMPLATE_PATH = path.join(SKILL_DIR, 'assets', 'review-brief.md');
 export const RESUME_TEMPLATE_PATH = path.join(SKILL_DIR, 'assets', 'review-brief-resume.md');
@@ -39,7 +40,7 @@ const SESSION_TRANSPORT_ERROR_RE = /\b(?:HTTP\s*[45]\d\d|50[0234]|529|ECONNRESET
 const HELP = `debate.mjs plan — cross-review a final plan with the plan-main and plan-debate lanes
 
 Usage:
-  review --new --plan <file|-> --cwd <dir> --seat ${SEATS.join('|')} --session <id> [--detach] [--timeout 20m]
+  review --new --plan <file|-> --cwd <dir> --seat ${SEATS.join('|')} --session <id> [--detach] [--native] [--timeout 20m]
   review --run <id> --plan <file|-> [--detach]
   review --run <id> --retry [--detach]
   resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--reviewer-lane <lane>] [--detach]
@@ -51,6 +52,7 @@ Usage:
   finish --run <id> [--plan <file|->] [--compact] [--self-review <report> --reason "user authorized: <quote>"]
   stats [--kind plan|code] [--seat <seat>] [--since 30d] [--json]
 
+--native asks the agent to start the reviewers; it needs options.nativeReviewers in the user's config (native --help).
 Each plan lane uses its <lane>-<seat> override when configured, else plan-main or plan-debate.
 
 Environment: DEBATE_HOME (default ~/.local/share/debate). --help never launches a model.
@@ -335,7 +337,7 @@ export function startRound(home, runId, planBody, inputSource = null) {
     return run;
   });
 }
-export function startAttempt(home, runId, reviewerInput, { retry = false, resume = null } = {}) {
+export function startAttempt(home, runId, reviewerInput, { retry = false, resume = null, native = null } = {}) {
   const reviewers = (Array.isArray(reviewerInput) ? reviewerInput : [reviewerInput]).filter(Boolean).map((reviewer, i) => ({
     ...reviewer, role: reviewer.role || (i === 0 ? 'primary' : `secondary-${i}`),
   }));
@@ -361,7 +363,7 @@ export function startAttempt(home, runId, reviewerInput, { retry = false, resume
     const attemptNo = round.attempts.length + 1;
     const dir = relativeAttemptDir(round.round, attemptNo);
     fs.mkdirSync(path.join(runDir(home, runId), dir), { recursive: true, mode: 0o700 });
-    round.attempts.push({ attempt: attemptNo, resumed: Boolean(resume), status: 'running', startedAt: nowIso(), finishedAt: null, pid: null, dir, reviewer: reviewers[0], reviewers, agents: [], coverage: null, usage: null, cost: null, seconds: null, reviewerSessionId: null, error: null, failure: null, warnings: [] });
+    round.attempts.push({ attempt: attemptNo, resumed: Boolean(resume), status: 'running', startedAt: nowIso(), finishedAt: null, pid: null, dir, native, reviewer: reviewers[0], reviewers, agents: [], coverage: null, usage: null, cost: null, seconds: null, reviewerSessionId: null, error: null, failure: null, warnings: [] });
     run.status = 'running';
     return run;
   });
@@ -619,6 +621,7 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
     attempt.coverage = coverageForAgents(agents);
     attempt.reviewers = finalReviewers;
     attempt.reviewer = finalReviewers[0] || attempt.reviewer;
+    run.warnings.push(...nativeWarnings(agents).map(warning => `round ${roundNo}: ${warning}`));
     if (options.sessionFallbacks?.length) {
       attempt.sessionFallbacks = options.sessionFallbacks;
       for (const sf of options.sessionFallbacks) {
@@ -706,7 +709,10 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
   if (!round || !attempt || attempt.status !== 'running') throw usage(`round ${roundNo} attempt ${attemptNo} is not running`);
   const dir = runDir(home, runId);
   const attemptDir = path.join(dir, attempt.dir);
+  let native = null;
   try {
+    native = openNative(home, run, attempt, roundNo);
+    const briefReviewer = reviewer => (native?.all ? { ...reviewer, implementer: 'native' } : reviewer);
     const planSnapshotPath = path.join(dir, round.planPath);
     const snapshot = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
     if (snapshot.error || snapshot.digest !== round.planDigest) throw new Error('stored plan snapshot changed before review');
@@ -723,7 +729,8 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
     const stage = repo && reviewers.length > 1 && inWorktree(attemptDir);
     const stageParent = stage && [os.tmpdir(), os.homedir()].find(d => !inWorktree(d));
     if (stage && !stageParent) throw new Error('set the OS temporary directory outside the checkout for paired plan review');
-    const sessionReuseActive = planSessionReuseEnabled(home);
+    // A reviewer the agent starts is always new, so it needs the whole brief.
+    const sessionReuseActive = !native?.all && planSessionReuseEnabled(home);
     const planDiff = sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH)
       ? loadPriorPlanDiff(dir, run, roundNo, planBody)
       : null;
@@ -768,7 +775,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           : null;
         const brief = resumedPayload
           ? resumedPayload.brief
-          : buildBrief(run, roundNo, planBody, primary, role, history);
+          : buildBrief(run, roundNo, planBody, briefReviewer(primary), role, history);
         if (resumeSessionId) initialEntry.resumedSession = resumeSessionId;
         fs.writeFileSync(briefPath, brief, { mode: 0o600 });
         promptSizes.push({
@@ -800,6 +807,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           timeout: run.timeout,
           extraArgs,
           web: 'full',
+          native: native && { ...native, role },
           ...(codexHomeDir ? { codexHomeDir } : {}),
         };
       } catch (error) { initialEntry.launchError = error.message; }
@@ -821,7 +829,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           try {
             const recheck = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
             if (recheck.error || recheck.digest !== round.planDigest) throw new Error('stored plan snapshot changed before fallback review');
-            const brief = buildBrief(run, roundNo, planBody, candidate, slot.role, history);
+            const brief = buildBrief(run, roundNo, planBody, briefReviewer(candidate), slot.role, history);
             const briefPath = stage ? path.join(slot.stagingRoot, briefName) : path.join(attemptDir, briefName);
             fs.writeFileSync(briefPath, brief, { mode: 0o600 });
             if (stage) {
@@ -835,7 +843,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
             slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief), ...(sessionReuseActive ? { resumedSession: false, diffBytes: 0 } : {}) });
             const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
             const codexHomeDir = codexHomeForSlot(candidate.implementer, slot.role, slot.stagingRoot);
-            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs, web: 'full', ...(codexHomeDir ? { codexHomeDir } : {}) };
+            entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs, web: 'full', native: native && { ...native, role: slot.role }, ...(codexHomeDir ? { codexHomeDir } : {}) };
           } catch (error) { entry.launchError = error.message; }
         }
         if (!entry.launchError) {
@@ -957,7 +965,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
       if (at && at.status === 'running') failAttempt(cur, rd, at, 'internal', e.message);
       return cur;
     });
-  }
+  } finally { native?.close(); }
 }
 function pollJudge(home, runId, run) {
   const judge = judgeAttempt(run);
@@ -973,7 +981,7 @@ function pollJudge(home, runId, run) {
 }
 /** Observe only: a running attempt whose worker is dead becomes failed. */
 export function waitForRun(home, runId, maxWaitMs) {
-  return waitForReview(home, runId, maxWaitMs, pollJudge);
+  return waitForReview(home, runId, maxWaitMs, { pollJudge, wake: () => hasNewRequests(home, runId) });
 }
 
 // ---------- verdicts and stop conditions ----------
@@ -1059,6 +1067,7 @@ export function renderReviewSection(run, receipt) {
   const open = [...assumptions.values()].filter(a => !resolutions.has(a.id) || resolutions.get(a.id).resolution === 'open');
   out.push(`Open decisions: ${open.length ? open.map(a => `${md(a.id)}: ${md(a.decision)} (recommended: ${md(a.recommended)})`).join('; ') : 'none'}`);
   out.push(`Changes after the last review: ${receipt.unratedChanges ? 'yes — the finished text differs from the last reviewed snapshot and is unrated' : 'none'}`);
+  if (receipt.transport === 'native') out.push('Warning: the agent started reviewers itself and carried their answers back, so those reviews were not isolated.');
   if (run.selfReview) out.push(`Self-review report: ${md(run.selfReview.report)}. This is not a successful independent debate review.`);
   if (run.rounds.some(r => r.attempts.some(a => a.status === 'failed'))) out.push('Warning: a review attempt failed; see local run artifacts for failure details.');
   if (run.outcome !== 'completed') out.push(`**WARNING: this plan did not receive a successful review (outcome ${run.outcome}).**`);
@@ -1094,7 +1103,7 @@ export function finishPlan(home, runId, { body, sourcePath, selfReview, reason }
   const unratedChanges = restamp ? run.plan.receipt.unratedChanges : Boolean(lastReviewed && lastReviewed.planDigest !== split.digest);
   const session = loadSession(home, run.seat, run.sessionId);
   const now = nowIso();
-  const receipt = { digest: split.digest, shortSha: split.digest.slice(0, 12), generation: session ? session.generation : 0, finishedAt: now, firstFinishedAt: run.plan.firstFinishedAt || now, planPath: writeTarget || run.plan.sourcePath, unratedChanges };
+  const receipt = { digest: split.digest, shortSha: split.digest.slice(0, 12), generation: session ? session.generation : 0, finishedAt: now, firstFinishedAt: run.plan.firstFinishedAt || now, planPath: writeTarget || run.plan.sourcePath, unratedChanges, ...nativeReceipt(run) };
   const finished = updateRun(home, runId, (cur) => {
     if (!FINISHABLE.has(cur.status)) throw usage(`run ${runId} changed state to ${cur.status}`);
     cur.outcome = currentRound(cur)?.review ? 'completed' : 'failed';
@@ -1124,7 +1133,7 @@ async function reviewCommand(flags) {
   if (flags.reviewerLane && !flags.resume) throw usage('--reviewer-lane requires a user-authorized resume');
   const home = debateHome();
   requireWritableHome(home);
-  const detach = flags.detach === true;
+  if (flags.native) nativeReviewers(flags, []); // refuse before a run exists
   let run;
   let planBody;
   let inputSource;
@@ -1160,6 +1169,8 @@ async function reviewCommand(flags) {
     printJson(reviewDoc(cur, { status: 'preflight_failed', error: preflight.reason }));
     return 0;
   }
+  if (flags.native) run = updateRun(home, run.runId, (r) => { r.native = true; return r; });
+  const native = nativeReviewers({ native: run.native }, preflight.reviewers.flatMap(reviewer => [reviewer, ...(reviewer.fallbacks ?? [])]));
   if (!flags.retry && !flags.resume) startRound(home, run.runId, planBody, inputSource);
   // Record the commit each Round 1 attempt reads, after preflight passes, so the accepted review's commit wins. Look it
   // up before startAttempt marks the attempt running: a lookup that throws must not leave a running attempt with no
@@ -1169,10 +1180,10 @@ async function reviewCommand(flags) {
     try { head = headSha(run.cwd); } catch { head = undefined; }
     if (head !== undefined) updateRun(home, run.runId, (r) => { r.repoHead = head; return r; });
   }
-  const started = startAttempt(home, run.runId, preflight.reviewers, { retry: flags.retry === true, resume: flags.resume ? flags : null });
+  const started = startAttempt(home, run.runId, preflight.reviewers, { retry: flags.retry === true, resume: flags.resume ? flags : null, native });
   const round = currentRound(started);
   const attempt = currentAttempt(round);
-  if (detach) {
+  if (flags.detach || native) {
     const logPath = path.join(runDir(home, run.runId), attempt.dir, 'worker.log');
     const pid = spawnDetached(CLI, ['plan', '_worker', '--run', run.runId, '--round', String(round.round), '--attempt', String(attempt.attempt)], logPath);
     setAttemptPid(home, run.runId, round.round, attempt.attempt, pid);
@@ -1189,7 +1200,7 @@ function waitCommand(flags) {
   const maxWait = parseDuration(flags.maxWait || '180s');
   if (!maxWait) throw usage('--max-wait must be a duration like 180s');
   const run = waitForRun(home, validateRunId(flags.run), maxWait);
-  const doc = reviewDoc(run);
+  const doc = reviewDoc(run, handOutRequests(home, run.runId));
   if (flags.compact) {
     doc.reviews = doc.reviews.map(({ findings, assumptions, ...review }) => ({
       ...review, findingIds: findings.map(f => f.id), assumptionIds: assumptions.map(a => a.id),
@@ -1200,6 +1211,7 @@ function waitCommand(flags) {
 }
 async function judgeCommand(flags) {
   const home = debateHome(); requireWritableHome(home);
+  if (flags.native) nativeReviewers(flags, []);
   let payload;
   if (flags.disputes) {
     try { payload = JSON.parse(fs.readFileSync(path.resolve(flags.disputes), 'utf8')); }
@@ -1213,7 +1225,7 @@ async function judgeCommand(flags) {
     printJson(reviewDoc(run)); return 0;
   }
   const roundNo = currentRound(run).round;
-  if (flags.detach) {
+  if (flags.detach || attempt.native) {
     const pid = spawnDetached(CLI, ['plan', '_judge-worker', '--run', run.runId, '--round', String(roundNo), '--attempt', String(attempt.attempt)], path.join(runDir(home, run.runId), attempt.dir, 'worker.log'));
     setJudgePid(home, run.runId, roundNo, attempt.attempt, pid);
     printJson(reviewDoc(loadRun(home, run.runId), { pid, wait: cliCommand(`plan wait --run ${run.runId} --max-wait 180s --compact`) }));
@@ -1263,7 +1275,7 @@ export async function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
-    booleans: ['new', 'detach', 'retry', 'resume', 'json', 'compact'],
+    booleans: ['new', 'detach', 'native', 'retry', 'resume', 'json', 'compact'],
     values: ['plan', 'cwd', 'seat', 'session', 'timeout', 'run', 'maxWait', 'round', 'verdicts', 'kind', 'since', 'attempt', 'reason', 'reviewerLane', 'selfReview', 'disputes'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }

@@ -21,7 +21,7 @@ let home, repo, globalFile;
 
 beforeEach(() => {
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-debate-readiness-')));
-  for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_)/.test(name)) delete process.env[name];
+  for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(name)) delete process.env[name];
   Object.assign(process.env, {
     HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'),
     PATH: path.join(home, 'bin'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
@@ -258,4 +258,49 @@ test('doctor accepts an agy reviewer and warns where the repository would make a
   write(path.join(repo, '.agents/hooks.json'), '{}');
   out = doctor('--agent', 'claude').stdout;
   assert.match(out, /! agy isolation: agy refuses plan and judge reviews here: it would run .*\.agents\/hooks\.json/);
+});
+
+test('doctor explains native reviewers: no CLI needed, a fallback needed for GitHub PR reviews, and older OpenCode plugins', () => {
+  const lead = { cli: 'native', provider: 'cursor', model: 'composer' };
+  const configure = (extra, options) => write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', lead, challenger: { cli: 'claude' }, ...extra, ...(options ? { options } : {}) }));
+  configure({}, { nativeReviewers: true });
+  let { stdout: out, status } = doctor('--agent', 'claude');
+  assert.equal(status, 0, out);
+  assert.match(out, /✓ lane review-main: native cursor composer/);
+  assert.match(out, /✓ native reviewers: on: inside T3 Code.* your agent starts the reviewers itself/);
+  assert.match(out, /! GitHub PR reviews: cannot run: review-main has only native reviewers/);
+  configure({ lead: { ...lead, fallbacks: [{ cli: 'claude' }] } });
+  out = doctor('--agent', 'claude').stdout;
+  assert.doesNotMatch(out, /GitHub PR reviews|native reviewers:/);
+  configure({ challenger: { ...lead, provider: 'amp' } });
+  fs.rmSync(path.join(home, 'bin/claude'));
+  ({ stdout: out, status } = doctor('--agent', 'claude'));
+  assert.match(out, /! reviewer CLIs: none on PATH; your agent starts every reviewer itself/);
+  assert.match(out, /plan reviewers amp and cursor/);
+  assert.match(out, /review-main, review-debate have only native reviewers/);
+  assert.equal(status, 0, out);
+
+  const plugin = path.join(home, '.config/opencode/plugins/debate.js');
+  const current = opencodePlugin(cli, 2);
+  write(plugin, current);
+  assert.doesNotMatch(doctor('--agent', 'opencode').stdout, /cannot recognise reviewers/);
+  write(plugin, current.replace(/promptText/g, 'other'));
+  assert.match(doctor('--agent', 'opencode').stdout, /! opencode plugin: .*cannot recognise reviewers your agent starts/);
+});
+
+test('setup reviewers has nothing to add when the agent starts every reviewer, even without a reviewer CLI', () => {
+  fs.rmSync(path.join(home, 'bin/claude'));
+  const lead = { cli: 'native', provider: 'cursor', model: 'composer' };
+  const reviewers = () => spawnSync(process.execPath, [cli, 'setup', 'reviewers'], { encoding: 'utf8' });
+  write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', lead, challenger: { ...lead, provider: 'amp' } }));
+  let r = reviewers();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /already configured; nothing to add/);
+  // Reviewers that need a CLI cannot run here, whether they are configured or still to be added.
+  for (const roles of [{ lead }, { lead: { cli: 'claude' }, challenger: { cli: 'codex' } }, { lead, challenger: { cli: 'codex' } }]) {
+    write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', ...roles }));
+    r = reviewers();
+    assert.notEqual(r.status, 0, JSON.stringify(roles));
+    assert.match(r.stdout + r.stderr, /no reviewer CLI found on PATH/);
+  }
 });

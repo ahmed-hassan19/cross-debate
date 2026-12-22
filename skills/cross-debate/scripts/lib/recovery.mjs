@@ -206,8 +206,8 @@ export function setAttemptPid(home, runId, roundNo, attemptNo, pid) {
     return run;
   });
 }
-/** Poll a running review attempt until it finishes, times out, or its worker dies. */
-export function waitForReview(home, runId, maxWaitMs, pollJudge = null) {
+/** Poll a running review attempt until it finishes, times out, or its worker dies; `wake` ends the wait early. */
+export function waitForReview(home, runId, maxWaitMs, { pollJudge = null, wake = () => false } = {}) {
   const end = Date.now() + maxWaitMs;
   for (;;) {
     const run = loadRun(home, runId);
@@ -230,7 +230,9 @@ export function waitForReview(home, runId, maxWaitMs, pollJudge = null) {
       }
     }
     if (Date.now() >= end) return run;
-    sleepMs(1000);
+    const isWoken = wake();
+    sleepMs(1000); // also lets the second plan reviewer's request arrive with the first
+    if (isWoken) return loadRun(home, runId);
   }
 }
 export function needsUserDecision(run) {
@@ -300,6 +302,7 @@ export const REVIEW_TOOLING = {
   claude: 'Read, Glob, Grep, plus WebSearch and WebFetch when offered (plan mode, no shell)',
   codex: 'Codex read-only sandbox: shell commands that only read (cat, sed -n, rg, git log/diff/show)',
   opencode: 'OpenCode plan agent in read-only mode: inspect files with the available read/search tools; do not request edit or execution permissions',
+  native: 'your file reading and search tools, web lookup if you have it, and shell commands that only read (cat, rg, git log/diff/show). Never edit files or change Git state',
   agy: 'Antigravity file viewing, file search and web search tools only: commands, edits, URLs and MCP are denied',
 };
 // Other delegate-skills implementers are accepted when their relay offers --read-only; that probe is the real guard.
@@ -350,7 +353,7 @@ export function resolveFallbackChain(
       const selected = resolveReviewOverride(cwd, alt, { config });
       resolved.push({ ...selected.reviewer, dials: selected.dials });
     } else if (alt && typeof alt === 'object') {
-      const sig = `inline:${alt.cli}|${alt.model ?? ''}|${alt.effort ?? alt.variant ?? ''}`;
+      const sig = `inline:${alt.cli}|${alt.provider ?? ''}|${alt.model ?? ''}|${alt.effort ?? alt.variant ?? ''}`;
       if (seen.has(sig)) continue;
       seen.add(sig);
       if (!Object.hasOwn(CLI_REGISTRY, alt.cli)) throw usage(`unsupported reviewer ${alt.cli}`);
@@ -386,7 +389,7 @@ function runtimeModels(file, { from = null, to = null, transcript = false } = {}
 export function modelIdentity(dir, requestedModel = null, parsedResult = undefined) {
   const result = (parsedResult !== undefined ? parsedResult : readJsonIfExists(path.join(dir, 'result.json'))) || {};
   const models = runtimeModels(path.join(dir, 'events.jsonl'));
-  return { requestedModel: result.model ?? requestedModel, servedModel: models.length === 1 ? models[0] : null };
+  return { requestedModel: result.model ?? requestedModel, servedModel: result.servedModel ?? (models.length === 1 ? models[0] : null) };
 }
 export function orchestratorModel(home, run) {
   const session = loadSession(home, run.seat, run.sessionId);

@@ -13,6 +13,7 @@ For scope, dirty artifacts, recovery, or hook verification, read [operations](op
 
 **Execution rule.** Claude runs `code review` as a Bash call with `run_in_background: true` and, when it
 completes, reads the result with `code wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `code wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion).
+When `wait` returns `nativeRequests`, you start those reviewers: follow [native](native.md).
 
 1. Complete implementation and run the project's relevant checks before reporting completion.
    Review every change you made before you report it complete. No hook stops a turn that ends with changes you never

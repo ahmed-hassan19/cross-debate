@@ -54,6 +54,9 @@ What is not covered:
 Tried on macOS on 2026-12-22 with Claude: a T3 Code 0.1.17 thread and an Orca 1.4.319 chat. Codex hasn't been tried in
 either app yet.
 
+Your agent can also start the reviewers inside the app, where you can watch them. The installer asks about this when it finds T3
+Code or Orca. Read about the [weaker isolation](configuration.md#native-reviewers) first.
+
 ### Adding another app
 
 An app that only starts the CLIs needs nothing. If it has no plan mode, or gives agents a tool that pushes, add a row to

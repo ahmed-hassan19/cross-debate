@@ -165,7 +165,7 @@ Codex skips new or changed hook definitions until trusted; the installer trusts 
 
 Codex, OpenCode and Antigravity plan-mode Stop passes when the final message has no `<proposed_plan>`; the hook cannot verify a plan that was not emitted in that form.
 
-On OpenCode the plan and code gates run when a session goes idle. A blocked session continues once per user prompt with the gate's reason as a message; if it goes idle again without fixing the problem, it stops. Turns the user stopped, failed turns, sessions waiting for a subagent, and subagent sessions are not gated. Headless `opencode run` sessions are gated like interactive ones. The gates check the session's own directory, so edits made after changing into another worktree are not seen at idle; the Git gate still follows the shell into that worktree.
+On OpenCode the plan and code gates run when a session goes idle. A blocked session continues once per user prompt with the gate's reason as a message; if it goes idle again without fixing the problem, it stops. Turns the user stopped, failed turns, sessions waiting for a subagent, and subagent sessions are not gated. Headless `opencode run` sessions are gated like interactive ones. The session's own directory decides which repository the gates look at, and a review the session began in any worktree of that repository counts; the Git gate still follows the shell into another worktree.
 
 On Antigravity the hooks fire on `agy`'s Stop event, with the same limit of one continuation per user prompt. Failed or cancelled turns, turns waiting for a subagent, and subagent conversations are not gated. Other background commands do not hold the gates back. `agy` does not report plan mode to hooks, so a prompt counts as plan mode when it starts with `/plan`, which `--mode plan` adds by itself. If you enter plan mode another way and the prompt lacks that prefix, the plan gate does not run and the session gets the code reminder. The final message and the start of a new prompt are read from the conversation transcript; if it cannot be read, no reminder is sent and the plan gate passes, while the code gate still runs.
 
@@ -266,6 +266,9 @@ remote-tracking branch are the same commit, so the tool has nothing new to push.
 `code approve-push`, and call the tool again. It is also denied on a detached HEAD, when the remote is unclear (set
 `remote.pushDefault`), with `private: true` (which pushes to another repository), and with the `environmentId` of another
 machine. Uncommitted files do not matter, because the tool never commits.
+
+With `options.nativeReviewers` on, your agent starts the reviewers inside these apps: see [native](native.md). A reviewer's
+session gets no plan reminder and no plan gate while its request is pending. The code Stop gate and the Git gate still apply to it.
 
 Buttons in an app's own window, such as push or create pull request, are the user's own actions. No hook sees them.
 

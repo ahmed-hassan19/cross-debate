@@ -7,15 +7,15 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   CLI, SEATS, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, CLI_REGISTRY,
-  onPath, planLaneNames, usage, parseArgs, debateHome, probeWritable,
+  onPath, reviewerInstalled, planLaneNames, usage, parseArgs, debateHome, probeWritable,
   loadLaneConfig, skillVersion, repositoryScope, opencodeMajor, opencodeVersion, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN, readSettings,
 } from './lib/common.mjs';
 import {
   CONFIG_VERSION, REVIEWER_CLIS, CLAUDE_EFFORT,
   globalConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
 } from './lib/config.mjs';
-import { resolveReviewOverride, diagnostic } from './lib/recovery.mjs';
-import { installedApps, pushToolMatcher } from './lib/apps.mjs';
+import { resolveReviewOverride, resolveFallbackChain, diagnostic } from './lib/recovery.mjs';
+import { APPS, installedApps, pushToolMatcher } from './lib/apps.mjs';
 import { agyEfforts, discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
 import { codexHookStatus } from './lib/codex-hooks.mjs';
 import { agyWorkspaceLaunchers } from './lib/reviewers/agy.mjs';
@@ -214,6 +214,12 @@ export function applyReviewerPairs(current, { planPair, codePair, custom = false
   return next;
 }
 
+const REVIEW_LANES = [...Object.values(PLAN_LANES), ...CODE_REVIEW_LANES];
+/** The agent starts every reviewer itself, so this setup needs no reviewer CLI. */
+export const hasOnlyNativeReviewers = (document) => {
+  const { lanes } = materializeConfig(document);
+  return REVIEW_LANES.every(name => lanes[name]?.implementer === 'native');
+};
 /** Shared interactive reviewer selection used by both `npx cross-debate` and `debate.mjs setup`. */
 export async function chooseReviewers(ui, { available, current }) {
   const ask = async (type, options) => {
@@ -221,8 +227,18 @@ export async function chooseReviewers(ui, { available, current }) {
     if (ui.isCancel(answer)) throw new Error('cancelled');
     return answer;
   };
+  const withNative = async (config) => {
+    const apps = installedApps().map(app => app.label).join(' and ');
+    if (!apps) return config;
+    const nativeReviewers = await ask('confirm', {
+      message: `In ${apps}, let your agent start the reviewers itself, so you can watch them? They then use your own settings and permissions instead of running isolated in the background.`,
+      initialValue: config.options?.nativeReviewers === true,
+    });
+    return nativeReviewers || config.options?.nativeReviewers ? { ...config, options: { ...config.options, nativeReviewers } } : config;
+  };
   const effective = materializeConfig(current).lanes;
-  const complete = ['plan-main', 'plan-debate', 'review-main', 'review-debate'].every(name => effective[name]);
+  const complete = REVIEW_LANES.every(name => effective[name]);
+  if (!available.length && complete) return structuredClone(current);
   const choice = await ask('select', {
     message: 'Who should review your work?',
     options: [
@@ -231,7 +247,7 @@ export async function chooseReviewers(ui, { available, current }) {
     ],
   });
 
-  if (complete && choice === 'default') return structuredClone(current);
+  if (complete && choice === 'default') return withNative(structuredClone(current));
 
   const catalogs = new Map();
   const choosePair = async (stage, initial = []) => {
@@ -286,30 +302,32 @@ export async function chooseReviewers(ui, { available, current }) {
     ],
   }) === 'separate' ? await choosePair('code', planPair) : planPair;
 
-  return applyReviewerPairs(current, { planPair, codePair, custom: choice === 'custom' });
+  return withNative(applyReviewerPairs(current, { planPair, codePair, custom: choice === 'custom' }));
 }
 
 // ---------- reviewers (non-interactive proposal) ----------
 
 export function proposeDefaultConfig(available, current = null, { opencodeModel = null } = {}) {
   const order = REVIEWER_CLIS.filter(c => available.includes(c));
-  if (!order.length) throw usage(`no reviewer CLI found on PATH (${REVIEWER_CLIS.join(', ')})`);
   const leadCli = order[0];
   const challengerCli = order.find(c => c !== leadCli) ?? leadCli;
   const warnings = order.length === 1 ? [`only ${order[0]} is available: supported single-CLI setup; identical model choices limit reviewer diversity`] : [];
   const next = structuredClone(current || { version: CONFIG_VERSION });
   next.version = CONFIG_VERSION;
   const existing = materializeConfig(next).lanes;
+  const needsLead = !existing['review-main'] && !existing['plan-debate'] && !next.lead;
+  const needsChallenger = !existing['review-debate'] && !existing['plan-main'] && !next.challenger;
+  if (!order.length && !hasOnlyNativeReviewers(next)) throw usage(`no reviewer CLI found on PATH (${REVIEWER_CLIS.join(', ')})`);
   const makeSpec = (cli) => (cli === 'opencode' ? (opencodeModel ? { cli, model: opencodeModel } : null) : { cli });
   const templates = {};
   let added = false;
 
-  if (!existing['review-main'] && !existing['plan-debate'] && !next.lead) {
+  if (needsLead) {
     const spec = makeSpec(leadCli);
     if (spec) { next.lead = spec; added = true; }
     else templates.lead = { cli: 'opencode', model: '<provider/model>' };
   }
-  if (!existing['review-debate'] && !existing['plan-main'] && !next.challenger) {
+  if (needsChallenger) {
     const spec = makeSpec(challengerCli);
     if (spec) { next.challenger = spec; added = true; }
     else templates.challenger = { cli: 'opencode', model: '<provider/model>' };
@@ -327,7 +345,7 @@ export function seatPairs(lanes, seats) {
     let note = '';
     if (repeatsPrimary) note = ' (secondary repeats the primary reviewer: supported, with limited model diversity)';
     else if (secondary === seat) note = " (secondary is the seat's own CLI; review runs in a separate session)";
-    return `seat ${seat}: plan reviewers ${primary ?? 'missing'} and ${secondary ?? 'missing'}${note}`;
+    return `seat ${seat}: plan reviewers ${first?.provider ?? primary ?? 'missing'} and ${second?.provider ?? secondary ?? 'missing'}${note}`;
   });
 }
 
@@ -573,7 +591,7 @@ async function onPrompt(ctx, event) {
     state.started = true;
     await decide('session.start', payload);
   }
-  state.reminder = (await decide('session.prompt', payload))?.context ?? null;
+  state.reminder = (await decide('session.prompt', { ...payload, promptText: event.prompt?.text }))?.context ?? null;
 }
 function onContext(event) {
   const reminder = sessions.get(event.sessionID)?.reminder;
@@ -676,7 +694,7 @@ export function reviewFinalReadiness(cwd, config) {
     if (!entry) return null;
     resolveReviewOverride(cwd, OPTIONAL_CODE_FINAL_LANE, { config });
     const bin = CLI_REGISTRY[entry.implementer]?.binary ?? entry.implementer;
-    if (!onPath(bin)) throw usage(`${entry.implementer} is not on PATH`);
+    if (bin !== 'native' && !onPath(bin)) throw usage(`${entry.implementer} is not on PATH`);
     return { lane: OPTIONAL_CODE_FINAL_LANE, ok: true, entry };
   } catch (error) {
     return {
@@ -688,6 +706,11 @@ export function reviewFinalReadiness(cwd, config) {
   }
 }
 
+/** Code lanes that a GitHub PR review cannot use: it skips native reviewers, so each lane needs another one in its chain. */
+function pullRequestGaps(cwd, config, settings) {
+  return [...CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE].filter(lane => config.lanes[lane]?.implementer === 'native'
+    && resolveFallbackChain(cwd, lane, { config, settings }).every(({ implementer }) => implementer === 'native'));
+}
 /** Check the effective reviewers without writing settings or launching a reviewer. */
 export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = {}) {
   let config;
@@ -715,7 +738,7 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
     const entry = config.lanes[lane];
     try {
       resolveReviewOverride(cwd, lane, { config });
-      if (!onPath(entry.implementer)) throw new Error(`reviewer lane ${lane}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
+      if (!reviewerInstalled(entry.implementer)) throw new Error(`reviewer lane ${lane}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
       return { lane, entry, ok: true };
     } catch (error) { return { lane, entry, ok: false, error: error.message }; }
   });
@@ -725,11 +748,11 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
     if (typeof alt === 'string') {
       const entry = config.lanes[alt];
       resolveReviewOverride(cwd, alt, { config });
-      if (!onPath(entry.implementer)) throw new Error(`fallback lane ${alt}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
+      if (!reviewerInstalled(entry.implementer)) throw new Error(`fallback lane ${alt}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
       return { label: alt, entry };
     }
-    const entry = { implementer: alt.cli, source: 'global', ...(alt.model ? { model: alt.model } : {}), ...(alt.effort ? { effort: alt.effort } : {}), ...(alt.variant ? { variant: alt.variant } : {}) };
-    if (!onPath(entry.implementer)) throw new Error(`fallback reviewer ${entry.implementer}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
+    const entry = { implementer: alt.cli, source: 'global', ...(alt.provider ? { provider: alt.provider } : {}), ...(alt.model ? { model: alt.model } : {}), ...(alt.effort ? { effort: alt.effort } : {}), ...(alt.variant ? { variant: alt.variant } : {}) };
+    if (!reviewerInstalled(entry.implementer)) throw new Error(`fallback reviewer ${entry.implementer}: ${entry.implementer} is not on PATH; install it or choose another reviewer`);
     return { label: [alt.cli, alt.model].filter(Boolean).join('/'), entry };
   };
 
@@ -756,9 +779,12 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
   ));
 
   const finalCheck = reviewFinalReadiness(cwd, config);
+  const fallbackOk = fallbackChecks.every(check => check.ok);
   return {
     ok: checks.every(check => check.ok),
-    fallbackOk: fallbackChecks.every(check => check.ok),
+    fallbackOk,
+    nativeReviewers: settings?.nativeReviewers === true,
+    pullRequestGaps: fallbackOk ? pullRequestGaps(cwd, config, settings) : [],
     lanes: config.lanes,
     checks,
     fallbackChecks,
@@ -795,12 +821,12 @@ export async function doctorCommand(flags) {
   const legacyDir = path.join(os.homedir(), '.agents', 'skills', 'debate');
   if (fs.existsSync(legacyDir)) add('warn', 'legacy skill', `old ${legacyDir} directory found; remove it if you no longer need the old skill name`);
   const available = REVIEWER_CLIS.filter(onPath);
-  add(available.length ? 'ok' : 'fail', 'reviewer CLIs', available.join(', ') || 'none on PATH');
+  const { ok: isReady, lanes, checks, fallbackChecks = [], optionalChecks = [], nativeReviewers, pullRequestGaps: gaps = [] } = await reviewerReadiness(cwd, { seats });
+  add(available.length ? 'ok' : isReady ? 'warn' : 'fail', 'reviewer CLIs', available.join(', ') || `none on PATH${isReady ? '; your agent starts every reviewer itself' : ''}`);
   const scope = repositoryScope(cwd);
   add(scope.warnings.length ? 'warn' : 'ok', 'automatic reviews', !scope.identity ? 'off: not a Git repository' : scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? `on: ${scope.configured === null ? 'Git default' : 'explicitly enabled'}${scope.effective ? '' : ' (session off)'}${scope.effective && !scope.gitGate ? ' (git gate off)' : ''}` : 'off: explicit project opt-out');
-  const { lanes, checks, fallbackChecks = [], optionalChecks = [] } = await reviewerReadiness(cwd, { seats });
   const formatBinding = (entry) => (entry
-    ? `${entry.implementer} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''}`
+    ? `${entry.implementer}${entry.provider ? ` ${entry.provider}` : ''} ${entry.model || '(CLI default model)'}${entry.effort ? ` effort=${entry.effort}` : ''}${entry.variant ? ` variant=${entry.variant}` : ''}`
     : '');
   for (const check of optionalChecks) add(check.ok ? 'ok' : 'warn', `optional lane ${check.lane}`, check.ok ? `${formatBinding(check.entry)} (sign-in/provider unverified)` : check.error);
   for (const { lane, entry, ok, error } of checks) {
@@ -818,6 +844,8 @@ export async function doctorCommand(flags) {
   for (const row of agyIsolationRows(cwd, [...checks, ...optionalChecks, ...fallbackChecks])) add(...row);
   if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', `run npx --yes cross-debate in your own terminal, or edit ${globalConfigPath()}`);
   if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', `fix or remove invalid fallback entries in ${globalConfigPath()}`);
+  if (nativeReviewers) add('ok', 'native reviewers', `on: inside ${APPS.map(app => app.label).join(' and ')} your agent starts the reviewers itself, with your own settings and permissions`);
+  if (gaps.length) add('warn', 'GitHub PR reviews', `cannot run: ${gaps.join(', ')} ${gaps.length === 1 ? 'has' : 'have'} only native reviewers, and those reviews need isolated ones; add a claude, codex, opencode or agy fallback`);
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
   if (lanes['review-main'] && lanes['review-debate'] && lanes['review-main'].implementer === lanes['review-debate'].implementer
     && lanes['review-main'].model === lanes['review-debate'].model) add('warn', 'code pairing', 'supported; identical CLI/model choices limit reviewer diversity');
@@ -836,6 +864,7 @@ export async function doctorCommand(flags) {
       if (installed !== null && (installed >= 2 ? 2 : 1) !== shape) add('warn', 'opencode plugin shape', `${file} uses the OpenCode ${shape}.x plugin API but opencode ${installed}.x is installed, so the Git gate does not load; ${reinstall}`);
       else if (opencodeHasSessionHooks() === false) add('warn', 'opencode version', `${opencodeVersion().join('.')}: ${OPENCODE_GIT_GATE_ONLY}`);
       else if (shape === 2 && !text.includes("'session.idle'")) add('warn', 'opencode plugin', `${file} predates the plan and code gates; ${reinstall}`);
+      else if (shape === 2 && !text.includes('promptText')) add('warn', 'opencode plugin', `${file} cannot recognise reviewers your agent starts, so they are told to cross-review themselves; ${reinstall}`);
     }
     const pushMatcher = pushToolMatcher(agent);
     if (present && pushMatcher && !fs.readFileSync(file, 'utf8').includes(pushMatcher)) add('warn', `hooks ${agent}`, `${file} predates the gate for ${pushMatcher}; in your terminal: node ${JSON.stringify(invokedCli())} setup hooks --agent ${agent} --write`);
@@ -863,9 +892,9 @@ export async function runSetup(ui = createPrompt()) {
   const detected = AGENTS.filter(a => fs.existsSync(homes[a]) || onPath(bins[a]));
   ui.intro('cross-debate setup');
   try {
-    if (!available.length) throw new Error(`no reviewer CLI found (${REVIEWER_CLIS.join(', ')}); install one and rerun setup`);
     const file = globalConfigPath();
     const current = readConfigFile(file)?.document ?? { version: CONFIG_VERSION };
+    if (!available.length && !hasOnlyNativeReviewers(current)) throw new Error(`no reviewer CLI found (${REVIEWER_CLIS.join(', ')}); install one and rerun setup`);
     const nextConfig = await chooseReviewers(ui, { available, current });
     const after = `${JSON.stringify(nextConfig, null, 2)}\n`;
     const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';

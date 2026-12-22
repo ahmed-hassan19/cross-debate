@@ -466,7 +466,7 @@ function buildPr(repoDir, tmp, resolved, madeCommit) {
   };
 }
 
-export function snapshotWorkingTree(repoDir, { keep = false, base } = {}) {
+export function snapshotWorkingTree(repoDir, { keep = false, base, parent = os.tmpdir() } = {}) {
   repoDir = path.resolve(repoDir);
   assertWorkTree(repoDir);
   repoDir = gitText(repoDir, ['rev-parse', '--show-toplevel']);
@@ -482,7 +482,7 @@ export function snapshotWorkingTree(repoDir, { keep = false, base } = {}) {
     log('submodule dirty state is not in the snapshot');
   }
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'debate-review-local-'));
+  const tmp = fs.mkdtempSync(path.join(parent, 'debate-review-local-'));
   const cleanupNow = () => {
     if (!keep) fs.rmSync(tmp, { recursive: true, force: true });
   };

@@ -9,6 +9,7 @@ For scope, dirty artifacts, recovery, or hook verification, read [operations](op
 
 **Execution rule.** Claude runs review commands as a Bash call with `run_in_background: true` and, when it
 completes, reads the result with `wait --run "<run>" --max-wait 1s --compact`. Every other host adds `--detach` and polls with `wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion).
+When `wait` returns `nativeRequests`, you start those reviewers: follow [native](native.md).
 
 1. Draft the complete plan. Claude uses its assigned plan file; other hosts may pass the plan on stdin (`--plan -`).
    Both reviewers read the same plan snapshot in parallel. Each lane uses its seat-specific binding

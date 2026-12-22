@@ -93,6 +93,15 @@ npx --yes cross-debate review https://github.com/OWNER/REPO/pull/123 --dry-run
 Both commands use models. Your agent hasn’t verified these findings. Remove `--dry-run` to post
 one comment review on GitHub.
 
+### Watch the reviewers work
+
+In T3 Code and Orca, your agent can start the reviewers as normal threads or workers that you can open and follow. The
+installer asks about it when it finds one of these apps. If your agent can start subagents on the models you want, you can also
+configure reviewers that need no CLI at all.
+
+These reviewers use your own settings and permissions, so they are less isolated than background ones.
+[Set up native reviewers](docs/configuration.md#native-reviewers)
+
 ## When a reviewer hits a usage limit
 
 Give the reviewer a backup model. Cross Debate tries your backups in order when the provider
