@@ -26,6 +26,12 @@ To stop automatic reviews for a repository, run `npx --yes cross-debate scope di
 Finish or explicitly waive any active candidate first. For complete removal, follow the
 [removal steps](../skills/cross-debate/references/operations.md#removal), preserving unrelated settings.
 
+## Agents without their own setup
+
+Any agent that reads skills from `~/.agents/skills` can run reviews when you ask for them. Choose "Another agent" in the
+installer, which installs the skill without hooks. Nothing runs automatically and no commit or push is blocked there, so
+ask for each review. You still need one of the four reviewer CLIs.
+
 ## Troubleshooting
 
 | Check or symptom | Action |

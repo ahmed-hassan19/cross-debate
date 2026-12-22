@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // debate.mjs — the single entrypoint (one permission allowlist entry covers every command).
+import path from 'node:path';
 import { SEATS, runCli, isMainModule, usage, parseArgs, printJson, resolveCwdArg, repositoryScope, changeRepositoryScope, debateHome, ensureHome, statsCommand, skillVersion } from './lib/common.mjs';
 
 const HELP = `debate.mjs — plan cross-review, local candidate review with a push gate, and two-model PR review
@@ -56,7 +57,15 @@ async function review(argv) {
   }
 }
 
+/** Reviewers and Git run inside code that someone else may have written, where a relative PATH entry would find its programs. */
+function dropRelativePath() {
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir));
+  if (dirs.length) process.env.PATH = dirs.join(path.delimiter);
+  else delete process.env.PATH; // an empty PATH searches the current directory too
+}
+
 export async function main(argv) {
+  dropRelativePath();
   const [cmd, ...rest] = argv;
   if ((cmd === 'plan' || cmd === 'code') && rest[0] === 'scope') return runCli(shared, rest);
   switch (cmd) {

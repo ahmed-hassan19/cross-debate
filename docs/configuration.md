@@ -4,7 +4,7 @@ Use `npx --yes cross-debate` to change reviewers. Settings live in one global fi
 `~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`).
 
 Cross Debate supports four built-in read-only reviewer CLIs: `claude`, `codex`, `opencode`, and `agy` (Antigravity).
-Your seat is your host coding agent.
+Your seat is your host coding agent, or `other` for an [agent without its own setup](setup.md#agents-without-their-own-setup).
 
 The installer configures two top-level roles: `lead` (`review-main` and `plan-debate`) and `challenger`
 (`review-debate` and `plan-main`). When you pick reviewers manually, the wizard asks for plan reviewers first,

@@ -1421,9 +1421,17 @@ test('CLI: usage errors exit 2 with JSON; unknown run rejected; path traversal r
   assert.equal(cli('plan', ['review', '--new']).status, 2);
   assert.equal(cli('plan', ['wait', '--run', '../../etc']).status, 2);
   assert.equal(cli('code', ['finish', '--run', '11111111-1111-4111-8111-111111111111']).status, 2);
-  const bad = cli('code', ['begin', '--seat', 'other', '--session', 's', '--cwd', SCRATCH]);
+  const bad = cli('code', ['begin', '--seat', 'elsewhere', '--session', 's', '--cwd', SCRATCH]);
   assert.equal(bad.status, 2);
   assert.equal(bad.json.error.code, 'usage');
+});
+
+test('an agent without its own seat reviews plans and code as `other`, with a session ID it makes up', () => {
+  const repo = makeRepo();
+  assert.match(JSON.stringify(cli('code', ['begin', '--seat', 'other', '--cwd', repo]).json), /--session is required/);
+  const begun = cli('code', ['begin', '--seat', 'other', '--session', 'my-task-1', '--cwd', repo]).json;
+  assert.equal(begun.status, 'awaiting_commit', JSON.stringify(begun));
+  assert.equal(plan.planPreflight('other', repo).ok, true);
 });
 
 // ---------- hooks: plan side ----------

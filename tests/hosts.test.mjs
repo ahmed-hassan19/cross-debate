@@ -41,7 +41,7 @@ common.ensureHome(HOME);
 after(() => { fs.rmSync(SCRATCH, { recursive: true, force: true }); });
 
 function run(args, opts = {}) {
-  return spawnSync(process.execPath, [opts.cli || CLI, ...args], { encoding: 'utf8', cwd: SCRATCH, input: opts.input, env: { ...process.env, ...(opts.env || {}) } });
+  return spawnSync(process.execPath, [opts.cli || CLI, ...args], { encoding: 'utf8', cwd: opts.cwd || SCRATCH, input: opts.input, env: { ...process.env, ...(opts.env || {}) } });
 }
 function enrolledRepo(name) {
   const dir = path.join(SCRATCH, name);
@@ -602,6 +602,38 @@ process.exit(1);
   assert.equal(fs.existsSync(path.join(repo, '.claude', 'settings.json')), true, 'the user checkout is untouched');
 });
 
+test('no program inside the reviewed repository runs because PATH has a relative or empty entry', () => {
+  const repo = enrolledRepo('review-planted'), record = path.join(SCRATCH, 'planted-ran');
+  for (const dir of ['.', 'bin']) for (const name of ['git', 'claude', 'codex', 'opencode', 'agy']) {
+    const file = path.join(repo, dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `#!/bin/sh\necho ${dir}/${name} >> '${record}'\nexit 1\n`, { mode: 0o755 });
+  }
+  commitAllIn(repo, 'feat: tools');
+  const mixed = 'bin:/usr/bin:/bin';
+  for (const [PATH, cli] of [[mixed, 'claude'], [mixed, 'codex'], [mixed, 'opencode'], [mixed, 'agy'], [':/usr/bin:/bin', 'codex'], ['/usr/bin:/bin:.', 'codex'], ['bin', 'codex'], ['', 'codex']]) {
+    const r = run(['review', '--local', '--repo-dir', repo, '--base', 'HEAD~1', '--main', cli, '--debate', cli], { cwd: repo, env: { PATH } });
+    assert.equal(r.status, 1, r.stderr);
+    assert.equal(fs.existsSync(record), false, `PATH="${PATH}" with ${cli} ran ${fs.existsSync(record) && fs.readFileSync(record, 'utf8')}`);
+    assert.match(r.stderr, new RegExp(cli), 'the review got as far as starting the reviewer');
+  }
+});
+
+test('review refuses to run while a Git variable points every command at one repository', () => {
+  const repo = enrolledRepo('review-git-dir');
+  fs.writeFileSync(path.join(repo, 'app.js'), 'export const z = 3;\n');
+  const state = () => ['symbolic-ref HEAD', 'status --porcelain', 'worktree list'].map(args => spawnSync('git', args.split(' '), { cwd: repo, encoding: 'utf8' }).stdout);
+  const before = state();
+  for (const [name, value] of [['GIT_DIR', path.join(repo, '.git')], ['GIT_WORK_TREE', repo], ['GIT_INDEX_FILE', path.join(repo, '.git', 'index')]]) {
+    for (const target of [['--local', '--repo-dir', repo, '--base', 'HEAD'], ['https://github.com/owner/name/pull/1', '--dry-run']]) {
+      const r = run(['review', ...target], { cwd: repo, env: { [name]: value } });
+      assert.equal(r.status, 1, r.stderr);
+      assert.deepEqual(state(), before, `${name} let the review change the user's repository`);
+      assert.match(r.stderr, new RegExp(`unset ${name}`));
+    }
+  }
+});
+
 test('review refuses a checkout-provided .debate-review entry instead of writing through it', () => {
   const repo = enrolledRepo('review-symlink');
   const outside = path.join(SCRATCH, 'outside-target');
@@ -669,6 +701,11 @@ test('reviewer JSON survives a ``` fence inside a JSON string, and the last pars
   assert.deepEqual(common.extractJson(message), doc);
   assert.throws(() => extractJson('```json\n{"broken": \n```'), /no parseable JSON block/);
   assert.deepEqual(extractJson('prefix {"bare": 1} suffix'), { bare: 1 });
+  // Gemini escapes Markdown characters, which JSON does not allow. Its text is kept as written.
+  const escaped = String.raw`{"claim": "call \`run\` on C:\\dir, \"now\"\n\u00e9 \$1 \New \u12"}`;
+  const kept = 'call \\`run\\` on C:\\dir, "now"\n\u00e9 \\$1 \\New \\u12';
+  assert.throws(() => JSON.parse(escaped));
+  for (const text of [`\`\`\`json\n{"old": true}\n\`\`\`\n\`\`\`json\n${escaped}\n\`\`\``, `\`\`\`json\n${escaped}`, escaped]) assert.deepEqual(extractJson(text), { claim: kept });
 });
 
 test('a lane resolves in the orchestrator and reaches the native reviewer as explicit dials, never as --lane, with project instructions off', async () => {
