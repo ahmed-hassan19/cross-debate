@@ -24,15 +24,26 @@ function safeLaneToken(name) {
   return String(name || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_');
 }
 
-function archiveRoleDir(srcDir, destDir) {
-  fs.mkdirSync(path.dirname(destDir), { recursive: true });
-  fs.renameSync(srcDir, destDir);
+function relocateResult(srcDir, destDir) {
   const resultPath = path.join(destDir, 'result.json');
   if (!fs.existsSync(resultPath)) return;
   try {
     const doc = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
     if (relocateResultPaths(doc, srcDir, destDir)) writeJson(resultPath, doc);
-  } catch { /* retain archived result.json as-is */ }
+  } catch { /* retain result.json as-is */ }
+}
+
+function archiveRoleDir(srcDir, destDir) {
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  fs.renameSync(srcDir, destDir);
+  relocateResult(srcDir, destDir);
+}
+
+/** Copy a finished stage of an earlier attempt, so that the new attempt's artifacts are complete on their own. */
+export function reuseStageDir(srcDir, destDir) {
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.cpSync(srcDir, destDir, { recursive: true });
+  relocateResult(srcDir, destDir);
 }
 
 /**

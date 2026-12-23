@@ -146,7 +146,7 @@ function workflowAggregate(runs) {
       for (const attempt of round.attempts) {
         seen.add('withAttempts');
         if (attempt.status === 'failed') seen.add('withFailures');
-        agents.push(...(attempt.agents?.length ? attempt.agents : attempt.reviewer ? [{ usage: attempt.usage, cost: attempt.cost }] : []));
+        agents.push(...(attempt.agents?.length ? attempt.agents.filter(a => !a.reusedFromAttempt) : attempt.reviewer ? [{ usage: attempt.usage, cost: attempt.cost }] : []));
       }
       if (round.verdict) seen.add('withVerdicts');
       const byId = new Map((round.review?.findings || []).map(f => [f.id, f]));

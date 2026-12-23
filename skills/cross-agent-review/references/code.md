@@ -97,6 +97,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    over `fallbackByCli[cli]`, including explicit `[]` opt-out); every round starts at the primary lane,
    and exhausting the chain spends the retry immediately with all reported reset hints.
    For other reviewer failures, use code review --run "<run>" --retry once per run, with the same execution rule.
+   It runs only the unfinished stages when the commit, settings and inputs are the same.
    After that retry fails, STOP and ask the user. This includes unavailable agents, timeouts,
    service/internal errors, invalid output, and read-only violations (investigate those before any retry).
    Read the recovery procedure in [operations](operations.md). Offer only verified

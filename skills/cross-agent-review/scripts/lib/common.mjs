@@ -1578,6 +1578,7 @@ export function statsRowFromRun(run) {
     for (const attempt of [...round.attempts, ...(round.judge?.attempts || [])]) {
       const list = attempt.agents || (attempt.reviewer ? [{ stage: 'review', ...attempt.reviewer, usage: attempt.usage, cost: attempt.cost, seconds: attempt.seconds, sessionId: attempt.reviewerSessionId, coverage: attempt.coverage }] : []);
       for (const a of list) {
+        if (a.reusedFromAttempt) continue; // counted in the attempt that ran it
         anyAgent = true;
         agents.push({ round: round.round, attempt: attempt.attempt, stage: a.stage, lane: a.lane, implementer: a.implementer, model: a.model ?? null, requestedModel: a.requestedModel ?? a.model ?? null, servedModel: a.servedModel ?? null, sameModelAsOrchestrator: run.orchestratorModel && a.servedModel ? run.orchestratorModel === a.servedModel : null, dials: a.dials ?? null, sessionId: a.sessionId ?? null, seconds: a.seconds ?? null, usage: a.usage ?? null, cost: a.cost ?? null, coverage: a.coverage ?? 'unreported', status: a.status ?? attempt.status });
         if (a.usage) { known = addUsage(known || emptyUsage(), a.usage); } else complete = false;
