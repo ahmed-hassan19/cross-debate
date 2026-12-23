@@ -504,16 +504,17 @@ function priorBlockersAllowSkip(findings, debate) {
  * - carried prior blockers must have zero `still_present` reports and unanimous dispositions, and
  * - either neither reviewer reported any findings, or
  * - on a local review stage 2 unanimously confirmed every finding, added no new findings,
- *   every finding is non-blocking, and no finding carries a suggestion patch.
+ *   every finding is non-blocking, and no finding carries a suggestion patch that the caller would show.
+ *   Candidate reviews never show one (`suggestionsShown: false`), so there is no patch for stage 3 to vet.
  */
-export function canSkipFinal(findings, debate, { local = false } = {}) {
+export function canSkipFinal(findings, debate, { local = false, suggestionsShown = true } = {}) {
   if (!priorBlockersAllowSkip(findings, debate)) return false;
   if (findings.findings.length === 0 && debate.new_findings.length === 0) return true;
   if (!local) return false;
   if (debate.new_findings.length !== 0) return false;
   if (debate.verdicts.length !== findings.findings.length) return false;
   if (!debate.verdicts.every(v => v.verdict === 'confirm')) return false;
-  return findings.findings.every(f => f.severity !== 'blocking' && f.suggestion === undefined);
+  return findings.findings.every(f => f.severity !== 'blocking' && (!suggestionsShown || f.suggestion === undefined));
 }
 
 /** Synthesize a valid debate-review.final.v1 document when stage 3 is skipped deterministically. */
@@ -944,7 +945,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
     }
 
     let finalDoc;
-    if (canSkipFinal(findings, debate, { local: Boolean(opts.local) })) {
+    if (canSkipFinal(findings, debate, { local: Boolean(opts.local), suggestionsShown: opts.suggestionsShown !== false })) {
       const synthesized = synthesizeUnanimousFinal(pr.head, findings, debate, { priorBlockerIds: carriedBlockerIds });
       warn(synthesized.warnings);
       finalDoc = synthesized.doc;

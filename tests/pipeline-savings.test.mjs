@@ -63,9 +63,17 @@ test('canSkipFinal restricts non-empty unanimous shortcut to local non-blocking 
   const withBlocker = { ...advisory, findings: [{ ...advisory.findings[0], severity: 'blocking' }, advisory.findings[1]] };
   assert.equal(canSkipFinal(withBlocker, confirmAll, { local: true }), false);
 
-  // Any suggested patch -> never skips.
+  // A suggested patch that the review would show -> never skips.
   const withSuggestion = { ...advisory, findings: [{ ...advisory.findings[0], suggestion: 'export const x = 2;' }, advisory.findings[1]] };
   assert.equal(canSkipFinal(withSuggestion, confirmAll, { local: true }), false);
+
+  // Candidate reviews drop the patch -> skips, unless anything else needs stage 3.
+  const unseen = { local: true, suggestionsShown: false };
+  assert.equal(canSkipFinal(withSuggestion, confirmAll, unseen), true);
+  assert.equal(canSkipFinal(withSuggestion, confirmAll, { ...unseen, local: false }), false);
+  assert.equal(canSkipFinal({ ...withSuggestion, findings: [{ ...withSuggestion.findings[0], severity: 'blocking' }, advisory.findings[1]] }, confirmAll, unseen), false);
+  assert.equal(canSkipFinal(withSuggestion, { ...confirmAll, verdicts: [{ id: 'F1', verdict: 'downgrade', reason: 'patch is wrong' }, confirmAll.verdicts[1]] }, unseen), false);
+  assert.equal(canSkipFinal(withSuggestion, { ...confirmAll, new_findings: [{ id: 'D1' }] }, unseen), false);
 
   // Any dispute or D* finding -> never skips.
   assert.equal(canSkipFinal(advisory, { ...confirmAll, verdicts: [{ id: 'F1', verdict: 'downgrade', reason: 'minor' }, confirmAll.verdicts[1]] }, { local: true }), false);

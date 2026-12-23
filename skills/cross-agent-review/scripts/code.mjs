@@ -624,6 +624,7 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       debateLane: run.laneOverrides?.debate || 'review-debate',
       ...(finalLane ? { finalLane } : {}),
       globalLanesOnly: true,
+      suggestionsShown: false, // joinBackendFindings leaves patches out of what the agent gets
       outDir: backendDir,
       timeout: run.timeout,
       native,
