@@ -445,12 +445,14 @@ function computeRoundDelta({ repoDirForRoles, worktree, prevTree, currTree }) {
 
 // ============================================================ stage reuse
 
+/** Every file under `dir`. The `recursive` option of readdir needs Node 18.17, and any Node 18 is supported. */
+const listFiles = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+  const full = path.join(dir, entry.name);
+  return entry.isDirectory() ? listFiles(full) : entry.isFile() ? [full] : [];
+});
+
 /** Digest of every file under `dir`, by relative path. */
-function digestFiles(dir) {
-  const files = fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
-    .map(entry => path.join(entry.parentPath ?? entry.path, entry.name)).sort();
-  return sha256(JSON.stringify(files.map(file => [path.relative(dir, file), sha256(fs.readFileSync(file))])));
-}
+const digestFiles = dir => sha256(JSON.stringify(listFiles(dir).sort().map(file => [path.relative(dir, file), sha256(fs.readFileSync(file))])));
 
 /** Drop the random part of the inlined-input tags, the only part of a brief that differs between identical runs. */
 const withoutNonce = brief => brief.replace(/untrusted-review-input-[0-9a-f]{16}/g, 'untrusted-review-input');
