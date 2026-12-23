@@ -6,7 +6,7 @@ import { changeRepositoryScope, onPath, parseArgs, repositoryScope, resolveCwdAr
 import { CONFIG_VERSION, REVIEWER_CLIS, activeConfigPath, globalConfigPath, readConfigFile, writeConfigAtomic } from './lib/config.mjs';
 import { installedApps } from './lib/apps.mjs';
 import { discoverModelCatalog } from './lib/model-catalog.mjs';
-import { createPrompt } from './lib/prompt.mjs';
+import { canReadKeys, createPrompt } from './lib/prompt.mjs';
 import { configChanged, createState, projectChanged, runScreen } from './lib/settings-screen.mjs';
 import { chooseReviewers, requireTty } from './setup.mjs';
 
@@ -34,8 +34,6 @@ export function saveSettings(state, opened, cwd) {
   if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.debate-bak`);
   writeConfigAtomic(file, state.config);
 }
-
-export const canShowScreen = (stdin = process.stdin, env = process.env) => typeof stdin.setRawMode === 'function' && env.TERM !== 'dumb';
 
 /** What the screen starts from. Asking the CLIs for their models takes a moment, so it says so. */
 export async function screenState(config, { project = null, proposal = false } = {}) {
@@ -69,7 +67,7 @@ export async function main(argv) {
   if (flags.help) { process.stdout.write(HELP); return 0; }
   requireTty('settings');
   const cwd = resolveCwdArg(flags.cwd ?? process.cwd()), opened = openSettings();
-  if (!canShowScreen()) { await askQuestions(opened, cwd); return 0; }
+  if (!canReadKeys()) { await askQuestions(opened, cwd); return 0; }
   const { identity, enabled } = repositoryScope(cwd);
   const saved = runScreen(await screenState(opened.config, { project: identity && { path: identity.worktreeRoot, enabled } }), state => saveSettings(state, opened, cwd));
   if (!saved) process.stdout.write('No settings changed.\n');

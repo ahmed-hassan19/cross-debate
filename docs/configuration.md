@@ -82,8 +82,8 @@ for secrets, validates the answers and issues the receipt.
 
 There are two ways to turn it on:
 
-- `"options": { "nativeReviewers": true }` uses it for plan and local code reviews inside T3 Code and Orca. The installer asks
-  about it when it finds one of them. In other apps you can then ask your agent for a native review.
+- `"options": { "nativeReviewers": true }` uses it for plan and local code reviews inside T3 Code and Orca. It is a row in
+  the [settings screen](setup.md#change-settings-or-turn-reviews-off-for-a-project) when one of them is installed. In other apps you can then ask your agent for a native review.
 - A native lane always uses it, so that reviewer needs no CLI. `provider` and `model` are both required:
 
 ```json

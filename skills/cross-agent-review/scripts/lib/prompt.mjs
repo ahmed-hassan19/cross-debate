@@ -47,6 +47,8 @@ export function readKey() {
     if (!key.startsWith('\x1b')) return key;
   }
 }
+/** Whether this terminal can hand over single keys. If not, people type a line instead, which also suits screen readers. */
+export const canReadKeys = (stdin = process.stdin, env = process.env) => typeof stdin.setRawMode === 'function' && env.TERM !== 'dumb';
 /** Run `fn` with keys delivered one by one and not echoed. `fn` gets a function that lifts this while a line is typed. */
 export function withRawMode(fn, stdin = process.stdin) {
   const within = (raw, run) => {
@@ -76,7 +78,8 @@ const dim = (s, tty) => (tty ? `\x1b[2m${s}\x1b[0m` : s);
  * Create a lightweight async prompt UI compatible with the installer's interactive contract.
  * Pass `read` / `write` overrides in tests to script interactive sessions deterministically.
  */
-export function createPrompt({ read = readLine, write = (s) => process.stdout.write(s), tty = Boolean(process.stdout.isTTY) } = {}) {
+export function createPrompt({ read = readLine, write = (s) => process.stdout.write(s), tty = Boolean(process.stdout.isTTY),
+  press = read === readLine && canReadKeys() ? () => withRawMode(readKey) : null } = {}) {
   const log = {
     info: (msg) => write(`  ${msg}\n`),
     warn: (msg) => write(`  ! ${msg}\n`),
@@ -84,6 +87,7 @@ export function createPrompt({ read = readLine, write = (s) => process.stdout.wr
 
   return {
     isCancel,
+    readsKeys: Boolean(press),
     log,
     intro: (title) => write(`\n${bold(title, tty)}\n`),
     outro: (msg) => write(`\n${bold(msg, tty)}\n`),
@@ -173,6 +177,19 @@ export function createPrompt({ read = readLine, write = (s) => process.stdout.wr
         const error = validate ? validate(value) : undefined;
         if (!error) return value;
         write(`  ${error}\n`);
+      }
+    },
+
+    /** One key out of `keys` (`enter` or a letter), or q to cancel. Without single keys, the letter and Enter. */
+    async key({ message, keys }) {
+      write(`\n${bold(message, tty)} `);
+      for (;;) {
+        const raw = press ? press() : await read();
+        const key = press ? raw : raw === null || raw === undefined ? 'cancel' : raw.trim().toLowerCase() || 'enter';
+        if (press && (key === 'cancel' || key === 'q' || keys.includes(key))) write('\n');
+        if (key === 'cancel' || /^(q|quit)$/.test(key)) return CANCEL;
+        if (keys.includes(key)) return key;
+        if (!press) write('  Type one of the letters above and press Enter: ');
       }
     },
 

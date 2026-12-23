@@ -197,16 +197,81 @@ test('the upgrade waits for a running review, and ignores finished, dead and ver
 
 test('the installer names what it removes, which agents to restart, and where the settings went', async () => {
   installOld(['claude', 'cursor']);
-  const notes = {};
+  const notes = {}, keys = ['c', 'd', 'enter'];
+  let offered;
   const ui = {
-    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; },
-    multiselect: async () => ['claude'], select: async () => 'default', confirm: async () => true, cancel: message => assert.fail(message),
+    intro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; }, key: async () => keys.shift(),
+    multiselect: async ({ initialValues }) => { offered = initialValues; return ['claude']; }, select: async () => 'default', cancel: message => assert.fail(message),
   };
   assert.equal(await install(ui, home), 0);
-  assert.match(notes['Ready to install'], /~\/\.agents\/skills\/cross-debate \(remove, from cross-debate\)/);
-  assert.match(notes.Next, /Moved from cross-debate\. Restart Claude Code, Cursor now/, 'also one it was only removed from');
+  assert.deepEqual(offered, ['claude', 'cursor'], 'an upgrade starts from the agents that had it');
+  assert.match(notes[''], /This moves cross-debate to its new name\. Your reviewers, other settings and review history are kept\./);
+  assert.match(notes.Details, /~\/\.agents\/skills\/cross-debate \(remove, from cross-debate\)/);
+  assert.match(notes.Next, /Installed for Claude Code\.\nRestart Claude Code and Cursor now: sessions left open have no reviews/, 'also one it was only removed from');
   assert.match(notes.Next, /settings are now in ~\/\.config\/cross-agent-review\/config\.json\. The old ~\/\.config\/cross-debate\/config\.json is no longer used/);
   assert.deepEqual(json(config).lanes, oldConfig.lanes);
+});
+
+/** Runs the installer with these keys, and returns the notes and questions it showed. */
+async function upgradeWith({ keys = ['enter'], hosts } = {}) {
+  const notes = {}, questions = [];
+  let cancelled = null;
+  const ui = {
+    intro() {}, log: { info() {}, warn() {} }, isCancel: value => value === 'cancel', note: (text, title) => { notes[title] = text; },
+    key: async question => { questions.push(question); return keys.shift(); }, cancel: message => { cancelled = message; },
+    multiselect: async ({ initialValues }) => hosts ?? initialValues, select: async () => 'default', confirm: async () => false,
+  };
+  assert.equal(await install(ui, home), 0);
+  return { notes, questions, cancelled };
+}
+
+test('Enter offers to keep the current reviewers, and keeps every reviewer setting', async () => {
+  installOld(['claude']);
+  const { notes, questions } = await upgradeWith();
+  assert.equal(questions[0].message, 'Install?  Enter keep my current reviewers · c change · d details · q quit');
+  assert.match(notes[''], /new name\. Your reviewers, other settings and review history are kept\./);
+  assert.deepEqual({ ...json(config), version: null }, { ...oldConfig, version: null });
+
+  const again = await upgradeWith({ keys: ['cancel'] });
+  assert.match(again.questions[0].message, /Enter keep my current reviewers/, 'a later update offers it too');
+  assert.match(again.notes[''], /^Your current reviewers and other settings are kept\.$/m);
+});
+
+test('an upgrade without a settings file does not claim to keep reviewers', async () => {
+  installOld(['claude']);
+  fs.rmSync(legacyConfig);
+  const { notes, questions } = await upgradeWith();
+  assert.equal(questions[0].message, 'Install?  Enter yes · c change · d details · q quit');
+  assert.match(notes[''], /new name\. Your review history is kept\./);
+});
+
+test('the installer counts plan reviewers in the quota line, and says where to change a lane it cannot run', async () => {
+  installOld(['claude']);
+  write(legacyConfig, JSON.stringify({ version: oldConfig.version, lead: { cli: 'claude' }, challenger: { cli: 'claude' }, lanes: { 'plan-main-claude': { cli: 'codex' } } }));
+  assert.match((await upgradeWith({ keys: ['cancel'] })).notes[''], /use your Claude Code and Codex quota/);
+
+  write(legacyConfig, JSON.stringify({ version: oldConfig.version, lead: { cli: 'claude' }, challenger: { cli: 'codex' }, lanes: { 'plan-main-claude': { cli: 'agy' } } }));
+  const { notes, questions } = await upgradeWith({ keys: ['cancel'] });
+  assert.deepEqual(questions[0].keys, ['c', 'd']);
+  assert.match(notes[''], /plan-main-claude: agy is not on PATH.*\n {2}To change plan-main-claude, edit "lanes" in ~\/\.config\/cross-debate\/config\.json and rerun\./);
+});
+
+test('with settings under both names, the installer says which file it uses', async () => {
+  installOld(['claude']);
+  write(config, JSON.stringify({ version: 'cross-agent-review.config.v1', lead: { cli: 'codex' }, challenger: { cli: 'claude' } }));
+  const { notes } = await upgradeWith();
+  assert.match(notes[''], /^Reviewers come from ~\/\.config\/cross-agent-review\/config\.json\. The older ~\/\.config\/cross-debate\/config\.json is not used\.$/m);
+  assert.doesNotMatch(notes.Next, /Your settings are now in/);
+  assert.deepEqual(json(config).lead, { cli: 'codex' });
+});
+
+test('an old installation whose folder is already gone still counts as an upgrade', async () => {
+  installOld(['claude']);
+  fs.rmSync(oldSkill, { recursive: true });
+  fs.rmSync(at('.claude/skills/cross-debate'));
+  const { notes } = await upgradeWith({ keys: ['c', 'enter'], hosts: ['claude', 'codex'] });
+  assert.match(notes.Next, /Restart Claude Code and Codex now: sessions left open have no reviews/, 'the agent added now needs it too');
+  assert.match(notes.Next, /settings are now in ~\/\.config\/cross-agent-review\/config\.json/);
 });
 
 test('settings changed in the old file while the installer is open are not lost', async () => {
@@ -214,9 +279,7 @@ test('settings changed in the old file while the installer is open are not lost'
   const changed = JSON.stringify({ ...oldConfig, lead: { cli: 'codex' } });
   let failure = '';
   const ui = {
-    intro() {}, note() {}, isCancel: () => false, multiselect: async () => ['claude'],
-    select: async () => { write(legacyConfig, changed); return 'default'; },
-    confirm: async () => assert.fail('changed settings must be rejected before Apply'), cancel: message => { failure = message; },
+    intro() {}, note() {}, isCancel: () => false, key: async () => { write(legacyConfig, changed); return 'enter'; }, cancel: message => { failure = message; },
   };
   assert.equal(await install(ui, home), 1);
   assert.match(failure, /Reviewer settings changed/);
