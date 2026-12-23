@@ -587,24 +587,52 @@ function isPlaceholder(value) {
   return PLACEHOLDER_MASK.test(value) || VARIABLE_REFERENCE.test(value)
     || (PLACEHOLDER_PHRASE.test(phrase) && (Boolean(bracketed) || PLACEHOLDER_MARKER.test(phrase)));
 }
-/** The value must be the whole expression: `"test" + "…"` or `"test" || "…"` can still carry a real key. */
-function isPlaceholderAssignment(match, rest) {
+// How a line can start when it does not continue the expression before it. Quotes, operators and anything unknown can.
+const NEW_STATEMENT = /^(?:(?!(?:or|and|xor|if|else|unless)\b)[\w$@]|(?:if|else)\b.*[:{]$|[,;)}\]>[{<*-]|```)/i;
+/**
+ * The value must be the whole expression: `"test" + "…"` or `"test" || "…"` can still carry a real key, also when the
+ * expression continues after a comment or on a later line. `following` holds the lines after the matched text.
+ */
+function isPlaceholderAssignment(match, rest, following) {
   const [, open, value, close] = /(['"])([^'"]+)(['"])$/.exec(match);
-  return open === close && isPlaceholder(value) && /^[ \t\r]*(?:$|\n|[,;)}\]`#>]|\/[/*>])/.test(rest);
+  if (open !== close || !isPlaceholder(value)) return false;
+  // Drops comments, which can stand between the parts of an expression. An unclosed block comment stays and blocks.
+  const code = line => line.replace(/^(?:\s*\/\*.*?\*\/)+/, '').trim().replace(/^(?:\/\/|#).*/, '');
+  const [sameLine, ...later] = rest.split('\n');
+  const tail = code(sameLine);
+  if (tail) return /^(?:[,;)}\]`>]|\/>)/.test(tail);
+  for (const lines of [later, following]) {
+    for (const line of lines) {
+      const next = code(line);
+      if (next) return NEW_STATEMENT.test(next);
+    }
+  }
+  return true;
 }
 /** Whether a rule finds a secret. Every match counts, so a placeholder cannot hide a real key later in the text. */
-function hasSecret({ pattern, exempt }, value) {
+function hasSecret({ pattern, exempt }, value, following) {
   if (!exempt) return pattern.test(value);
-  return [...value.matchAll(new RegExp(pattern, `${pattern.flags}g`))].some(m => !exempt(m[0], value.slice(m.index + m[0].length)));
+  return [...value.matchAll(new RegExp(pattern, `${pattern.flags}g`))].some(m => !exempt(m[0], value.slice(m.index + m[0].length), following()));
 }
-/** Kinds of secret that a text seems to contain. Never the values. */
-export const secretKinds = value => SECRET_PATTERNS.filter(rule => hasSecret(rule, value)).map(({ name }) => name);
+/** Kinds of secret that a text seems to contain. Never the values. `following` returns the lines after the text. */
+export const secretKinds = (value, following = () => []) => SECRET_PATTERNS.filter(rule => hasSecret(rule, value, following)).map(({ name }) => name);
+/** The lines after entry `i` in its hunk, as they read on one side of the diff: '+' for the new file, '-' for the old. */
+function* linesAfter(entries, i, side) {
+  for (let k = i + 1; k < entries.length && !['diff', 'header', 'hunk'].includes(entries[k].kind); k++) {
+    const { kind, raw } = entries[k];
+    if (kind !== 'note' && raw[0] !== (side === '+' ? '-' : '+')) yield raw.slice(1);
+  }
+}
 /** Scan a unified diff (added, removed and context lines). Returns redacted hits only: pattern, file, diff line. */
 export function scanDiffForSecrets(diffText) {
   const hits = [];
-  for (const e of diffEntries(diffText)) {
+  const entries = [...diffEntries(diffText)];
+  for (const [i, e] of entries.entries()) {
     if (e.kind === 'diff' || e.kind === 'header' || e.kind === 'hunk') continue;
-    for (const name of secretKinds(e.raw)) hits.push({ pattern: name, file: e.file, diffLine: e.index + 1 });
+    // A context line belongs to both files, and either can continue its expression.
+    const sides = '+-'.includes(e.raw[0] || ' ') ? [e.raw[0]] : ['+', '-'];
+    const names = new Set(sides.flatMap(side => secretKinds(e.raw, () => linesAfter(entries, i, side))));
+    for (const name of names) hits.push({ pattern: name, file: e.file, diffLine: e.index + 1 });
   }
   return hits;
 }
