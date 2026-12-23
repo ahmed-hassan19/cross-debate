@@ -40,8 +40,8 @@ function shared(argv) {
 
 export function scopeSummary(r) {
   const lines = [r.identity
-    ? `debate is ${r.enabled ? 'enabled' : 'disabled'} for ${r.identity.worktreeRoot}${r.enabled && !r.effective ? ', but automation is off' : ''}`
-    : 'debate is disabled here: this directory is not a Git worktree'];
+    ? `Automatic reviews are ${r.enabled ? 'on' : 'off'} in ${r.identity.worktreeRoot}${r.enabled && !r.effective ? ', but paused everywhere' : ''}`
+    : 'Automatic reviews are off here: this folder is not in a Git repository'];
   if (r.effective && r.gitGate === false) lines.push('git gate is off (debate.gitGate=false): commits and pushes are not enforced');
   for (const w of r.warnings || []) lines.push(`warning: ${w}`);
   if (r.supersededApprovals) lines.push(`${r.supersededApprovals} pending push approval(s) revoked`);

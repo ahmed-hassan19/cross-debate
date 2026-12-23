@@ -894,9 +894,9 @@ test('setup refuses without a terminal and writes nothing; a missing lane points
 test('scope prints a short summary at a terminal and the full JSON otherwise', async () => {
   const { scopeSummary } = await import(path.join(SCRIPTS, 'debate.mjs'));
   const text = scopeSummary({ identity: { worktreeRoot: '/r' }, enabled: true, effective: true, warnings: [], supersededApprovals: 0, activeCandidates: [] });
-  assert.match(text, /^debate is enabled for \/r\nStart a fresh agent session/);
+  assert.match(text, /^Automatic reviews are on in \/r\nStart a fresh agent session/);
   assert.doesNotMatch(text, /repoKey/);
-  assert.match(scopeSummary({ identity: null, enabled: false, effective: false }), /not a Git worktree/);
+  assert.match(scopeSummary({ identity: null, enabled: false, effective: false }), /not in a Git repository/);
   const repo = enrolledRepo('scope-json-repo');
   const r = run(['scope', 'status', '--cwd', repo]);
   assert.equal(JSON.parse(r.stdout).enabled, true, 'without a terminal agents still get JSON');

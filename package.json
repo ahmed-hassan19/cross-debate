@@ -1,6 +1,6 @@
 {
   "name": "cross-agent-review",
-  "version": "0.9.1",
+  "version": "1.0.0",
   "description": "Cross-agent review for plans, code, and pull requests.",
   "type": "module",
   "license": "MIT",
