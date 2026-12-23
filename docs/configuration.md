@@ -1,6 +1,6 @@
 # Reviewer configuration
 
-Use `npx --yes cross-debate` to change reviewers. Settings live in one global file:
+Use `npx --yes cross-agent-review settings` to change reviewers. Settings live in one global file:
 `~/.config/cross-agent-review/config.json` (or `$XDG_CONFIG_HOME/cross-agent-review/config.json`).
 
 Cross-Agent Review supports four built-in read-only reviewer CLIs: `claude`, `codex`, `opencode`, and `agy` (Antigravity).
@@ -8,8 +8,8 @@ Your seat is your host coding agent, or `other` for an [agent without its own se
 Your agent can also [start reviewers itself](#native-reviewers).
 
 The installer configures two top-level roles: `lead` (`review-main` and `plan-debate`) and `challenger`
-(`review-debate` and `plan-main`). When you pick reviewers manually, the wizard asks for plan reviewers first,
-then lets you reuse them for code reviews or set separate code lanes under `lanes`.
+(`review-debate` and `plan-main`). The settings screen changes these two. To use other reviewers for plans, for code or for
+one host, set them under `lanes` in the file; the screen names them and leaves them as they are.
 
 | Lane | Default role | Purpose |
 |---|---|---|
@@ -45,7 +45,7 @@ These are complete `cross-agent-review.config.v1` documents:
 After editing `~/.config/cross-agent-review/config.json`, validate it with:
 
 ```sh
-npx --yes cross-debate setup doctor
+npx --yes cross-agent-review setup doctor
 ```
 
 ## Precedence
@@ -71,8 +71,32 @@ a broken seat override fails preflight instead of falling back to the shared lan
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
 | `~/.cache/debate-review/` | Standalone PR and local review artifacts |
 
-`npx --yes cross-debate stats --since 30d` shows local review statistics. Its `gates` section counts how often
+`npx --yes cross-agent-review stats --since 30d` shows local review statistics. Its `gates` section counts how often
 automatic gates denied or blocked an action, grouped by plan or code, hook event, and hook note.
+
+## Backups for usage limits
+
+Give a reviewer a backup model, and cross-agent-review tries your backups in order when the provider reports a rate limit.
+A timeout or a bad response doesn't switch models. Each new round starts with your first choice again.
+
+The [settings screen](setup.md#change-settings-or-turn-reviews-off-for-a-project) sets one backup. For more control, edit
+`config.json`: `fallbackByCli` backs up every reviewer of a CLI, `fallbackLanes` a single lane, and `fallbacks` can sit
+directly on `lead`, `challenger` or an entry under `lanes`.
+
+```json
+{
+  "version": "cross-agent-review.config.v1",
+  "lead": { "cli": "codex" },
+  "challenger": { "cli": "claude" },
+  "fallbackByCli": {
+    "codex": [{ "cli": "opencode", "model": "provider/model-id" }]
+  }
+}
+```
+
+This backs up Codex reviewers for plans, commits and pull requests. `fallbackLanes` and inline `fallbacks` take priority
+over `fallbackByCli`. See [recovery](../skills/cross-agent-review/references/operations.md#reviewer-failure-and-recovery)
+for what happens when every backup fails.
 
 ## Native reviewers
 
@@ -100,7 +124,7 @@ Native reviewers are less strict than background ones:
   review PRs; `setup doctor` warns when one is missing.
 
 If your agent can't start a reviewer, the review runs in the background when that CLI is installed.
-Versions up to 0.9.1 reject a config file that contains these settings.
+Versions before 1.0 reject a config file that contains these settings.
 
 ## Optional lanes (`plan-judge` and `review-final`)
 

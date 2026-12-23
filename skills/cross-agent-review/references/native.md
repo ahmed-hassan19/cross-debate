@@ -26,6 +26,8 @@ GitHub PR reviews and standalone `review` commands never use it. They need isola
 4. When a reviewer finishes, save its complete final message, unedited, with your file tool to the file its `submit` command
    names, then run that command. Never pass the message through a heredoc or `echo`: the shell could run what the reviewer
    wrote. `--provider` and `--model` name what really ran; spell them as in the request when they match.
+   If the app shows only part of the message, as Orca does without its status hooks, copy it from the reviewer's own session:
+   Claude Code's transcript under `~/.claude/projects`, or `opencode session export <id>`. Find the session by the request ID.
 5. If a reviewer can't be started, or ends without an answer, run the `ifItCannotStart` command with the reason. The
    review then runs in the background when that CLI is installed, and doesn't use up the retry.
 6. Run `wait` again. A code review sends up to three requests, one after another. Without `nativeRequests`, the output is the
@@ -46,8 +48,8 @@ Use a read-only or plan mode where there is one.
 
 | App or host | How |
 |---|---|
-| T3 Code | `delegate_task` with `role: "review"`, `interactionMode: "plan"`, `isolation: "shared"`, `mode: "async"` and the provider and model as `target` |
-| Orca | `orca orchestration run-create`, `task-create --spec "<task>"`, then `worker-start --task <id> --worktree current --agent <provider>`; it has no read-only option |
+| T3 Code | `delegate_task` with `role: "review"`, `interactionMode: "plan"`, `isolation: "shared"`, `mode: "async"` and the provider and model as `target`. `orchestrator_capabilities` with `search` finds models its short list leaves out |
+| Orca | `orca orchestration run-create --objective "<review>"`, `task-create --run <id> --spec "<task>"`, then `worker-start --run <id> --task <id> --worktree current --agent <provider> --model <model>`; it has no read-only option |
 | Claude Code | The Agent tool with a read-only type such as `Explore`, and `model` |
 | Codex | `spawn_agent` without the conversation history |
 | OpenCode | The task tool with a read-only subagent |

@@ -130,6 +130,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
      "checks":[{"command":"<project check>","result":"passed"}]
    }
    Use wrapper-returned IDs; validate withdrawn findings instead of automatically discarding them.
+   Omit `change` for anything you didn't fix, in `missed` too; it is rejected while the candidate is unchanged.
    node "<cross-agent-review-dir>/scripts/debate.mjs" code verdict --run "<run>" --round <n> --verdicts "<verdict-file>"
    A declared fix requires an actual candidate tree change; finish refuses next=continue.
    Continue iff a correction requires re-review and round < 3; repeat step 4 with the same run.

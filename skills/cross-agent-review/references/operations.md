@@ -276,7 +276,10 @@ Buttons in an app's own window, such as push or create pull request, are the use
 
 Releases before 1.0 were called `cross-debate`. The installer moves such an installation over: it replaces the hooks,
 removes the old skill folder and its links, and copies `~/.config/cross-debate/config.json` to
-`~/.config/cross-agent-review/config.json`. The old config file stays, so an older release can still be installed again.
+`~/.config/cross-agent-review/config.json`. The old config file stays, so an older release can still be installed again. Use
+`npx --yes cross-debate@0.9.2`: earlier ones can post a pull request review that quotes a secret. The old release does not
+know the new name: remove `~/.agents/skills/cross-agent-review`, each host's own `cross-agent-review`
+skill link and, for Antigravity, the `cross-agent-review` entry in `~/.gemini/config/hooks.json` first.
 Review history, project opt-outs, `DEBATE_*` variables and `debate.*` Git settings keep their names.
 
 The installer refuses while a plan or code review is running. It cannot see `review` runs on a pull request or working

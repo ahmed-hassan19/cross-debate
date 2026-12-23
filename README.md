@@ -1,164 +1,83 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-  <img src="docs/assets/banner-light.svg" alt="Cross Debate" width="960">
-</picture>
+<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. Get your ducks in a row before you ship. Claude Code, Codex and OpenCode check each other’s plans and code.">
 
-## Both reviewers agreed. Would you ship the fix?
+<p align="center">Works with <b>Claude Code</b>, <b>Codex</b> and <b>OpenCode</b> in the terminal, and with Claude Code in <a href="docs/setup.md#apps-t3-code-orca-and-others">T3 Code</a>. Cursor, Antigravity and Orca are experimental.</p>
 
-Across **61 code reviews**, the coding agent checked and dismissed **199 findings** that both reviewers backed.
+```sh
+npx cross-agent-review
+```
 
-Cross Debate gives your agent two reviewers for plans, local commits and GitHub PRs.
-For plans and local commits, your agent checks each claim against the project before acting on it.
+Cross-Agent Review automatically has other coding agents, like Codex or OpenCode, check your agent’s plans before
+coding and its commits before shipping PRs. Your agent then checks what they say and fixes the real problems.
 
-![Example plan review. Two reviewers independently question a checkout retry. Your agent checks the code, revises the plan and can send it back for another round.](docs/assets/plan-review.svg)
+## One review, claim by claim
 
-[Try it](#install) · [Review a commit](#check-the-commit) · [Set up fallbacks](#when-a-reviewer-hits-a-usage-limit) · [Opt out](#choose-which-projects-get-reviews)
+<img src="docs/assets/review.svg" width="960" alt="An example plan: retry checkout after a timeout. A retry can charge twice: orders.py:142 makes a new key, so it’s fixed. The cache write can race: cache.py:88 holds the lock, so it’s dropped. Both reviewers agree: still has to be checked.">
 
-| Before coding | Before pushing |
-| --- | --- |
-| **6 → 8 out of 10**<br>Median first and last scores across 97 multi-round plan reviews | **80%** (289 of 360)<br>Accepted blocking findings marked fixed |
-| **18% → 76%**<br>Share of those plans scoring 8 or higher | **56%** (199 of 355)<br>Code reviews with at least one accepted finding |
-| **98%** (136 of 139)<br>Plan reviews with at least one accepted finding | **1 in 5** (73 of 355)<br>Code reviews that recorded at least one blocker fix |
+1. Your agent finishes a plan or commits a change.
+2. Other agents look for problems and challenge each other’s findings on code.
+3. Your agent checks every claim against your project and fixes the real ones.
+4. If something changed, it goes back for another round, up to three.
 
-[One maintainer’s field report · December 13, 2026](docs/field-report.md) · [Data](docs/field-report.json)
+A code review takes about 8 minutes and a plan about 15 (medians). Nothing is pushed until you approve it.
 
-The run counts cover reviews with verdicts. Findings can repeat across rounds. Reviewers saw earlier feedback when scoring revised plans.
+## What the reviewers add
+
+<img src="docs/assets/results.svg" width="960" alt="589 blocking problems caught before they shipped: 263 in plans, before any code was written, from 152 plan reviews, and 326 in code, fixed before the push, from 438 code reviews. The typical plan score rose from 6 to 8 or more out of 10. More than 750 points were corrected in the first drafts of 152 plans. Over half of plans had a blocking problem the reviewers caught.">
+
+One of them was in this project: a new log could save a password from a blocked `git push`. The reviewers caught it, and
+it was fixed before the push, [with a test](https://github.com/ahmed-hassan19/cross-agent-review/pull/59).
+
+<sub>From one maintainer’s 152 plan reviews and 438 code reviews, September 10 to December 21, 2026. The coding agent
+confirmed each problem. A problem both reviewers raised counts once; one that came back in a later round counts again.
+The reviewers score the plans; of the 108 plans that took more than one round, the median started at 6 and 82 finished
+at 8 or more. [Field report](docs/field-report.md) · [Data](docs/field-report.json)</sub>
 
 ## Install
 
-On macOS or Linux, install Node.js 22+ and Git. Sign in to at least one reviewer CLI on your PATH
-(`claude`, `codex`, `opencode` or Antigravity's `agy`).
+You need Node.js 22+, Git and at least one signed-in reviewer CLI: `claude`, `codex`, `opencode` or `agy`.
 
 ```sh
-npx --yes cross-debate
+npx cross-agent-review
 ```
 
-Pick your coding agent, choose a **Lead** and a **Challenger**, then select **Apply these changes**.
-One CLI works. Try different model families if you have them. Restart your agent.
+The installer finds your agents, suggests two reviewers and asks once before changing anything. Restart your agent when
+it’s done.
 
 > [!IMPORTANT]
-> The installer adds global hooks. Automatic reviews use your provider quota and default to all Git projects.
-> [Turn off automatic reviews for a project](#choose-which-projects-get-reviews) at any time.
+> Reviews run automatically in every Git project and use your model plans’ quota. Run `npx cross-agent-review off` in a
+> project to stop them there.
 
-### Your first review
+## Choose your reviewers
 
-In Claude Code, Codex, OpenCode 2.2.1+ or Antigravity's `agy` (experimental), enter plan mode in a Git repo and try this prompt.
+```sh
+npx cross-agent-review settings
+```
+
+<img src="docs/assets/settings.svg" width="720" alt="The settings screen in the terminal. Lead: Claude Code. Challenger: Codex. Each has a model and effort. Below: backup at usage limit, check facts online, and reviews on or off for this project.">
+
+One CLI is enough to start. Reviewers from different model families catch more.
+
+## Try it
+
+In plan mode, inside a Git repo:
 
 ```text
 Plan a fix for duplicate orders when a customer retries checkout after a timeout.
 Include a regression test.
 ```
 
-Both reviewers read the same plan in parallel. Your agent checks each finding against the project.
-If the right fix depends on a product decision, your agent can ask you before revising the plan.
+## Commands
 
-**When does the debate stop?** The lower of the two scores counts.
-
-- **8/10 or higher, no blocking findings.** Your agent can finish early if the only edits address non-blocking reviewer feedback or clarify resolved assumptions.
-- **Other changes**, including fixes for issues both reviewers missed, go back for review. The limit is **three rounds** in total.
-- **No edits or round three reached.** Review stops even if the score is below 8. Check the final report for unresolved concerns.
-
-In Cursor (experimental), an older OpenCode or any other agent that reads `~/.agents/skills`, ask explicitly with
-`Use cross-debate to review this plan.`
-
-### Check the commit
-
-Claude Code, Codex, OpenCode 2.2.1+ and `agy` also review local commits before finishing implementation.
-To start that workflow manually, ask your agent directly.
-
-```text
-Use cross-debate to review these changes as a local candidate commit.
-Verify each finding, fix confirmed blockers and keep the commit local.
-```
-
-The Challenger checks the Lead’s findings and looks for missed problems. The Lead settles disagreements.
-Your agent verifies every claim, including ones a reviewer withdrew. It fixes confirmed blockers
-and can send the amended commit back for review, up to three rounds. The 8/10 threshold applies only to plans.
-
-Check the final review status. If review fails, the commit stays open for review until you retry successfully or explicitly waive review.
-Your agent needs your approval for the exact commit and destination before pushing.
-
-### Just want the findings?
-
-Print a review of your working tree, or preview a GitHub review with authenticated `gh`.
-
-```sh
-npx --yes cross-debate review --local --base HEAD
-```
-
-```sh
-npx --yes cross-debate review https://github.com/OWNER/REPO/pull/123 --dry-run
-```
-
-Both commands use models. Your agent hasn’t verified these findings. Remove `--dry-run` to post
-one comment review on GitHub.
-
-### Watch the reviewers work
-
-In T3 Code and Orca, your agent can start the reviewers as normal threads or workers that you can open and follow. The
-installer asks about it when it finds one of these apps. If your agent can start subagents on the models you want, you can also
-configure reviewers that need no CLI at all.
-
-These reviewers use your own settings and permissions, so they are less isolated than background ones.
-[Set up native reviewers](docs/configuration.md#native-reviewers)
-
-## When a reviewer hits a usage limit
-
-Give the reviewer a backup model. Cross Debate tries your backups in order when the provider
-reports a rate limit. A timeout or a bad response won’t switch models. Each new round starts
-with your first choice again.
-
-**Configure backups in `~/.config/cross-debate/config.json`** (or under `$XDG_CONFIG_HOME/cross-debate/config.json`).
-Add `fallbackByCli` for a CLI-wide backup, `fallbackLanes` for a specific lane, or inline `fallbacks` on `lead`,
-`challenger`, or any entry under `lanes`.
-
-```json
-{
-  "version": "cross-debate.config.v1",
-  "lead": { "cli": "codex" },
-  "challenger": { "cli": "claude" },
-  "fallbackByCli": {
-    "codex": [{ "cli": "opencode", "model": "provider/model-id" }]
-  }
-}
-```
-
-This backs up Codex reviewers across plans, commits, and PRs. Lane rules in `fallbackLanes` or inline `fallbacks`
-take priority over `fallbackByCli`. Run `npx --yes cross-debate setup doctor` to validate your config.
-
-[Fallback settings and recovery](skills/cross-agent-review/references/operations.md)
-
-## Choose which projects get reviews
-
-Finish or explicitly waive any active candidate first. Run this from a Git project to turn off automatic reviews for the repo and its linked worktrees.
-You can still request a review in chat.
-
-```sh
-npx --yes cross-debate scope disable
-```
-
-Use `npx --yes cross-debate scope status` to check or `npx --yes cross-debate scope enable` to turn them back on.
-
-To keep reviews but lift the commit and push restrictions for ordinary Git commands, run
-`npx --yes cross-debate scope git-gate disable`. Your agent still needs your approval to push.
-The hook can still block unsupported push commands. Restore the gate with `scope git-gate enable`.
-
-<details>
-<summary>Check your installation</summary>
-
-Run from your project. Replace `codex` with `claude`, `opencode`, `cursor` or `agy` as needed.
-
-```sh
-npx --yes cross-debate setup doctor --agent codex
-```
-
-Check the reviewer choices, project scope and hooks. Verify CLI sign-in separately.
-
-</details>
+| Command | What it does |
+|---|---|
+| `npx cross-agent-review settings` | Change reviewers, models and backups |
+| `npx cross-agent-review off` or `on` | Stop or restart automatic reviews in this project |
+| `npx cross-agent-review check` | Check the installation |
+| `npx cross-agent-review review <PR URL> --dry-run` | Review a GitHub PR without posting anything |
 
 ---
 
-[Setup and removal](docs/setup.md) · [Configure reviewers](docs/configuration.md) · [Hook limits and recovery](skills/cross-agent-review/references/operations.md) · [Contribute](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md) · [MIT](LICENSE)
+[Setup and removal](docs/setup.md) · [Choosing reviewers](docs/configuration.md) · [Hooks and recovery](skills/cross-agent-review/references/operations.md) · [Contribute](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md) · [MIT](LICENSE)
 
 <details>
 <summary>Credits and licenses</summary>

@@ -69,18 +69,22 @@ Keep an inventory there with the capture start/cutoff, ordered source roots, rel
 byte sizes, and SHA-256 digests. Verify those digests before regeneration; never substitute mutable live inputs.
 The inventory and copied files can contain private content and must not enter a commit or public artifact.
 
-Replace the placeholder paths below with the frozen copies; repeat `--archive` in the recorded order:
+Plan reviewers report separately, so a problem both raised is recorded twice. Read the accepted plan findings and list the
+copies to leave out in a private JSON file beside the inventory: `[{"runId": "…", "round": 1, "findingId": "S1"}]`. Where
+only one copy is blocking, list the other one, so that the problem still counts as blocking.
+
+Replace the placeholder paths and the end of the window below; repeat `--archive` in the recorded order:
 
 ```sh
 node scripts/history-report.mjs --home /private/frozen/home --review-cache /private/frozen/review-cache \
-  --archive /private/frozen/archive-1 --format json > /tmp/field-report.json
+  --archive /private/frozen/archive-1 --until 2026-12-22 --repeats /private/frozen/repeats.json --format json > /tmp/field-report.json
 node scripts/history-report.mjs --home /private/frozen/home --review-cache /private/frozen/review-cache \
-  --archive /private/frozen/archive-1 --format markdown > /tmp/field-report.md
+  --archive /private/frozen/archive-1 --until 2026-12-22 --repeats /private/frozen/repeats.json --format markdown > /tmp/field-report.md
 ```
 
 Compare the JSON values with the published aggregate snapshot (whitespace may differ). Record the inventory
 cutoff beside the generated report and link the aggregate JSON. Keep the cohort definitions, coverage, and
-limitations intact. Review public output for private identifiers, paths, hashes, narratives, and quotations;
+limitations intact. Update the numbers in the README and its [results card](docs/branding.md) to match; a test compares the README with the JSON. Review public output for private identifiers, paths, hashes, narratives, and quotations;
 publish only the allowlisted aggregates. Run both `tests/history-report*.test.mjs` suites and the package check.
 Readers can reproduce the computation with their own local records, but cannot independently audit the private
 records behind the published snapshot. This is one maintainer's recorded history, not a comparative benchmark.

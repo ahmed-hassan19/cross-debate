@@ -47,7 +47,7 @@ test('CLI emits deterministic allowlisted aggregates without private text, write
   assert.equal(report.workflows.code.outcomes.other, 1);
   assert.equal(report.workflows.code.findings.recordedFixedBlocking, 1);
   assert.equal(report.workflows.code.recordedAttemptSeconds.missing, 1);
-  assert.deepEqual(Object.keys(report), ['schema', 'dataset', 'coverage', 'workflows', 'statsOnly', 'standalone']);
+  assert.deepEqual(Object.keys(report), ['schema', 'dataset', 'coverage', 'planWithoutRepeats', 'workflows', 'statsOnly', 'standalone']);
   const markdown = invoke([]);
   assert.equal(markdown.status, 0, markdown.stderr);
   assert.equal(markdown.stdout, invoke(['--format', 'markdown']).stdout);
@@ -80,7 +80,26 @@ test('CLI explains exclusions, rejects usage errors, and supports empty historie
   assert.equal(help.status, 0);
   for (const phrase of ['custom --out-dir', 'clones/', 'symlinks', 'No archives', 'No models or network']) assert.ok(help.stdout.includes(phrase), phrase);
   for (const args of [['--unknown'], ['--home'], ['--format', 'csv'], ['--archive', '--format', 'json']]) assert.equal(invoke(args).status, 2, args.join(' '));
+  assert.equal(invoke(['--until', 'yesterday']).status, 2);
   const empty = invoke(['--format', 'json']);
   assert.equal(empty.status, 0, empty.stderr);
   assert.equal(JSON.parse(empty.stdout).dataset.earliestStart, null);
+});
+
+test('CLI reads the private repeats list without printing what is in it', t => {
+  const { root, home, write, invoke } = fixture(t);
+  const list = path.join(root, 'repeats.json'), entry = { runId: secret, round: 1, findingId: secret };
+  write(path.join(home, 'runs', secret, 'run.json'), raw({ kind: 'plan' }));
+  write(list, [entry]);
+  const result = invoke(['--repeats', list, '--until', '2026-01-03', '--format', 'json']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).planWithoutRepeats.repeatsLeftOut, 1);
+  write(list, [{ ...entry, round: 2 }]);
+  const unmatched = invoke(['--repeats', list]);
+  assert.equal(unmatched.status, 1);
+  assert.match(unmatched.stderr, /1 of 1 repeats match no accepted plan finding/);
+  write(list, [{ runId: secret }]);
+  const malformed = invoke(['--repeats', list]);
+  assert.equal(malformed.status, 2);
+  for (const output of [result.stdout, unmatched.stderr, malformed.stderr]) assert.ok(!output.includes(secret));
 });

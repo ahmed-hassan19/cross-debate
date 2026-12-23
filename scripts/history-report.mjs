@@ -11,6 +11,7 @@ const unique = values => new Set(values).size === values.length;
 const decisions = ['confirm', 'modify', 'discard'];
 const statuses = ['new', 'running', 'round_open', 'awaiting_verdict', 'continue', 'stopped', 'review_failed', 'preflight_failed', 'finished'];
 const outcomes = ['passed', 'completed', 'failed', 'waived', 'changed_after_review', 'blocked', 'exhausted_with_blockers', 'bad_output', 'secrets_detected', 'unsupported_state', 'nothing_to_review'];
+class RepeatsError extends Error {}
 const findingsValid = values => Array.isArray(values) && values.every(f => object(f) && text(f.id) && ['blocking', 'non-blocking'].includes(f.severity)) && unique(values.map(f => f.id));
 function validRaw(run) {
   return text(run.runId) && ['plan', 'code'].includes(run.kind) && Array.isArray(run.rounds)
@@ -35,10 +36,10 @@ function validStandalone(run) {
 
 // Only the documented metadata layouts are traversed; filenames and raw fields never reach aggregate output.
 export function readHistory({ home = debateHome(),
-  reviewCache = path.join(os.homedir(), '.cache/debate-review'), archives = [] } = {}) {
+  reviewCache = path.join(os.homedir(), '.cache/debate-review'), archives = [], until = null } = {}) {
   const coverage = { inputFiles: 0, validRawRecords: 0, validStatsRecords: 0, validStandaloneRecords: 0,
     auditRowsIgnored: 0, malformedRecords: 0, unsupportedRecords: 0, symlinksSkipped: 0,
-    duplicateRawRecords: 0, duplicateStatsRecords: 0, statsShadowedByRaw: 0,
+    duplicateRawRecords: 0, duplicateStatsRecords: 0, statsShadowedByRaw: 0, startedAfterWindow: 0,
     selected: { currentRaw: 0, archiveRaw: 0, currentStatsOnly: 0, archiveStatsOnly: 0, standalone: 0 } };
   const inputs = [], raw = new Map(), stats = new Map(), standalone = [];
   const stat = file => { try { const s = fs.lstatSync(file); if (s.isSymbolicLink()) { coverage.symlinksSkipped++; return null; } return s; }
@@ -93,12 +94,18 @@ export function readHistory({ home = debateHome(),
       if (record) { standalone.push(record); coverage.validStandaloneRecords++; }
     }
   }
-  const workflows = [...raw.values()];
-  for (const [id, entry] of stats) { if (raw.has(id)) coverage.statsShadowedByRaw++; else workflows.push(entry); }
+  const selected = [...raw.values()];
+  for (const [id, entry] of stats) { if (raw.has(id)) coverage.statsShadowedByRaw++; else selected.push(entry); }
+  const inWindow = record => {
+    const start = date(record.createdAt || record.startedAt);
+    if (!until || !start || start < until) return true;
+    coverage.startedAfterWindow++; return false;
+  };
+  const workflows = selected.filter(entry => inWindow(entry.record)), reviews = standalone.filter(inWindow);
   workflows.sort((a, b) => a.record.runId < b.record.runId ? -1 : a.record.runId > b.record.runId ? 1 : 0);
   for (const entry of workflows) coverage.selected[entry.source]++;
-  coverage.selected.standalone = standalone.length;
-  return { workflows, standalone, coverage, inputs };
+  coverage.selected.standalone = reviews.length;
+  return { workflows, standalone: reviews, coverage, inputs, until };
 }
 
 function distribution(values, allowed) {
@@ -180,15 +187,40 @@ function workflowAggregate(runs) {
       cacheReadTokens: measure(agents.map(a => a.usage?.cacheRead)), cacheWriteTokens: measure(agents.map(a => a.usage?.cacheWrite)), costUsd: measure(agents.map(a => a.cost)) },
     orchestratorNonAdditive: { inputTokens: measure(runs.map(r => r.orchestratorUsage?.input)), outputTokens: measure(runs.map(r => r.orchestratorUsage?.output)) } };
 }
-export function aggregateHistory(history) {
+// Plan reviewers report separately, so one problem can be recorded twice. `repeats` lists the copies to leave out.
+function withoutRepeats(runs, repeats) {
+  const key = (runId, round, id) => JSON.stringify([runId, round, id]);
+  const listed = new Set(repeats.map(r => key(r.runId, r.round, r.findingId)));
+  const result = { repeatsLeftOut: 0, acceptedBlocking: 0, runsWithAcceptedBlocking: 0, firstRoundCorrected: 0 };
+  for (const run of runs) {
+    let blocking = 0;
+    for (const round of run.rounds) {
+      const verdicts = new Map((round.verdict?.verdicts || []).map(v => [v.id, v]));
+      for (const finding of round.review?.findings || []) {
+        const verdict = verdicts.get(finding.id);
+        if (!['confirm', 'modify'].includes(verdict?.verdict)) continue;
+        if (listed.has(key(run.runId, round.round, finding.id))) { result.repeatsLeftOut++; continue; }
+        if (finding.severity === 'blocking') blocking++;
+        if (round.round === 1 && text(verdict.change)) result.firstRoundCorrected++;
+      }
+    }
+    result.acceptedBlocking += blocking;
+    if (blocking) result.runsWithAcceptedBlocking++;
+  }
+  const unmatched = listed.size - result.repeatsLeftOut;
+  if (unmatched) throw new RepeatsError(`${unmatched} of ${listed.size} repeats match no accepted plan finding`);
+  return result;
+}
+export function aggregateHistory(history, { repeats = null } = {}) {
   const raw = history.workflows.filter(x => x.source.endsWith('Raw')).map(x => x.record);
   const statsOnly = history.workflows.filter(x => x.source.endsWith('StatsOnly')).map(x => x.record);
   const dates = [...history.workflows.map(x => date(x.record.createdAt || x.record.startedAt)), ...history.standalone.map(r => date(r.startedAt))].filter(Boolean).sort();
   const standalone = history.standalone;
   const stages = standalone.flatMap(r => Object.values(r.stages));
   const finalFindings = standalone.flatMap(r => r.stages.final?.doc.findings || []);
-  return { schema: 'cross-debate.history-report.v1', dataset: { earliestStart: dates[0] || null, latestStart: dates.at(-1) || null, startsRecorded: dates.length },
-    coverage: history.coverage, workflows: { plan: workflowAggregate(raw.filter(r => r.kind === 'plan')), code: workflowAggregate(raw.filter(r => r.kind === 'code')) },
+  return { schema: 'cross-debate.history-report.v1', dataset: { until: history.until, earliestStart: dates[0] || null, latestStart: dates.at(-1) || null, startsRecorded: dates.length },
+    coverage: history.coverage, planWithoutRepeats: repeats && withoutRepeats(raw.filter(r => r.kind === 'plan'), repeats),
+    workflows: { plan: workflowAggregate(raw.filter(r => r.kind === 'plan')), code: workflowAggregate(raw.filter(r => r.kind === 'code')) },
     statsOnly: { runs: statsOnly.length, kinds: distribution(statsOnly.map(r => r.kind), ['plan', 'code']), outcomes: distribution(statsOnly.map(r => r.outcome), outcomes),
       recordedRounds: measure(statsOnly.map(r => r.rounds)), wallElapsedSeconds: measure(statsOnly.map(r => r.durationSec)) },
     standalone: { records: standalone.length, local: standalone.filter(r => r.local).length, pr: standalone.filter(r => !r.local).length,
@@ -201,7 +233,7 @@ export function aggregateHistory(history) {
 }
 
 const HELP = `Usage: node scripts/history-report.mjs [--home <dir>] [--review-cache <dir>]
-       [--archive <dir> ...] [--format json|markdown]
+       [--archive <dir> ...] [--until <time>] [--repeats <file>] [--format json|markdown]
 
 Read-only, dependency-free maintainer report. No models or network requests.
 Defaults: DEBATE_HOME or ~/.local/share/debate; ~/.cache/debate-review; Markdown to stdout.
@@ -211,6 +243,9 @@ Cache: <owner>__<repo>/<pr>/<sha12>/run.json or local/<repo>/<branch>/<sha12>/ru
 Excludes clones/, deeper files, symlinks, and custom --out-dir locations outside these layouts.
 Raw wins over stats; current wins over archives within each class; later archive arguments win ties.
 Within one root stats.jsonl wins over .bak; within a file the last row for a runId wins.
+--until leaves out reviews that started at or after an ISO time (a bare date means midnight UTC).
+--repeats is a private JSON list of {"runId", "round", "findingId"}: the copies to leave out where both plan
+reviewers raised the same problem. An entry that matches no accepted plan finding is an error.
 Use frozen inputs to reproduce a snapshot. Output contains aggregate metadata only.
 `;
 const display = value => value === null ? 'unreported' : String(Math.round(value * 10000) / 10000);
@@ -253,6 +288,11 @@ export function renderMarkdown(report) {
     ['Multi-round runs rated 8+, first → last round', r => r.ratings.multiRoundRuns
       ? `${pct(r.ratings.firstAtLeast8, r.ratings.multiRoundRuns)} → ${pct(r.ratings.lastAtLeast8, r.ratings.multiRoundRuns)} of ${r.ratings.multiRoundRuns}` : 'n/a'],
   ];
+  const once = report.planWithoutRepeats;
+  if (once) gains.push(
+    ['Accepted blocking findings, each problem once per round', r => r === report.workflows.plan ? once.acceptedBlocking : 'n/a'],
+    ['Runs with verdicts that accepted one of those', r => r === report.workflows.plan ? share(once.runsWithAcceptedBlocking, r.runsContaining.withVerdicts) : 'n/a'],
+    ['First-round accepted findings with a recorded plan change, each problem once', r => r === report.workflows.plan ? once.firstRoundCorrected : 'n/a']);
   const timing = cohorts.flatMap(([name, r]) => [[`${name}: recorded attempt seconds`, r.recordedAttemptSeconds], [`${name}: wall elapsed seconds`, r.wallElapsedSeconds]]);
   timing.push(['standalone: recorded stage seconds', s.recordedStageSeconds], ['standalone: wall elapsed seconds', s.wallElapsedSeconds]);
   const measurement = rows => table(['Measurement', 'Recorded / eligible', 'Missing', 'Total', 'Median'],
@@ -260,6 +300,7 @@ export function renderMarkdown(report) {
   return [
     '# Recorded review outcomes',
     `Dataset start range (UTC): ${report.dataset.earliestStart || 'unreported'} to ${report.dataset.latestStart || 'unreported'}; ${report.dataset.startsRecorded} recorded starts.`,
+    ...(report.dataset.until ? [`Reviews that started at or after ${report.dataset.until} are left out: ${c.startedAfterWindow}.`] : []),
     'One maintainer\'s changing workflows. These are recorded outcomes, not a benchmark against another method.',
     '## Source coverage',
     table(['Selected source', 'Records'], Object.entries(c.selected)),
@@ -272,8 +313,9 @@ export function renderMarkdown(report) {
     '## Rates and measured changes',
     table(['Measure', 'Plan', 'Code'], gains.map(([name, get]) => [name, ...cohorts.map(([, r]) => get(r))])),
     'Rates use the counts above; denominators are shown in each cell. Ratings are the reviewers\' combined score (the lower of the two) for the plan text each round reviewed. A later round reviews the revised plan, so a rise reflects revisions made after review, scored by reviewers who saw the earlier round; it is not an independent quality measure. Runs with fewer than two rated rounds are excluded from rating rows. Plan change prose is not a recorded fix, so plan fix rates are not recorded.',
+    ...(once ? [`Plan reviewers report separately, so one problem can be recorded twice. The last three rows leave out ${once.repeatsLeftOut} second copies, identified by reading them. Code reviewers merge their findings, so those rows do not apply to code. A problem that comes back in a later round still counts again.`] : []),
     ...cohorts.map(([name, r]) => `${name}: recorded statuses: ${counts(r.statuses)}. Recorded outcomes: ${counts(r.outcomes)}.\n\n${name}: review states: ${counts(r.reviewStates)}. Attempt states: ${counts(r.attemptStatuses)}.`),
-    'Each occurrence is identified by (runId, round, findingId) internally. Verdicts join only to findings in the same round. Confirm/modify counts as accepted; blocking uses that finding\'s recorded severity. Fixes require an accepted verdict with fixed=true. Plan change prose is not a recorded fix. Occurrences can repeat a bug across rounds; these are not unique bugs or semantic deduplication.',
+    'Each occurrence is identified by (runId, round, findingId) internally. Verdicts join only to findings in the same round. Confirm/modify counts as accepted; blocking uses that finding\'s recorded severity. Fixes require an accepted verdict with fixed=true. Plans have no fixed flag; their verdicts describe the change made to the plan, which is not counted as a fix. Occurrences can repeat a bug across rounds; these are not unique bugs or semantic deduplication.',
     'A finished/completed label alone does not establish successful review. Failed, waived, unfinished, blocked, and changed-after-review records remain separate. Finished-with-verdict is a coverage category, not a quality judgment.',
     '## Time and usage coverage', measurement(timing),
     'Attempt time is the recorded attempt.seconds field; its measurement differs across workflow versions. Wall elapsed time is finishedAt minus createdAt/startedAt and can include waiting and interruptions. These are not interchangeable. Missing or invalid values are excluded, not zero-filled.',
@@ -294,24 +336,32 @@ export function renderMarkdown(report) {
 
 export function main(argv) {
   const options = { archives: [] };
-  let format = 'markdown';
+  let format = 'markdown', repeats = null;
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--help' || flag === '-h') { process.stdout.write(HELP); return 0; }
-    if (!['--home', '--review-cache', '--archive', '--format'].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith('--')) {
+    if (!['--home', '--review-cache', '--archive', '--until', '--repeats', '--format'].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith('--')) {
       process.stderr.write(HELP); return 2;
     }
     const value = argv[++i];
     if (flag === '--format') format = value;
+    else if (flag === '--repeats') repeats = JSON.parse(fs.readFileSync(value, 'utf8'));
+    else if (flag === '--until') {
+      options.until = date(value);
+      if (!options.until) { process.stderr.write('until must be an ISO time, such as 2026-12-22\n'); return 2; }
+    }
     else if (flag === '--archive') options.archives.push(path.resolve(value));
     else options[flag === '--home' ? 'home' : 'reviewCache'] = path.resolve(value);
   }
   if (!['json', 'markdown'].includes(format)) { process.stderr.write('format must be json or markdown\n'); return 2; }
-  const report = aggregateHistory(readHistory(options));
+  if (repeats && !(Array.isArray(repeats) && repeats.every(r => object(r) && text(r.runId) && Number.isInteger(r.round) && text(r.findingId)))) {
+    process.stderr.write('repeats must be a JSON list of {"runId", "round", "findingId"}\n'); return 2;
+  }
+  const report = aggregateHistory(readHistory(options), { repeats });
   process.stdout.write(format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : renderMarkdown(report));
   return 0;
 }
 if (isMainModule(import.meta.url)) {
   try { process.exitCode = main(process.argv.slice(2)); }
-  catch { process.stderr.write('history-report: unable to read selected metadata; check input roots and permissions\n'); process.exitCode = 1; }
+  catch (error) { process.stderr.write(error instanceof RepeatsError ? `history-report: ${error.message}\n` : 'history-report: unable to read selected metadata; check input roots and permissions\n'); process.exitCode = 1; }
 }
