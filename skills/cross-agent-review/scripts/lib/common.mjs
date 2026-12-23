@@ -569,16 +569,42 @@ export const SECRET_PATTERNS = [
   { pattern: /\b1\/\/0[a-zA-Z0-9_-]{40}/, name: 'Google refresh token' },
   { pattern: /ASIA[A-Z0-9]{16}/, name: 'AWS temporary access key' },
   { pattern: /aws_secret_access_key["']?\s*[=:]\s*["']?[a-zA-Z0-9/+]{40}/i, name: 'AWS secret key' },
-  { pattern: /api[_-]?key\s*[=:]\s*['"][^'"]+['"]/i, name: 'API key' },
+  // Matches any quoted value, so it alone skips obvious placeholders.
+  { pattern: /api[_-]?key\s*[=:]\s*['"][^'"]+['"]/i, name: 'API key', exempt: isPlaceholderAssignment },
 ];
+// A placeholder is made only of these words, and at least one of them must say that it is not real. One unknown word
+// or any digit keeps the value blocked.
+const PLACEHOLDER_MARKERS = 'test|testing|dummy|fake|mock|example|sample|placeholder|redacted|your|change|replace|insert';
+const PLACEHOLDER_WORDS = `${PLACEHOLDER_MARKERS}|api|key|token|secret|value|my|me|with|here|openai|anthropic|gemini|google|github`;
+const PLACEHOLDER_PHRASE = new RegExp(`^(?:(?:${PLACEHOLDER_WORDS})(?:[-_ ]|$))+$`, 'i');
+const PLACEHOLDER_MARKER = new RegExp(`(?:^|[-_ ])(?:${PLACEHOLDER_MARKERS})(?:[-_ ]|$)`, 'i');
+const PLACEHOLDER_MASK = /^(?:x{3,}|\*{3,}|\.{3,})$/i;
+const VARIABLE_REFERENCE = /^(?:\$\{[A-Z_][A-Z0-9_]*\}|\$\{\{ *secrets\.[A-Z_][A-Z0-9_]* *\}\})$/i;
+function isPlaceholder(value) {
+  const bracketed = /^<([^<>]+)>$/.exec(value);
+  // Split camel case (yourApiKey) and the usual joined spellings.
+  const phrase = (bracketed ? bracketed[1] : value).replace(/([a-z])([A-Z])/g, '$1_$2').replace(/apikey/gi, 'api_key').replace(/^(change|replace)me$/i, '$1_me');
+  return PLACEHOLDER_MASK.test(value) || VARIABLE_REFERENCE.test(value)
+    || (PLACEHOLDER_PHRASE.test(phrase) && (Boolean(bracketed) || PLACEHOLDER_MARKER.test(phrase)));
+}
+/** The value must be the whole expression: `"test" + "…"` or `"test" || "…"` can still carry a real key. */
+function isPlaceholderAssignment(match, rest) {
+  const [, open, value, close] = /(['"])([^'"]+)(['"])$/.exec(match);
+  return open === close && isPlaceholder(value) && /^[ \t\r]*(?:$|\n|[,;)}\]`#>]|\/[/*>])/.test(rest);
+}
+/** Whether a rule finds a secret. Every match counts, so a placeholder cannot hide a real key later in the text. */
+function hasSecret({ pattern, exempt }, value) {
+  if (!exempt) return pattern.test(value);
+  return [...value.matchAll(new RegExp(pattern, `${pattern.flags}g`))].some(m => !exempt(m[0], value.slice(m.index + m[0].length)));
+}
 /** Kinds of secret that a text seems to contain. Never the values. */
-export const secretKinds = value => SECRET_PATTERNS.filter(({ pattern }) => pattern.test(value)).map(({ name }) => name);
+export const secretKinds = value => SECRET_PATTERNS.filter(rule => hasSecret(rule, value)).map(({ name }) => name);
 /** Scan a unified diff (added, removed and context lines). Returns redacted hits only: pattern, file, diff line. */
 export function scanDiffForSecrets(diffText) {
   const hits = [];
   for (const e of diffEntries(diffText)) {
     if (e.kind === 'diff' || e.kind === 'header' || e.kind === 'hunk') continue;
-    for (const { pattern, name } of SECRET_PATTERNS) if (pattern.test(e.raw)) hits.push({ pattern: name, file: e.file, diffLine: e.index + 1 });
+    for (const name of secretKinds(e.raw)) hits.push({ pattern: name, file: e.file, diffLine: e.index + 1 });
   }
   return hits;
 }

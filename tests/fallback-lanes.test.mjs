@@ -711,6 +711,37 @@ test('the secret scan knows the tokens that command line tools keep in local fil
     'test_weekly_highs_and_lows_are_computed_for_each_ticker', 'kiosk-admin-device-registration-form']) assert.deepEqual(common.secretKinds(ordinary), [], ordinary);
 });
 
+// Assembled from fragments so that this file never contains a credential-shaped literal.
+const KEY = 'api_' + 'key';
+
+test('an obvious placeholder API key does not trip the secret scan', () => {
+  for (const value of ['test', 'TEST', 'dummy', 'fake-key', 'test-api-key', 'example', 'YOUR_API_KEY', 'your-openai-api-key', 'your_api_key_here', 'yourApiKey', 'YOUR_APIKEY',
+    'replace with your key', 'changeme', 'change-me', '<YOUR_API_KEY>', '<api-key>', 'xxx', 'XXXXXXXX', '********', '...', '${API_KEY}', '${{ secrets.API_KEY }}']) {
+    for (const line of [`${KEY}="${value}"`, `apiKey: '${value}',`, `const API_KEY = "${value}"; // comment`, `Client(${KEY}="${value}")`, `Set \`${KEY}="${value}"\` first`, `${KEY} = "${value}"\r`]) {
+      assert.deepEqual(common.secretKinds(line), [], line);
+      for (const mark of ['+', '-', ' ']) assert.deepEqual(common.scanDiffForSecrets(`--- a/a.js\n+++ b/a.js\n${mark}${line}\n`), [], line);
+    }
+  }
+  assert.deepEqual(common.secretKinds(`${KEY}="test"\nMore review text`), []);
+});
+
+test('a value that could be a real API key still trips the secret scan', () => {
+  const random = 'q7Rk2mZx' + '9LpW4vTn';
+  for (const value of [random, `test-${random}`, `test_${random}`, `your-${random}`, `YOUR_API_KEY_${random}`, `<${random}>`, `\${API_KEY:-${random}}`, `xxx${random}`, `...${random}`, 'deadbeef'.repeat(4),
+    'qwertyuiopasdfgh', 'correct-horse-battery', 'my-secret', 'api-key', 'secret', 'top', 'old', 'test123', 'contest', 'latest', 'xx', 'prod-key', ' ']) {
+    assert.deepEqual(common.secretKinds(`${KEY}="${value}"`), ['API key'], value);
+  }
+  for (const line of [`${KEY}="test", ${KEY}="${random}"`, `${KEY}="test"\n${KEY}="${random}"`, `${KEY} = "test" + "${random}"`, `${KEY} = "test" "${random}"`, `${KEY} = "test" || "${random}"`,
+    `${KEY} = "test" if local else "${random}"`, `${KEY} = "test'${random}"`, `${KEY} = "test".concat("${random}")`]) {
+    assert.deepEqual(common.secretKinds(line), ['API key'], line);
+  }
+  // The rules for known formats take no exemption, whatever words the value contains.
+  for (const [value, name] of [['AKIA' + 'EXAMPLE'.repeat(3).slice(0, 16), 'AWS Access Key'], ['ghp_' + 'test'.repeat(9), 'GitHub PAT'], ['sk-' + 'test'.repeat(6), 'OpenAI API key']]) {
+    assert.deepEqual(common.secretKinds(`${KEY}="${value}"`), [name, 'API key']);
+    assert.deepEqual(common.secretKinds(`token ${value}`), [name]);
+  }
+});
+
 test('a pull request review that quotes a secret is not posted, wherever the secret is', () => {
   const pr = fakePullRequest('secret');
   const secret = `ghp_${'a1B2'.repeat(9)}`;

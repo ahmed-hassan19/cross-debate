@@ -89,6 +89,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
 
 5. secrets_detected means no reviewer ran. Inspect redacted locations locally, correct the candidate, and amend.
    Re-run project checks and use separate staging/amend tool calls, then invoke review again.
+   The generic API key rule skips obvious placeholders such as `YOUR_API_KEY` or `test`; never relabel a real key to pass.
    Removed and context lines are scanned too: removing a secret already in the base still trips the scan and needs an explicitly approved waiver.
    An unresolvable scan hit or unsupported state must be reported; do not bypass the scanner to send the diff.
    A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
