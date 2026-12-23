@@ -185,6 +185,27 @@ test('the push tool gate compares the remote the push would go to, and denies wh
   assert.match(pushTool(repo, { head: 'origin/topic' }), /starts with the name of its remote/);
 });
 
+test('the push tool stays denied when the remote pushes to another address than the one it was compared with', () => {
+  const repo = makeRepo('push-address');
+  const bare = addRemote(repo);
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'main');
+  assert.equal(pushTool(repo), null);
+  git(repo, 'remote', 'set-url', '--push', 'origin', `${bare}-elsewhere`);
+  assert.match(pushTool(repo), /origin pushes to a different address than it fetches from.*gh pr create/s);
+  git(repo, 'remote', 'set-url', '--push', 'origin', bare);
+  assert.equal(pushTool(repo), null, 'the same address written twice');
+  git(repo, 'remote', 'set-url', '--add', '--push', 'origin', `${bare}-second`);
+  assert.match(pushTool(repo), /origin pushes to a different address/, 'one of two addresses');
+  git(repo, 'config', '--unset-all', 'remote.origin.pushurl');
+  git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/shop.git');
+  git(repo, 'config', 'url.git@github.com:.pushInsteadOf', 'https://github.com/');
+  assert.equal(pushTool(repo), null, 'the same GitHub repository over SSH');
+  git(repo, 'remote', 'set-url', '--push', 'origin', 'git@github.com:someone/shop.git');
+  assert.match(pushTool(repo), /origin pushes to a different address/, 'a fork');
+  git(repo, 'config', 'branch.main.pushRemote', bare);
+  assert.match(pushTool(repo), /pushes to a different address/, 'an address in place of a remote name');
+});
+
 test('hook entries gain a separate last group for the push tool, only when the app is installed', () => {
   const matchers = agent => setup.hookEntries(agent, CLI).events.PreToolUse?.map(entry => entry.matcher);
   assert.deepEqual(matchers('claude'), ['Bash', 'ExitPlanMode']);
