@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { debateHome, isMainModule } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { debateHome, isMainModule } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.length > 0;
@@ -288,7 +288,7 @@ export function renderMarkdown(report) {
     'Workflow input is `runs/*/run.json` plus `stats.jsonl`. Explicit archives also allow `stats.jsonl.bak`. Raw wins over stats, current sources win over archives within each class, later archive arguments win archive ties, stats.jsonl wins over its backup, and the last row within a file wins. Audit events, sessions, receipts, and nested code backend files are not additional runs.',
     'Standalone input is limited to `<owner>__<repo>/<pr>/<sha12>/run.json` and `local/<repo>/<branch>/<sha12>/run.json`. clones/, arbitrary deeper files, symlinks, and custom --out-dir locations outside these layouts are excluded. Cached paths can overwrite earlier executions; absence of metadata does not prove no review occurred.',
     'Only explicitly supplied archives are included. Private source records, prompts, narratives, identities, and paths are excluded from public output. Computation is reproducible locally from frozen metadata; readers cannot independently audit the private source records. Record the inventory cutoff beside a published snapshot.',
-    '[Regeneration and private snapshot procedure](https://github.com/ahmed-hassan19/cross-debate/blob/main/CONTRIBUTING.md#regenerating-the-field-report).',
+    '[Regeneration and private snapshot procedure](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md#regenerating-the-field-report).',
   ].join('\n\n') + '\n';
 }
 

@@ -4,22 +4,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import * as common from '../skills/cross-debate/scripts/lib/common.mjs';
-import * as plan from '../skills/cross-debate/scripts/plan.mjs';
+import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import * as plan from '../skills/cross-agent-review/scripts/plan.mjs';
 import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-test('loadLaneConfig reads native cross-debate.config.v1 in-process and materializes lead/challenger and options', () => {
+test('loadLaneConfig reads native cross-agent-review.config.v1 in-process and materializes lead/challenger and options', () => {
   const dir = makeTmp('debate-cfg-parity-');
   const xdg = path.join(dir, 'xdg');
   const savedXdg = process.env.XDG_CONFIG_HOME;
   try {
-    fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
-    fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
-      version: 'cross-debate.config.v1',
+    fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
+    fs.writeFileSync(path.join(xdg, 'cross-agent-review', 'config.json'), JSON.stringify({
+      version: 'cross-agent-review.config.v1',
       lead: { cli: 'codex', model: 'gpt-5.4', effort: 'high' },
       challenger: { cli: 'claude', model: 'claude-opus-4-6' },
       options: { planSessionReuse: true, reviewContextIndex: false },

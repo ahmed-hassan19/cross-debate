@@ -849,7 +849,7 @@ fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify({
 });
 
 test('curated keywords score known blockers by claim, not by line proximity', () => {
-  const codeMjs = 'skills/cross-debate/scripts/code.mjs';
+  const codeMjs = 'skills/cross-agent-review/scripts/code.mjs';
   const blocking = (file, line_start, claim) => ({ severity: 'blocking', status: 'agreed', file, line_start, claim });
   const agentFiles = {
     id: 'R2:F3', round: 2, file: codeMjs, line_start: 578,
@@ -870,7 +870,7 @@ test('curated keywords score known blockers by claim, not by line proximity', ()
   // The real defect reported in the scanner's file counts; a nearby unrelated finding in the expected file does not.
   assert.deepEqual(matchCodeBlockers([secretScan], [
     blocking(codeMjs, 574, 'Cursor instruction changes can receive an agreed stop through the advisory path.'),
-    blocking('skills/cross-debate/scripts/lib/editorial.mjs', 137, 'The amendment secret scan omits context lines and skips code-only advisory amendments entirely.'),
+    blocking('skills/cross-agent-review/scripts/lib/editorial.mjs', 137, 'The amendment secret scan omits context lines and skips code-only advisory amendments entirely.'),
   ]), ['R1:F2']);
 
   // Without keywords, nearness alone no longer counts: the claims must share vocabulary.

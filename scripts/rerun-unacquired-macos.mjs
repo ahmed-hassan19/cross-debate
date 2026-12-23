@@ -109,7 +109,7 @@ async function apiRequest(fetchImpl, token, url, { method = 'GET', allowStatuses
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${token}`,
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'cross-debate-ci-rerun',
+      'User-Agent': 'cross-agent-review-ci-rerun',
     },
   });
 

@@ -109,7 +109,7 @@ test('hasNewerMatchingRun isolates branch, event, and fork repository', () => {
     id: 100,
     event: 'pull_request',
     head_branch: 'main',
-    head_repository: { full_name: 'fork-a/cross-debate' },
+    head_repository: { full_name: 'fork-a/cross-agent-review' },
     created_at: '2026-12-21T10:00:00Z',
   };
 
@@ -117,7 +117,7 @@ test('hasNewerMatchingRun isolates branch, event, and fork repository', () => {
     hasNewerMatchingRun({
       currentRun,
       recentRuns: [
-        { ...currentRun, id: 101, head_repository: { full_name: 'fork-b/cross-debate' }, created_at: '2026-12-21T10:05:00Z' },
+        { ...currentRun, id: 101, head_repository: { full_name: 'fork-b/cross-agent-review' }, created_at: '2026-12-21T10:05:00Z' },
         { ...currentRun, id: 99, created_at: '2026-12-21T09:55:00Z' },
       ],
     }),
@@ -159,12 +159,12 @@ test('runWorkflow triggers rerun-failed-jobs for unacquired macOS failure on att
         conclusion: 'failure',
         event: 'push',
         head_branch: 'main',
-        head_repository: { full_name: 'ahmed-hassan19/cross-debate' },
+        head_repository: { full_name: 'ahmed-hassan19/cross-agent-review' },
         created_at: '2026-12-21T10:42:49Z',
       });
     }
     if (url.includes('/actions/workflows/999/runs?')) {
-      return makeResponse(200, { workflow_runs: [{ id: 50782904815, event: 'push', head_branch: 'main', head_repository: { full_name: 'ahmed-hassan19/cross-debate' }, created_at: '2026-12-21T10:42:49Z' }] });
+      return makeResponse(200, { workflow_runs: [{ id: 50782904815, event: 'push', head_branch: 'main', head_repository: { full_name: 'ahmed-hassan19/cross-agent-review' }, created_at: '2026-12-21T10:42:49Z' }] });
     }
     if (url.endsWith('/actions/runs/50782904815/rerun-failed-jobs') && init.method === 'POST') {
       return makeResponse(201, null);
@@ -175,7 +175,7 @@ test('runWorkflow triggers rerun-failed-jobs for unacquired macOS failure on att
   const result = await runWorkflow({
     env: {
       GH_TOKEN: 'test-token',
-      GITHUB_REPOSITORY: 'ahmed-hassan19/cross-debate',
+      GITHUB_REPOSITORY: 'ahmed-hassan19/cross-agent-review',
       WORKFLOW_RUN_ID: '50782904815',
       WORKFLOW_RUN_ATTEMPT: '1',
       WORKFLOW_RUN_CONCLUSION: 'failure',
@@ -206,7 +206,7 @@ test('runWorkflow skips when a newer run superseded the failed run or attempt al
         conclusion: 'failure',
         event: 'push',
         head_branch: 'main',
-        head_repository: { full_name: 'ahmed-hassan19/cross-debate' },
+        head_repository: { full_name: 'ahmed-hassan19/cross-agent-review' },
         created_at: '2026-12-21T10:42:49Z',
         ...latestOverrides,
       });
@@ -219,7 +219,7 @@ test('runWorkflow skips when a newer run superseded the failed run or attempt al
 
   const baseEnv = {
     GH_TOKEN: 'test-token',
-    GITHUB_REPOSITORY: 'ahmed-hassan19/cross-debate',
+    GITHUB_REPOSITORY: 'ahmed-hassan19/cross-agent-review',
     WORKFLOW_RUN_ID: '50782904815',
     WORKFLOW_RUN_ATTEMPT: '1',
     WORKFLOW_RUN_CONCLUSION: 'failure',
@@ -240,7 +240,7 @@ test('runWorkflow skips when a newer run superseded the failed run or attempt al
         id: 50782999999,
         event: 'push',
         head_branch: 'main',
-        head_repository: { full_name: 'ahmed-hassan19/cross-debate' },
+        head_repository: { full_name: 'ahmed-hassan19/cross-agent-review' },
         created_at: '2026-12-21T10:50:00Z',
       },
     ]),
@@ -269,7 +269,7 @@ test('runWorkflow falls back to single-job rerun when cancelled run rejects reru
         conclusion: 'cancelled',
         event: 'push',
         head_branch: 'main',
-        head_repository: { full_name: 'ahmed-hassan19/cross-debate' },
+        head_repository: { full_name: 'ahmed-hassan19/cross-agent-review' },
         created_at: '2026-12-21T10:42:49Z',
       });
     }
@@ -288,7 +288,7 @@ test('runWorkflow falls back to single-job rerun when cancelled run rejects reru
   const result = await runWorkflow({
     env: {
       GH_TOKEN: 'test-token',
-      GITHUB_REPOSITORY: 'ahmed-hassan19/cross-debate',
+      GITHUB_REPOSITORY: 'ahmed-hassan19/cross-agent-review',
       WORKFLOW_RUN_ID: '50782904815',
       WORKFLOW_RUN_ATTEMPT: '1',
       WORKFLOW_RUN_CONCLUSION: 'cancelled',
@@ -305,11 +305,11 @@ test('runWorkflow falls back to single-job rerun when cancelled run rejects reru
 
 test('runWorkflow follows same-origin pagination and rejects cross-origin Link headers or invalid env', async () => {
   const fetchPaged = async (url, init) => {
-    if (url === 'https://api.github.com/repos/ahmed-hassan19/cross-debate/actions/runs/50782904815/attempts/1/jobs?per_page=100') {
+    if (url === 'https://api.github.com/repos/ahmed-hassan19/cross-agent-review/actions/runs/50782904815/attempts/1/jobs?per_page=100') {
       return makeResponse(
         200,
         { jobs: [makeJob({ id: 2, name: 'test (ubuntu-latest, 22)', conclusion: 'success', runner_id: 42, runner_name: 'r', steps: [{}] })] },
-        { link: '<https://api.github.com/repos/ahmed-hassan19/cross-debate/actions/runs/50782904815/attempts/1/jobs?per_page=100&page=2>; rel="next"' },
+        { link: '<https://api.github.com/repos/ahmed-hassan19/cross-agent-review/actions/runs/50782904815/attempts/1/jobs?per_page=100&page=2>; rel="next"' },
       );
     }
     if (url.endsWith('&page=2')) {
@@ -327,7 +327,7 @@ test('runWorkflow follows same-origin pagination and rejects cross-origin Link h
         conclusion: 'failure',
         event: 'push',
         head_branch: 'main',
-        head_repository: { full_name: 'ahmed-hassan19/cross-debate' },
+        head_repository: { full_name: 'ahmed-hassan19/cross-agent-review' },
         created_at: '2026-12-21T10:42:49Z',
       });
     }
@@ -343,7 +343,7 @@ test('runWorkflow follows same-origin pagination and rejects cross-origin Link h
   const paged = await runWorkflow({
     env: {
       GH_TOKEN: 'test-token',
-      GITHUB_REPOSITORY: 'ahmed-hassan19/cross-debate',
+      GITHUB_REPOSITORY: 'ahmed-hassan19/cross-agent-review',
       WORKFLOW_RUN_ID: '50782904815',
       WORKFLOW_RUN_ATTEMPT: '1',
       WORKFLOW_RUN_CONCLUSION: 'failure',
@@ -357,7 +357,7 @@ test('runWorkflow follows same-origin pagination and rejects cross-origin Link h
     runWorkflow({
       env: {
         GH_TOKEN: 'test-token',
-        GITHUB_REPOSITORY: 'ahmed-hassan19/cross-debate',
+        GITHUB_REPOSITORY: 'ahmed-hassan19/cross-agent-review',
         WORKFLOW_RUN_ID: '50782904815',
         WORKFLOW_RUN_ATTEMPT: '1',
         WORKFLOW_RUN_CONCLUSION: 'failure',

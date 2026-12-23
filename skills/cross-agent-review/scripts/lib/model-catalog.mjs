@@ -92,7 +92,7 @@ export function claudeModels(options) {
 
 export function codexModels(options) {
   return askCli('codex', ['app-server', '--listen', 'stdio://'],
-    { id: 1, method: 'initialize', params: { clientInfo: { name: 'cross_debate', title: 'Cross Debate', version: '0.1.0' }, capabilities: {} } },
+    { id: 1, method: 'initialize', params: { clientInfo: { name: 'cross_agent_review', title: 'Cross-Agent Review', version: '0.1.0' }, capabilities: {} } },
     (message, send) => {
       if (message.id === 1 && message.result) {
         send({ method: 'initialized' });

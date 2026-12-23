@@ -1,5 +1,5 @@
 {
-  "version": "cross-debate.config.v1",
+  "version": "cross-agent-review.config.v1",
   "lead": { "cli": "codex" },
   "challenger": { "cli": "opencode", "model": "provider/model-id", "variant": "variant-name" }
 }

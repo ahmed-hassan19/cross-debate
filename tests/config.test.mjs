@@ -10,9 +10,9 @@ import {
   loadGlobalConfig,
   writeConfigAtomic,
   globalConfigPath,
-} from '../skills/cross-debate/scripts/lib/config.mjs';
+} from '../skills/cross-agent-review/scripts/lib/config.mjs';
 
-test('parseConfigDocument validates cross-debate.config.v1 schema and rejects unknown keys, bad versions, and invalid models/dials', () => {
+test('parseConfigDocument validates cross-agent-review.config.v1 schema and rejects unknown keys, bad versions, and invalid models/dials', () => {
   const valid = parseConfigDocument(JSON.stringify({
     version: CONFIG_VERSION,
     lead: { cli: 'claude', model: 'claude-opus-4-6', effort: 'high', fallbacks: [{ cli: 'codex', model: 'gpt-5.4' }] },
@@ -92,7 +92,7 @@ test('loadGlobalConfig and writeConfigAtomic respect XDG_CONFIG_HOME and return 
   const saved = process.env.XDG_CONFIG_HOME;
   try {
     process.env.XDG_CONFIG_HOME = dir;
-    assert.equal(globalConfigPath(), path.join(dir, 'cross-debate', 'config.json'));
+    assert.equal(globalConfigPath(), path.join(dir, 'cross-agent-review', 'config.json'));
     const empty = loadGlobalConfig();
     assert.equal(empty.globalPresent, false);
     assert.deepEqual(empty.lanes, {});
@@ -107,6 +107,29 @@ test('loadGlobalConfig and writeConfigAtomic respect XDG_CONFIG_HOME and return 
     assert.equal(loaded.globalPresent, true);
     assert.equal(loaded.lanes['review-main'].implementer, 'claude');
     assert.equal(loaded.lanes['review-debate'].implementer, 'codex');
+  } finally {
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settings are read from the file of before 1.0 only until the new one exists', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-config-legacy-')));
+  const saved = process.env.XDG_CONFIG_HOME;
+  const [legacy, file] = ['cross-debate', 'cross-agent-review'].map(name => path.join(dir, name, 'config.json'));
+  const lead = () => loadGlobalConfig().lanes['review-main'].implementer;
+  try {
+    process.env.XDG_CONFIG_HOME = dir;
+    for (const name of [legacy, file]) fs.mkdirSync(path.dirname(name));
+    fs.writeFileSync(legacy, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' } }));
+    assert.equal(lead(), 'claude');
+    assert.equal(loadGlobalConfig().document.version, CONFIG_VERSION);
+    writeConfigAtomic(file, { version: CONFIG_VERSION, lead: { cli: 'codex' }, challenger: { cli: 'claude' } });
+    assert.equal(lead(), 'codex');
+    fs.writeFileSync(legacy, '{');
+    assert.equal(lead(), 'codex', 'a broken old file no longer matters');
+    fs.rmSync(file);
+    assert.throws(() => loadGlobalConfig(), error => error.message.includes(legacy), 'the message names the file that was read');
   } finally {
     if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved;
     fs.rmSync(dir, { recursive: true, force: true });

@@ -153,7 +153,7 @@ function isInside(dir, target) {
 }
 function taskText({ id, briefPath, cwd, web }) {
   return [
-    `Cross-debate review request ${id}. You are a read-only reviewer with no other task.`,
+    `Cross-Agent Review request ${id}. You are a read-only reviewer with no other task.`,
     `Read the whole brief at ${briefPath} and follow it. Review the directory ${cwd}: resolve every relative path in the brief from there, whatever directory you start in.`,
     `Never edit, create or delete files, change Git state, or start another agent or review.${web === 'off' ? ' Do not use web search or any other network tool.' : ''}`,
     'End with the JSON block the brief asks for, alone in your final message.',

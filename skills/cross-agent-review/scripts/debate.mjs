@@ -78,7 +78,7 @@ export async function main(argv) {
     case 'setup': return runCli((await import('./setup.mjs')).main, rest);
     case 'scope': case 'stats': return runCli(shared, argv);
     case '--help': case '-h': process.stdout.write(HELP); return;
-    case '--version': case '-v': console.log(`cross-debate ${skillVersion()}`); return;
+    case '--version': case '-v': console.log(`cross-agent-review ${skillVersion()}`); return;
     default: process.stdout.write(HELP); process.exitCode = 2;
   }
 }

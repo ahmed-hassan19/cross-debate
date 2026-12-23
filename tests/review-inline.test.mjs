@@ -8,10 +8,10 @@ import {
   DEFAULT_INLINE_INPUT_BYTES,
   resolveInlineMaxBytes,
   buildInlinedInputs,
-} from '../skills/cross-debate/scripts/review.mjs';
-import { buildBrief } from '../skills/cross-debate/scripts/lib/briefs.mjs';
+} from '../skills/cross-agent-review/scripts/review.mjs';
+import { buildBrief } from '../skills/cross-agent-review/scripts/lib/briefs.mjs';
 
-const CLI = path.resolve('skills/cross-debate/scripts/debate.mjs');
+const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -169,9 +169,9 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
 `, { mode: 0o755 });
 
     const xdgDir = path.join(dir, 'xdg');
-    fs.mkdirSync(path.join(xdgDir, 'cross-debate'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'cross-debate', 'config.json'), JSON.stringify({
-      version: 'cross-debate.config.v1',
+    fs.mkdirSync(path.join(xdgDir, 'cross-agent-review'), { recursive: true });
+    fs.writeFileSync(path.join(xdgDir, 'cross-agent-review', 'config.json'), JSON.stringify({
+      version: 'cross-agent-review.config.v1',
       lead: { cli: 'codex', model: 'm-main' },
       challenger: { cli: 'claude', model: 'm-debate' },
     }));

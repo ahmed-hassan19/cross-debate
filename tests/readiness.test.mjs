@@ -5,13 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin } from '../skills/cross-debate/scripts/setup.mjs';
+import { reviewerReadiness, hookEntries, mergeHooks, opencodePlugin } from '../skills/cross-agent-review/scripts/setup.mjs';
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
-const cli = fileURLToPath(new URL('../skills/cross-debate/scripts/debate.mjs', import.meta.url));
+const cli = fileURLToPath(new URL('../skills/cross-agent-review/scripts/debate.mjs', import.meta.url));
 const nativeCfg = (cliName, extra = {}) => ({
-  version: 'cross-debate.config.v1',
+  version: 'cross-agent-review.config.v1',
   lead: { cli: cliName },
   challenger: { cli: cliName },
   ...extra,
@@ -20,7 +20,7 @@ const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: tr
 let home, repo, globalFile;
 
 beforeEach(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-debate-readiness-')));
+  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-agent-review-readiness-')));
   for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(name)) delete process.env[name];
   Object.assign(process.env, {
     HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'),
@@ -31,7 +31,7 @@ beforeEach(() => {
   fs.symlinkSync(git, path.join(home, 'bin/git'));
   repo = path.join(home, 'repo'); fs.mkdirSync(repo);
   assert.equal(spawnSync(git, ['init', '-q', repo]).status, 0);
-  globalFile = path.join(home, '.config/cross-debate/config.json');
+  globalFile = path.join(home, '.config/cross-agent-review/config.json');
   write(globalFile, JSON.stringify(nativeCfg('claude')));
 });
 
@@ -104,7 +104,7 @@ test('doctor run from the shared install finds Codex hooks written for the catal
   const codexHome = path.join(home, '.codex');
   process.env.CODEX_HOME = codexHome;
   write(globalFile, JSON.stringify(nativeCfg('codex')));
-  const entries = hookEntries('codex', path.join(codexHome, 'skills/cross-debate/scripts/debate.mjs'));
+  const entries = hookEntries('codex', path.join(codexHome, 'skills/cross-agent-review/scripts/debate.mjs'));
   write(entries.file, JSON.stringify(mergeHooks('codex', {}, entries)));
   const hooks = Object.values(entries.events).flat().map(({ command }, i) => ({
     key: `${entries.file}:${i}`, command, source: 'user', currentHash: `sha256:${i}`, trustStatus: i ? 'trusted' : 'untrusted',
@@ -137,7 +137,7 @@ test('readiness and pairing use the second plan seat override', async () => {
   const ready = await reviewerReadiness(repo, { seats: ['codex'] });
   assert.ok(ready.checks.some(check => check.lane === 'plan-debate-codex'));
   assert.ok(!ready.checks.some(check => check.lane === 'plan-debate'));
-  const { seatPairs } = await import('../skills/cross-debate/scripts/setup.mjs');
+  const { seatPairs } = await import('../skills/cross-agent-review/scripts/setup.mjs');
   assert.match(seatPairs(ready.lanes, ['codex'])[0], /plan reviewers claude and codex/);
   assert.ok((await reviewerReadiness(repo, { seats: ['claude'] })).checks.some(check => check.lane === 'plan-debate'));
 });
@@ -251,7 +251,7 @@ if (fs.existsSync(path.join(process.env.OPENCODE_CONFIG_DIR, 'plugins', 'provide
 test('doctor accepts an agy reviewer and warns where the repository would make agy refuse plan reviews', () => {
   write(path.join(home, 'bin/agy'), '#!/bin/sh\nprintf called > "$HOME/reviewer-called"\nexit 99\n');
   fs.chmodSync(path.join(home, 'bin/agy'), 0o755);
-  write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'agy', effort: 'high' } }));
+  write(globalFile, JSON.stringify({ version: 'cross-agent-review.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'agy', effort: 'high' } }));
   let out = doctor('--agent', 'claude').stdout;
   assert.match(out, /✓ lane review-debate: agy \(CLI default model\) effort=high/);
   assert.match(out, /✓ agy isolation: reviewers use their own config/);
@@ -262,7 +262,7 @@ test('doctor accepts an agy reviewer and warns where the repository would make a
 
 test('doctor explains native reviewers: no CLI needed, a fallback needed for GitHub PR reviews, and older OpenCode plugins', () => {
   const lead = { cli: 'native', provider: 'cursor', model: 'composer' };
-  const configure = (extra, options) => write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', lead, challenger: { cli: 'claude' }, ...extra, ...(options ? { options } : {}) }));
+  const configure = (extra, options) => write(globalFile, JSON.stringify({ version: 'cross-agent-review.config.v1', lead, challenger: { cli: 'claude' }, ...extra, ...(options ? { options } : {}) }));
   configure({}, { nativeReviewers: true });
   let { stdout: out, status } = doctor('--agent', 'claude');
   assert.equal(status, 0, out);
@@ -292,15 +292,27 @@ test('setup reviewers has nothing to add when the agent starts every reviewer, e
   fs.rmSync(path.join(home, 'bin/claude'));
   const lead = { cli: 'native', provider: 'cursor', model: 'composer' };
   const reviewers = () => spawnSync(process.execPath, [cli, 'setup', 'reviewers'], { encoding: 'utf8' });
-  write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', lead, challenger: { ...lead, provider: 'amp' } }));
+  write(globalFile, JSON.stringify({ version: 'cross-agent-review.config.v1', lead, challenger: { ...lead, provider: 'amp' } }));
   let r = reviewers();
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /already configured; nothing to add/);
   // Reviewers that need a CLI cannot run here, whether they are configured or still to be added.
   for (const roles of [{ lead }, { lead: { cli: 'claude' }, challenger: { cli: 'codex' } }, { lead, challenger: { cli: 'codex' } }]) {
-    write(globalFile, JSON.stringify({ version: 'cross-debate.config.v1', ...roles }));
+    write(globalFile, JSON.stringify({ version: 'cross-agent-review.config.v1', ...roles }));
     r = reviewers();
     assert.notEqual(r.status, 0, JSON.stringify(roles));
     assert.match(r.stdout + r.stderr, /no reviewer CLI found on PATH/);
   }
+});
+
+test('doctor does not take hooks that still run the folder of before 1.0 for working ones', () => {
+  write(globalFile, JSON.stringify(nativeCfg('claude')));
+  const settings = path.join(home, '.claude/settings.json');
+  const command = folder => `node "${home}/.claude/skills/${folder}/scripts/debate.mjs" hook claude Stop`;
+  write(settings, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: command('cross-debate') }] }] } }));
+  const old = doctor('--agent', 'claude').stdout;
+  assert.match(old, /! hooks claude: .*still run cross-debate.*setup hooks --agent claude --write/);
+  assert.doesNotMatch(old, /✓ hooks claude/);
+  write(settings, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: command('cross-agent-review') }] }] } }));
+  assert.match(doctor('--agent', 'claude').stdout, /✓ hooks claude: definition marker found/);
 });

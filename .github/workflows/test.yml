@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           shopt -s extglob
-          node --test tests/!(installer|package).test.mjs
+          node --test tests/!(installer|package|upgrade).test.mjs
       - if: matrix.node == 22
         run: npm ci --ignore-scripts
       - if: matrix.node == 22

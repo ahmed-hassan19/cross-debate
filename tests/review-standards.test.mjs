@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { AGENT_CONFIG, INSTRUCTION_FILES, quarantineInstructions, findStandards, writeStandards } from '../skills/cross-debate/scripts/review.mjs';
+import { AGENT_CONFIG, INSTRUCTION_FILES, quarantineInstructions, findStandards, writeStandards } from '../skills/cross-agent-review/scripts/review.mjs';
 
 const SCRATCH = fs.mkdtempSync(path.join(process.env.DEBATE_TEST_SCRATCH || os.tmpdir(), 'debate-standards-'));
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
@@ -60,7 +60,7 @@ test('quarantine removes tracked instruction files at every depth, in any case o
 
 test('the reviewer prompts name everything the quarantine removes', () => {
   for (const name of ['review-main.md', 'review-debate.md']) {
-    const prompt = fs.readFileSync(new URL(`../skills/cross-debate/assets/prompts/${name}`, import.meta.url), 'utf8').replace('opencode.json[c]', 'opencode.json opencode.jsonc');
+    const prompt = fs.readFileSync(new URL(`../skills/cross-agent-review/assets/prompts/${name}`, import.meta.url), 'utf8').replace('opencode.json[c]', 'opencode.json opencode.jsonc');
     for (const entry of AGENT_CONFIG) assert.ok(prompt.includes(entry), `${name}: ${entry}`);
     for (const entry of INSTRUCTION_FILES) assert.ok(prompt.toLowerCase().includes(entry), `${name}: ${entry}`);
   }

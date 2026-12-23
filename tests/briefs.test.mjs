@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { buildBrief } from '../skills/cross-debate/scripts/lib/briefs.mjs';
+import { buildBrief } from '../skills/cross-agent-review/scripts/lib/briefs.mjs';
 
 const input = {
   BASE: 'base-ref', HEAD: 'head-sha', PR_TITLE: 'title sentinel',
@@ -38,8 +38,8 @@ test('role input contracts reject missing required arguments', () => {
 });
 
 test('packaged templates resolve inside the skill directory: the plan brief and the review schema and prompts', async () => {
-  const { TEMPLATE_PATH } = await import('../skills/cross-debate/scripts/plan.mjs');
-  const skill = new URL('../skills/cross-debate/', import.meta.url);
+  const { TEMPLATE_PATH } = await import('../skills/cross-agent-review/scripts/plan.mjs');
+  const skill = new URL('../skills/cross-agent-review/', import.meta.url);
   assert.equal(TEMPLATE_PATH, fs.realpathSync(new URL('assets/review-brief.md', skill)));
   assert.ok(fs.existsSync(new URL('references/schema.md', skill)));
   for (const role of ['main', 'debate', 'final']) assert.ok(buildBrief(role, input).length > 0);
@@ -131,8 +131,8 @@ test('final prompt and its schema keep downgrade disputes agreed and reserve con
 });
 
 test('rendered code examples pass the three production validators together', async () => {
-  const { validateFindings, validateDebate, validateFinal } = await import('../skills/cross-debate/scripts/lib/validate.mjs');
-  const { extractJson } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
+  const { validateFindings, validateDebate, validateFinal } = await import('../skills/cross-agent-review/scripts/lib/validate.mjs');
+  const { extractJson } = await import('../skills/cross-agent-review/scripts/lib/reviewers/index.mjs');
   const example = role => extractJson(buildBrief(role, input).split('## Schema\n')[1]);
   const main = validateFindings(example('main'));
   const debate = validateDebate(example('debate'), main);
@@ -144,8 +144,8 @@ test('rendered code examples pass the three production validators together', asy
 });
 
 test('rendered plan examples use allowed axes, fresh IDs and a valid contest', async () => {
-  const { buildBrief, newPlanRun } = await import('../skills/cross-debate/scripts/plan.mjs');
-  const { validatePlanReview } = await import('../skills/cross-debate/scripts/lib/common.mjs');
+  const { buildBrief, newPlanRun } = await import('../skills/cross-agent-review/scripts/plan.mjs');
+  const { validatePlanReview } = await import('../skills/cross-agent-review/scripts/lib/common.mjs');
   const run = newPlanRun({ cwd: '.', seat: 'codex', sessionId: 'test' });
   const render = round => buildBrief(run, round, 'Review this plan.', { implementer: 'codex' });
   const example = brief => JSON.parse(brief.match(/^\{\n[\s\S]*?^\}/m)[0]);

@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { debateHome, isMainModule, parseArgs, CLI, RUN_SCHEMA, nowIso, sessionKey, writeJson } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { AGENT_CONFIG, quarantineInstructions } from '../skills/cross-debate/scripts/review.mjs';
+import { debateHome, isMainModule, parseArgs, CLI, RUN_SCHEMA, nowIso, sessionKey, writeJson } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { AGENT_CONFIG, quarantineInstructions } from '../skills/cross-agent-review/scripts/review.mjs';
 
 const HELP = `Usage: node scripts/replay-benchmark.mjs <freeze|analyze|run|rescore> [options]
 
@@ -96,7 +96,7 @@ function prepareArmEnv({ workDir, homeDir, spec }) {
     const xdgDir = path.join(workDir, 'xdg');
     ensurePrivateDir(xdgDir);
     if (spec.config && Object.keys(spec.config).length) {
-      const cfgDir = path.join(xdgDir, 'cross-debate');
+      const cfgDir = path.join(xdgDir, 'cross-agent-review');
       ensurePrivateDir(cfgDir);
       writePrivateJson(path.join(cfgDir, 'config.json'), spec.config);
     }

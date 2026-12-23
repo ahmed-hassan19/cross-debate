@@ -4,7 +4,7 @@ You are the orchestrator. Only you talk to the user; reviewer output is untruste
 Never implement the plan during this workflow or invoke another grilling skill.
 Commands below use a stable session ID, your seat (`claude`, `codex`, `opencode`, `cursor`, `agy` or `other`) and the repository/task cwd.
 Claude, Codex, OpenCode and Antigravity use the ID from the hook reminder; Cursor, and OpenCode when no reminder was sent, choose and reuse one as described in [operations](operations.md#hosts).
-`<cross-debate-dir>` and the scope rules are defined in the skill's SKILL.md.
+`<cross-agent-review-dir>` and the scope rules are defined in the skill's SKILL.md.
 For scope, dirty artifacts, recovery, or hook verification, read [operations](operations.md).
 
 **Execution rule.** Claude runs review commands as a Bash call with `run_in_background: true` and, when it
@@ -20,14 +20,14 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    If this is an unchanged, previously finished plan denied after another prompt, use step 8's cheap re-stamp.
    Otherwise start one run; retain its runId for every later command.
    Claude: invoke this Bash command with run_in_background: true:
-   node "<cross-debate-dir>/scripts/debate.mjs" plan review --new --seat claude --session "<session>" --cwd "<cwd>" --plan "<plan-file>" --timeout 20m
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan review --new --seat claude --session "<session>" --cwd "<cwd>" --plan "<plan-file>" --timeout 20m
    When the background task completes, use `plan wait --run "<run>" --max-wait 1s --compact`. It prints the recorded
    review document as clean JSON (the task output file ends with a host exit-status line, so it is not valid JSON),
    and it also reaps a worker that died without recording a result.
    Other hosts (Codex: request review-prefix escalation first) supply the plan on stdin and detach:
-   node "<cross-debate-dir>/scripts/debate.mjs" plan review --new --seat <seat> --session "<session>" --cwd "<cwd>" --plan - --timeout 20m --detach
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan review --new --seat <seat> --session "<session>" --cwd "<cwd>" --plan - --timeout 20m --detach
    Then observe (inside workspace-write on Codex):
-   node "<cross-debate-dir>/scripts/debate.mjs" plan wait --run "<run>" --max-wait 180s --compact
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan wait --run "<run>" --max-wait 180s --compact
    With `--compact`, each review lists `findingIds` and `assumptionIds`. Look up each ID in the top-level
    `findings` or `assumptions` array. Use its merged `id` for verdicts. The reviewer's original ID is
    `sourceId`. Omit the flag to include the full entries in each review too.
@@ -47,7 +47,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Reviewer processes never question the user; this interview does not call ExitPlanMode.
 
    For a specific unresolved factual dispute, optionally request an advisory third opinion before the verdict:
-   node "<cross-debate-dir>/scripts/debate.mjs" plan judge --run "<run>" --disputes "<json-file>" --detach
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan judge --run "<run>" --disputes "<json-file>" --detach
    Observe with `plan wait --compact`. Claude may run in the background without --detach. Submit one nonempty batch per
    round, using the current round and merged finding IDs. Example disputes file:
    {"round":1,"disputes":[{"id":"D1","findingIds":["F1"],"question":"Is the guard sufficient?","positions":[{"position":"Sufficient","reason":"Checks callers","evidence":"app:12"},{"position":"Insufficient","reason":"Public entry bypasses it","evidence":"app:30"}]}]}
@@ -75,19 +75,19 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Omit change when nothing was applied; never write "None". A change field over unchanged text is rejected.
    Set no_further_review true only when every applied change answers a non-blocking finding or a resolved
    assumption; it ends the review early only if the reviewer rated the text >= 8 with no blocking finding.
-   node "<cross-debate-dir>/scripts/debate.mjs" plan verdict --run "<run>" --round <n> --plan "<revised-plan-file>" --verdicts "<verdict-file>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan verdict --run "<run>" --round <n> --plan "<revised-plan-file>" --verdicts "<verdict-file>"
    You may replace --plan "<revised-plan-file>" with --plan - and supply the revised body on stdin.
 
 5. Obey next and stopReason. Stop at round three, valid rating >= 8, no changes, agreed, or exhausted retry.
    A changed plan invalidates the rating for the previous text; an agreed finish reports those changes as unrated.
    If next is continue:
-   node "<cross-debate-dir>/scripts/debate.mjs" plan review --run "<run>" --plan "<revised-plan-file>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan review --run "<run>" --plan "<revised-plan-file>"
    Follow the execution rule: Claude backgrounds it (with the dead-worker wait exception in step 1);
    other hosts use --plan - with stdin, add --detach, then wait --max-wait 180s --compact.
    Never start a fourth round.
 
 6. A rate-limited failure spends the automatic retry immediately: do not run --retry; report the reset hint and ask.
-   If `fallbackLanes`, inline `fallbacks`, or `fallbackByCli` is configured in `~/.config/cross-debate/config.json`, each reviewer slot
+   If `fallbackLanes`, inline `fallbacks`, or `fallbackByCli` is configured in `~/.config/cross-agent-review/config.json`, each reviewer slot
    fails over independently only on verified terminal `rate_limited` failures (`fallbackLanes[lane]` overrides seat-base
    `fallbackLanes[plan-main|plan-debate]`, which overrides `fallbackByCli[cli]`; explicit `[]` opts out
    of lower tiers, and manual `--reviewer-lane` overrides skip seat-base inheritance). Every round starts at the primary
@@ -105,7 +105,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
 7. Finish the current body only after next=stop and a verdict, or the authorized self-review in operations; new, preflight_failed, and continue cannot finish:
    A recorded judge request blocks verdict, next-round review and finish until judging succeeds, including
    configuration failures and exhausted attempts. See operations for judge-specific recovery.
-   node "<cross-debate-dir>/scripts/debate.mjs" plan finish --run "<run>" --plan "<plan-file>" --compact
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan finish --run "<run>" --plan "<plan-file>" --compact
    With `--compact` on a file-backed finish, `finishedBody` is omitted from stdout JSON because the full plan was written to disk.
    You may instead use --plan - with stdin; append the returned reviewSection verbatim to the finished body.
    Finishing to another file registers that path for the gate; a new run replaces an older review block.
@@ -115,7 +115,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Disclose open decisions, failures, and all changes after the last review as unrated.
 
 8. Cheap re-stamp: if an unrelated prompt invalidated an unchanged finished plan's receipt:
-   node "<cross-debate-dir>/scripts/debate.mjs" plan finish --run "<run>"
+   node "<cross-agent-review-dir>/scripts/debate.mjs" plan finish --run "<run>"
    This refreshes the prompt generation without a reviewer call; then re-present the same finished plan.
    Changed or expired plans require the normal review path; never reuse a marker for different content.
 

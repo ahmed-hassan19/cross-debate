@@ -1,5 +1,5 @@
 {
-  "version": "cross-debate.config.v1",
+  "version": "cross-agent-review.config.v1",
   "lead": { "cli": "claude" },
   "challenger": { "cli": "codex" }
 }

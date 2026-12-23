@@ -12,7 +12,7 @@ import {
 } from './lib/common.mjs';
 import {
   CONFIG_VERSION, REVIEWER_CLIS, CLAUDE_EFFORT,
-  globalConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
+  globalConfigPath, activeConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
 } from './lib/config.mjs';
 import { resolveReviewOverride, resolveFallbackChain, diagnostic } from './lib/recovery.mjs';
 import { APPS, installedApps, pushToolMatcher } from './lib/apps.mjs';
@@ -30,8 +30,8 @@ Usage:
   setup hooks --agent claude|codex|opencode|cursor|agy [--write]
   setup doctor [--agent claude|codex|opencode|cursor|agy|other] [--cwd <dir>]
 
-Recommended installer: npx --yes cross-debate (Node 22+) in your own terminal.
-Global reviewer config lives at ~/.config/cross-debate/config.json (or $XDG_CONFIG_HOME/cross-debate/config.json).
+Recommended installer: npx --yes cross-agent-review (Node 22+) in your own terminal.
+Global reviewer config lives at ~/.config/cross-agent-review/config.json (or $XDG_CONFIG_HOME/cross-agent-review/config.json).
 Edit config.json directly for advanced overrides (fallbacks, fallbackByCli, opencodeKeepPlugins, plan-judge,
 review-final, or workflow options), then run "setup doctor" to validate it.
 --write shows the change and asks y/N in an interactive terminal, keeping a *.debate-bak backup.
@@ -81,7 +81,7 @@ export const ROLES = [
 ];
 
 export const ROLES_NOTE = [
-  'Cross Debate asks two AI reviewers to look over your work before your agent shows it',
+  'Cross-Agent Review asks two AI reviewers to look over your work before your agent shows it',
   'to you. They run in the background, through CLIs you already have signed in.',
   ...ROLES.flatMap(role => ['', role.name, ...role.about.map(line => `  ${line}`)]),
   '',
@@ -107,7 +107,7 @@ export function hostHomes(env = process.env) {
 }
 /** Where a host finds the skill. Antigravity reads the shared ~/.agents/skills itself, so a link would list it twice. */
 export function hostSkillDir(host) {
-  return path.join(['agy', 'other'].includes(host) ? path.join(os.homedir(), '.agents') : hostHomes()[host], 'skills', 'cross-debate');
+  return path.join(['agy', 'other'].includes(host) ? path.join(os.homedir(), '.agents') : hostHomes()[host], 'skills', 'cross-agent-review');
 }
 const claudeHome = () => hostHomes().claude;
 const codexHome = () => hostHomes().codex;
@@ -145,7 +145,7 @@ function confirmAndWrite(file, before, after, write = (f, text) => fs.writeFileS
   return true;
 }
 
-// ---------- reviewer selection (shared with bin/cross-debate.mjs) ----------
+// ---------- reviewer selection (shared with bin/cross-agent-review.mjs) ----------
 
 /** Build a native reviewer spec (`{ cli, model?, effort?|variant? }`). Same CLI preserves existing fallbacks. */
 export function buildReviewer({ base = {}, cli, model = 'default', dial = null, value = 'none' }) {
@@ -178,7 +178,7 @@ function sameReviewerSpec(a, b) {
     && (a.effort ?? null) === (b.effort ?? null) && (a.variant ?? null) === (b.variant ?? null);
 }
 
-/** Merge chosen Lead/Challenger pairs into a cross-debate.config.v1 document, preserving unrelated settings. */
+/** Merge chosen Lead/Challenger pairs into a cross-agent-review.config.v1 document, preserving unrelated settings. */
 export function applyReviewerPairs(current, { planPair, codePair, custom = false }) {
   const next = structuredClone(current || { version: CONFIG_VERSION });
   next.version = CONFIG_VERSION;
@@ -220,7 +220,7 @@ export const hasOnlyNativeReviewers = (document) => {
   const { lanes } = materializeConfig(document);
   return REVIEW_LANES.every(name => lanes[name]?.implementer === 'native');
 };
-/** Shared interactive reviewer selection used by both `npx cross-debate` and `debate.mjs setup`. */
+/** Shared interactive reviewer selection used by both `npx cross-agent-review` and `debate.mjs setup`. */
 export async function chooseReviewers(ui, { available, current }) {
   const ask = async (type, options) => {
     const answer = await ui[type](options);
@@ -352,7 +352,7 @@ export function seatPairs(lanes, seats) {
 export async function reviewersCommand(flags, ask = null) {
   if (flags.opencodeModel && !/^[^/\s]+\/\S+$/.test(flags.opencodeModel)) throw usage('--opencode-model must be provider/model');
   const file = globalConfigPath();
-  const current = readConfigFile(file)?.document ?? { version: CONFIG_VERSION };
+  const current = readConfigFile()?.document ?? { version: CONFIG_VERSION };
   const available = REVIEWER_CLIS.filter(onPath);
   const proposal = proposeDefaultConfig(available, current, { opencodeModel: flags.opencodeModel });
   const parsed = parseConfigDocument(JSON.stringify(proposal.config), 'proposed config');
@@ -422,7 +422,7 @@ function opencodeIsolationRows(checks, optionalChecks = []) {
   let keep;
   try { keep = readSettings().opencodeKeepPlugins ?? []; } catch (e) { return [[severity, 'opencode isolation', e.message]]; }
   const problem = keptPluginProblem(keep);
-  if (problem) return [[severity, 'opencode isolation', `${problem}; reviewers will refuse to start. Update opencodeKeepPlugins in ${globalConfigPath()}`]];
+  if (problem) return [[severity, 'opencode isolation', `${problem}; reviewers will refuse to start. Update opencodeKeepPlugins in ${activeConfigPath()}`]];
   const listed = isolatedOpencodeModels(keep);
   if (listed.error) return [[severity, 'opencode isolation', listed.error]];
   const missing = models.filter(model => !listed.models.has(model.split('#')[0]));
@@ -430,7 +430,7 @@ function opencodeIsolationRows(checks, optionalChecks = []) {
   if (missing.length) {
     let plugins = [];
     try { plugins = fs.readdirSync(path.join(opencodeHome(), 'plugins')).filter(name => /\.(js|ts)$/.test(name)).map(name => path.join(opencodeHome(), 'plugins', name)); } catch { plugins = []; }
-    const hint = plugins.length ? ` If a plugin defines its provider, add it to opencodeKeepPlugins in ${globalConfigPath()}; your plugins: ${plugins.join(', ')}.` : ` Add the provider plugin path to opencodeKeepPlugins in ${globalConfigPath()}.`;
+    const hint = plugins.length ? ` If a plugin defines its provider, add it to opencodeKeepPlugins in ${activeConfigPath()}; your plugins: ${plugins.join(', ')}.` : ` Add the provider plugin path to opencodeKeepPlugins in ${activeConfigPath()}.`;
     for (const model of missing) rows.push([required.has(model) ? 'fail' : 'warn', `isolated ${model}`, `not available to an isolated reviewer.${hint}`]);
   }
   return rows;
@@ -447,6 +447,11 @@ function agyIsolationRows(cwd, checks) {
 // ---------- hooks ----------
 
 export const marker = (agent) => `debate.mjs" hook ${agent}`;
+/** The skill's name before 1.0, which old installations still use for their folder, links and hook commands. */
+export const LEGACY_NAME = 'cross-debate';
+const LEGACY_CLI = `/skills/${LEGACY_NAME}/scripts/debate.mjs"`;
+/** Whether a host's settings file still runs our hooks from the old folder. JSON escapes the quote, the OpenCode plugin does not. */
+export const hasLegacyHooks = (agent, text) => text.replaceAll('\\"', '"').includes(`${LEGACY_CLI} hook ${agent}`);
 function hookCommand(cli, agent, event) { return `node ${JSON.stringify(cli)} hook ${agent} ${event}`; }
 
 /** Hook entries per agent: { file, events: { event: [{ matcher?, command }] }, allow? }. */
@@ -486,12 +491,14 @@ export function hookEntries(agent, cli) {
   throw usage(`--agent must be one of ${AGENTS.join('|')}`);
 }
 
-/** Merge our entries into a host hook document, replacing earlier debate entries for that agent. Idempotent. */
+/** Merge our entries into a host hook document, replacing earlier debate entries for that agent; no entries only removes them. Idempotent. */
 export function mergeHooks(agent, doc, entries) {
   const out = JSON.parse(JSON.stringify(doc || {}));
   if (agent === 'agy') {
+    if (hasLegacyHooks(agent, JSON.stringify(out[LEGACY_NAME] ?? null))) delete out[LEGACY_NAME];
+    if (!Object.keys(entries.events).length) return out;
     // One named entry per tool; only tool events take a matcher group.
-    out['cross-debate'] = Object.fromEntries(Object.entries(entries.events).map(([event, list]) => [event, list.map(({ matcher, command }) => {
+    out['cross-agent-review'] = Object.fromEntries(Object.entries(entries.events).map(([event, list]) => [event, list.map(({ matcher, command }) => {
       const hook = { type: 'command', command, timeout: HOOK_TIMEOUT };
       return matcher ? { matcher, hooks: [hook] } : hook;
     })]));
@@ -501,8 +508,9 @@ export function mergeHooks(agent, doc, entries) {
   out.hooks = out.hooks && typeof out.hooks === 'object' ? out.hooks : {};
   if (agent === 'cursor') {
     out.version = out.version ?? 1;
+    for (const [event, list] of Object.entries(out.hooks)) if (Array.isArray(list)) out.hooks[event] = list.filter(h => !ours(h.command));
     for (const [event, list] of Object.entries(entries.events)) {
-      out.hooks[event] = [...(out.hooks[event] || []).filter(h => !ours(h.command)), ...list.map(({ command }) => ({ command }))];
+      out.hooks[event] = [...(out.hooks[event] || []), ...list.map(({ command }) => ({ command }))];
     }
     return out;
   }
@@ -513,6 +521,7 @@ export function mergeHooks(agent, doc, entries) {
   for (const [event, list] of Object.entries(entries.events)) {
     out.hooks[event] = [...(out.hooks[event] || []), ...list.map(({ matcher, command }) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT }] }))];
   }
+  if (Array.isArray(out.permissions?.allow)) out.permissions.allow = out.permissions.allow.filter(rule => typeof rule !== 'string' || !rule.includes(LEGACY_CLI));
   if (entries.allow) {
     out.permissions = out.permissions && typeof out.permissions === 'object' ? out.permissions : {};
     out.permissions.allow = [...new Set([...(out.permissions.allow || []), ...entries.allow])];
@@ -560,9 +569,9 @@ const queued = new Map();
 
 // Session hooks (OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later): reminder at each prompt, plan and code gates when the session
 // goes idle. One server hosts many sessions, so these run asynchronously, and any failure passes.
-const SOURCE = 'cross-debate';
+const SOURCE = 'cross-agent-review';
 const sessions = new Map();
-const warn = (what, error) => process.stderr.write('cross-debate: ' + what + ': ' + (error?.message ?? error) + '\\n');
+const warn = (what, error) => process.stderr.write('cross-agent-review: ' + what + ': ' + (error?.message ?? error) + '\\n');
 function stateOf(sessionID) {
   if (!sessions.has(sessionID)) sessions.set(sessionID, { started: false, prompts: 0, reminder: null, blocked: false, sent: null });
   return sessions.get(sessionID);
@@ -611,7 +620,7 @@ async function onIdle(ctx, event) {
   const decision = await decide('session.idle', { ...payload, agent: last.agent, stopHookActive: state.blocked, lastMessage });
   if (!decision?.block || state.prompts !== prompts) return; // a prompt that arrived meanwhile gets its own idle check
   Object.assign(state, { blocked: true, sent: decision.reason });
-  await ctx.session.synthetic({ sessionID, text: decision.reason, description: 'cross-debate: review required', metadata: { source: SOURCE } });
+  await ctx.session.synthetic({ sessionID, text: decision.reason, description: 'cross-agent-review: review required', metadata: { source: SOURCE } });
 }
 
 export default {
@@ -676,7 +685,7 @@ export function hooksCommand(flags, ask = null) {
   if (!flags.write) out.write(`\nentries:\n${agent === 'opencode' ? after : JSON.stringify(mergeHooks(agent, {}, entries), null, 2)}\n`);
   if (entries.allow && !flags.write) out.write(`\npermission allowlist (settings.json permissions.allow):\n${entries.allow.map(a => `  ${a}`).join('\n')}\n`);
   if (agent === 'codex') {
-    out.write(`\nAdd to ${path.join(codexHome(), 'config.toml')} yourself (setup hooks never edits TOML; use npx --yes cross-debate to merge automatically):\n[features]\nhooks = true\n\n[sandbox_workspace_write]\nwritable_roots = [${JSON.stringify(debateHome())}]\n`);
+    out.write(`\nAdd to ${path.join(codexHome(), 'config.toml')} yourself (setup hooks never edits TOML; use npx --yes cross-agent-review to merge automatically):\n[features]\nhooks = true\n\n[sandbox_workspace_write]\nwritable_roots = [${JSON.stringify(debateHome())}]\n`);
     out.write('Codex skips new or changed hook definitions until you trust them: start Codex, run /hooks and trust them.\n');
   }
   if (flags.write) confirmAndWrite(entries.file, before, after, undefined, ask);
@@ -810,16 +819,18 @@ export async function doctorCommand(flags) {
   const cwd = path.resolve(flags.cwd || process.cwd());
   const rows = [];
   const add = (level, what, detail) => rows.push({ level, what, detail });
-  add('ok', 'cross-debate', skillVersion());
+  add('ok', 'cross-agent-review', skillVersion());
   const major = Number(process.versions.node.split('.')[0]);
   add(major >= 18 ? 'ok' : 'fail', 'node', `${process.versions.node}${major >= 18 ? '' : ' (need 18+)'}`);
   const gitv = spawnSync('git', ['--version'], { encoding: 'utf8' });
   add(gitv.status === 0 ? 'ok' : 'fail', 'git', gitv.status === 0 ? gitv.stdout.trim() : 'not found');
   const gh = spawnSync('gh', ['auth', 'status'], { encoding: 'utf8' });
   add(gh.status === 0 ? 'ok' : 'warn', 'gh', gh.error ? 'not installed (needed for PR review and approve-delete)' : gh.status === 0 ? 'authenticated' : 'not authenticated (needed for PR review and approve-delete)');
-  add('ok', 'config', globalConfigPath());
-  const legacyDir = path.join(os.homedir(), '.agents', 'skills', 'debate');
-  if (fs.existsSync(legacyDir)) add('warn', 'legacy skill', `old ${legacyDir} directory found; remove it if you no longer need the old skill name`);
+  add('ok', 'config', activeConfigPath());
+  for (const name of [LEGACY_NAME, 'debate']) {
+    const legacyDir = path.join(os.homedir(), '.agents', 'skills', name);
+    if (fs.existsSync(legacyDir)) add('warn', 'legacy skill', `old ${legacyDir} directory found; ${name === LEGACY_NAME ? 'run npx --yes cross-agent-review in your own terminal to finish the move' : 'remove it if you no longer need the old skill name'}`);
+  }
   const available = REVIEWER_CLIS.filter(onPath);
   const { ok: isReady, lanes, checks, fallbackChecks = [], optionalChecks = [], nativeReviewers, pullRequestGaps: gaps = [] } = await reviewerReadiness(cwd, { seats });
   add(available.length ? 'ok' : isReady ? 'warn' : 'fail', 'reviewer CLIs', available.join(', ') || `none on PATH${isReady ? '; your agent starts every reviewer itself' : ''}`);
@@ -842,8 +853,8 @@ export async function doctorCommand(flags) {
   }
   for (const row of opencodeIsolationRows(checks, [...optionalChecks, ...fallbackChecks])) add(...row);
   for (const row of agyIsolationRows(cwd, [...checks, ...optionalChecks, ...fallbackChecks])) add(...row);
-  if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', `run npx --yes cross-debate in your own terminal, or edit ${globalConfigPath()}`);
-  if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', `fix or remove invalid fallback entries in ${globalConfigPath()}`);
+  if (checks.some(check => !check.ok)) add('warn', 'repair reviewers', `run npx --yes cross-agent-review in your own terminal, or edit ${activeConfigPath()}`);
+  if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', `fix or remove invalid fallback entries in ${activeConfigPath()}`);
   if (nativeReviewers) add('ok', 'native reviewers', `on: inside ${APPS.map(app => app.label).join(' and ')} your agent starts the reviewers itself, with your own settings and permissions`);
   if (gaps.length) add('warn', 'GitHub PR reviews', `cannot run: ${gaps.join(', ')} ${gaps.length === 1 ? 'has' : 'have'} only native reviewers, and those reviews need isolated ones; add a claude, codex, opencode or agy fallback`);
   for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
@@ -854,9 +865,14 @@ export async function doctorCommand(flags) {
   add(writable ? 'fail' : 'ok', 'DEBATE_HOME', writable || debateHome());
   for (const agent of seats.filter(seat => AGENTS.includes(seat))) {
     const { file } = hookEntries(agent, invokedCli());
-    let present = false;
-    try { const text = fs.readFileSync(file, 'utf8'); present = text.includes(marker(agent)) || text.includes(JSON.stringify(marker(agent)).slice(1, -1)); } catch { present = false; }
-    add(present ? 'ok' : 'warn', `hooks ${agent}`, present ? `definition marker found in ${file}; execution unverified` : `not installed (${file}); in your terminal: node ${JSON.stringify(invokedCli())} setup hooks --agent ${agent} --write`);
+    let present = false, isLegacy = false;
+    try {
+      const text = fs.readFileSync(file, 'utf8');
+      present = text.includes(marker(agent)) || text.includes(JSON.stringify(marker(agent)).slice(1, -1));
+      isLegacy = hasLegacyHooks(agent, text);
+    } catch { present = false; }
+    const problem = isLegacy ? `the hooks in ${file} still run ${LEGACY_NAME}, the old name` : present ? null : `not installed (${file})`;
+    add(problem ? 'warn' : 'ok', `hooks ${agent}`, problem ? `${problem}; in your terminal: node ${JSON.stringify(invokedCli())} setup hooks --agent ${agent} --write` : `definition marker found in ${file}; execution unverified`);
     if (agent === 'opencode' && present) {
       const text = fs.readFileSync(file, 'utf8');
       const installed = opencodeMajor(), shape = opencodePluginMajor(text);
@@ -874,7 +890,7 @@ export async function doctorCommand(flags) {
   }
   for (const app of installedApps()) {
     add('ok', `app ${app.label}`, app.note);
-    for (const { host, dir } of app.uncoveredHomes()) if (seats.includes(host)) add('warn', `app ${app.label}`, `${HOST_LABELS[host]} sessions using ${dir} are not gated: cross-debate does not install hooks there`);
+    for (const { host, dir } of app.uncoveredHomes()) if (seats.includes(host)) add('warn', `app ${app.label}`, `${HOST_LABELS[host]} sessions using ${dir} are not gated: cross-agent-review does not install hooks there`);
   }
   const mark = { ok: '✓', warn: '!', fail: '✗' };
   for (const r of rows) process.stdout.write(`${mark[r.level]} ${r.what}: ${r.detail}\n`);
@@ -890,10 +906,10 @@ export async function runSetup(ui = createPrompt()) {
   const homes = hostHomes();
   const bins = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode', agy: 'agy' };
   const detected = AGENTS.filter(a => fs.existsSync(homes[a]) || onPath(bins[a]));
-  ui.intro('cross-debate setup');
+  ui.intro('cross-agent-review setup');
   try {
     const file = globalConfigPath();
-    const current = readConfigFile(file)?.document ?? { version: CONFIG_VERSION };
+    const current = readConfigFile()?.document ?? { version: CONFIG_VERSION };
     if (!available.length && !hasOnlyNativeReviewers(current)) throw new Error(`no reviewer CLI found (${REVIEWER_CLIS.join(', ')}); install one and rerun setup`);
     const nextConfig = await chooseReviewers(ui, { available, current });
     const after = `${JSON.stringify(nextConfig, null, 2)}\n`;

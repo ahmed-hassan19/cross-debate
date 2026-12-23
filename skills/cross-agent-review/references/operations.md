@@ -12,7 +12,7 @@ After exhaustion, ask the user. Their authorization grants one attempt on the or
 Use the original owner, add --detach outside Claude, and observe with plan wait. Resume grants no fresh
 automatic retry; never switch agents or bypass the pending judge by finishing or rerunning the reviewers.
 
-`<cross-debate-dir>` is the installed skill directory, resolved as SKILL.md describes. Substitute it before executing commands; use the quoted, literal absolute entrypoint path for native permission matching.
+`<cross-agent-review-dir>` is the installed skill directory, resolved as SKILL.md describes. Substitute it before executing commands; use the quoted, literal absolute entrypoint path for native permission matching.
 
 ## Scope
 
@@ -21,9 +21,9 @@ Automatic coverage is evaluated at invocation time for every seat. Git repositor
 Inspect or change scope using the existing allowlisted entrypoint:
 
 ```sh
-node "<cross-debate-dir>/scripts/debate.mjs" scope status --cwd "<repo>"
-node "<cross-debate-dir>/scripts/debate.mjs" scope disable --cwd "<repo>"
-node "<cross-debate-dir>/scripts/debate.mjs" scope enable --cwd "<repo>"
+node "<cross-agent-review-dir>/scripts/debate.mjs" scope status --cwd "<repo>"
+node "<cross-agent-review-dir>/scripts/debate.mjs" scope disable --cwd "<repo>"
+node "<cross-agent-review-dir>/scripts/debate.mjs" scope enable --cwd "<repo>"
 ```
 
 Status is read-only. Scope uses direct repository-local Git boolean `debate.enabled`, shared by linked worktrees; global/system/includes cannot change the default. Missing or true means enabled; explicit false means disabled. Invalid or unreadable local-config reads mean disabled with a diagnostic. If Git cannot identify the repository, scope remains disabled with the existing null-identity behavior. Use `scope disable` to opt out and `scope enable` to reverse it: transitions supersede unconsumed push and delete approvals across linked worktrees. Disable refuses active candidates; finish or explicitly waive first. Missing/prunable/unreadable worktrees or ledgers require explicit repair before changing scope. Re-enabling never revives an old approval. Candidate ledgers remain worktree-specific.
@@ -42,7 +42,7 @@ Prefer each host's native session ID. For a manual token on any supported seat, 
 it and the native hook ID identify the same originating session, using the run's original seat/token:
 
 ```sh
-node "<cross-debate-dir>/scripts/debate.mjs" code bind-session --run "<run>" --seat "<seat>" --session "<workflow-id>" --hook-session "<native-id>" --reason "<basis these are the same originating session>"
+node "<cross-agent-review-dir>/scripts/debate.mjs" code bind-session --run "<run>" --seat "<seat>" --session "<workflow-id>" --hook-session "<native-id>" --reason "<basis these are the same originating session>"
 ```
 
 No per-use user approval is needed for this honor-based declaration. Binding is audited, requires the
@@ -96,10 +96,10 @@ One automatic retry is allowed per run across all rounds. A rate-limited failure
 
 ### Opt-in rate-limit fallback lanes
 
-You can configure ordered fallback chains in `~/.config/cross-debate/config.json` (or under `$XDG_CONFIG_HOME/cross-debate/config.json`) via inline `fallbacks` on `lead`/`challenger`/lane entries, per lane under `fallbackLanes`, or per CLI under `fallbackByCli` (up to 5 global targets per key, each a named lane or inline `{ cli, model?, effort?|variant? }`). Run `setup doctor` to validate every configured fallback binding, flag same-CLI entries in `fallbackByCli`, and check isolated OpenCode model reachability.
+You can configure ordered fallback chains in `~/.config/cross-agent-review/config.json` (or under `$XDG_CONFIG_HOME/cross-agent-review/config.json`) via inline `fallbacks` on `lead`/`challenger`/lane entries, per lane under `fallbackLanes`, or per CLI under `fallbackByCli` (up to 5 global targets per key, each a named lane or inline `{ cli, model?, effort?|variant? }`). Run `setup doctor` to validate every configured fallback binding, flag same-CLI entries in `fallbackByCli`, and check isolated OpenCode model reachability.
 
 - **Resolution precedence:** the first matching tier wins (replace, not append): (1) explicit `fallbackLanes[primaryLane]` (or inline `fallbacks` on that lane), (2) seat-base `fallbackLanes[seatBaseLane]` for `plan-main-<seat>` / `plan-debate-<seat>` when not manually overridden, (3) `fallbackByCli[cli]`, which applies regardless of lane name, model, manual `--main-lane` / `--debate-lane` / `--reviewer-lane` override, or direct `review --main <cli>` / `--debate <cli>` usage. Setting an entry to `[]` explicitly opts that key out and suppresses lower tiers. The optional `plan-judge` lane stays excluded from automatic failover.
-- **Global-only bindings and CLI validation:** every target in `fallbackLanes` or `fallbackByCli` must resolve from global `config.json` and use a built-in read-only reviewer CLI (`claude`, `codex`, `opencode`, or `agy`). Project-local `.delegate/config.json` and `.cross-debate/config.json` files are ignored. A fallback targeting the same CLI is allowed (for example across independent providers in `opencode`), with self-lane loops stripped and a warning surfaced by `setup doctor`.
+- **Global-only bindings and CLI validation:** every target in `fallbackLanes` or `fallbackByCli` must resolve from global `config.json` and use a built-in read-only reviewer CLI (`claude`, `codex`, `opencode`, or `agy`). Project-local `.delegate/config.json` and `.cross-agent-review/config.json` files are ignored. A fallback targeting the same CLI is allowed (for example across independent providers in `opencode`), with self-lane loops stripped and a warning surfaced by `setup doctor`.
 - **Strict trigger rules:** automatic failover runs only on a verified terminal `rate_limited` failure (`status: "failed"`, `signal: null`, no read-only violation). It never triggers on `read_only_violation`, `sandbox_denied`, `timeout`, `stalled`, `aborted`, `*_unavailable`, `bad_output`, `worker_died`, or preflight errors. Terminal structured error events in `events.jsonl` take precedence over stderr; when no terminal error event is emitted, a rate-limit match in the runner error or non-retry stderr also triggers failover. OpenCode and Antigravity rate-limit failover remain unverified against a live rate-limit trace.
 - **No cross-round stickiness:** every round starts at the configured primary lane. When neither `fallbackLanes` nor `fallbackByCli` matches, no automatic switching happens. Rate-limit detection still reads terminal structured error events from the tail of `events.jsonl` globally, so events-only usage limits are classified as `rate_limited` even without configured fallbacks.
 - **Exhaustion and privacy:** if every fallback in a chain hits `rate_limited`, the automatic retry is spent immediately and the run stops for user decision with all reported reset hints. Failover history and any reduced-diversity warning stay in local run artifacts and are never written into GitHub PR bodies or finished plan files.
@@ -111,8 +111,8 @@ If the user already explicitly authorized a specific conditional fallback, honor
 On an explicit choice to resume, quote the actual instruction and use the originating seat/session:
 
 ```sh
-node "<cross-debate-dir>/scripts/debate.mjs" plan resume --run "<run>" --seat "<seat>" --session "<session>" --reason "user authorized: <actual choice>" --detach
-node "<cross-debate-dir>/scripts/debate.mjs" code resume --run "<run>" --seat "<seat>" --session "<session>" --reason "user authorized: <actual choice>" --detach
+node "<cross-agent-review-dir>/scripts/debate.mjs" plan resume --run "<run>" --seat "<seat>" --session "<session>" --reason "user authorized: <actual choice>" --detach
+node "<cross-agent-review-dir>/scripts/debate.mjs" code resume --run "<run>" --seat "<seat>" --session "<session>" --reason "user authorized: <actual choice>" --detach
 ```
 
 Claude uses background execution instead of `--detach`/`wait`, except `wait --max-wait 1s` to reap a task that ended without output; every other host uses detach/wait. Omit lane flags to retain the previous reviewer. Only after the user explicitly selects a replacement, add plan `--reviewer-lane <configured-lane>` or code `--main-lane <configured-lane>` / `--debate-lane <configured-lane>`. Overrides are per-run, not global config edits; code lanes must have global bindings because review clones do not carry project trust. Every reviewer must use a relay that offers `--read-only`. Default pinned lanes remain unchanged without an authorized override.
@@ -124,8 +124,8 @@ Resume keeps all attempts and the same failed current-round snapshot; it grants 
 If the user chooses self-review, inspect the exact failed snapshot, write a separate report, and record it:
 
 ```sh
-node "<cross-debate-dir>/scripts/debate.mjs" plan finish --run "<run>" --self-review "<report>" --reason "user authorized: <actual choice>"
-node "<cross-debate-dir>/scripts/debate.mjs" code finish --run "<run>" --self-review "<report>" --reason "user authorized: <actual choice>"
+node "<cross-agent-review-dir>/scripts/debate.mjs" plan finish --run "<run>" --self-review "<report>" --reason "user authorized: <actual choice>"
+node "<cross-agent-review-dir>/scripts/debate.mjs" code finish --run "<run>" --self-review "<report>" --reason "user authorized: <actual choice>"
 ```
 
 Independent review remains failed; self-review cannot create a passed debate receipt. Code candidates stay active and require a separate explicit waiver before publication approval. Pausing requires no finish. Use code `defer` before asking if its Stop gate applies. Never fabricate the authorization quote.
@@ -204,7 +204,7 @@ use 2.x to review other people's pull requests.
 
 Every OpenCode 2.x reviewer launch (plan, judge and code reviews) runs isolated (`--standalone` with a private
 config root). A provider defined by a plugin (for example `agent-platform`) disappears with the rest, so list its
-absolute path under `opencodeKeepPlugins` in `~/.config/cross-debate/config.json`; the runner copies each file into
+absolute path under `opencodeKeepPlugins` in `~/.config/cross-agent-review/config.json`; the runner copies each file into
 the isolated root.
 Only readable `.js` and `.ts` files load, each copied on its own, so a plugin that imports sibling files will not
 load. `setup doctor` lists the models an isolated server reaches with those plugins (`opencode models
@@ -228,7 +228,7 @@ launch `agy` when one of those directories, from the working directory up to the
 work, because their disposable checkout has those directories removed.
 
 Review child processes set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` so Claude reviewers do not add advisor calls
-inside a cross-debate pass. This covers plan reviews, judges, and code/PR reviews, including retries. The
+inside a cross-agent-review pass. This covers plan reviews, judges, and code/PR reviews, including retries. The
 parent process and saved Claude advisor preference are unchanged.
 
 The offline suite exercises every host adapter, lifecycle gates, scope transitions, failure/resume state, and one-use publication approval without model calls. Real interactive validation needs the user: launch the agent, confirm hooks are trusted (`/hooks` in Codex if doctor warns), exercise a plan decision, deny then approve a manual escalation, and verify the hook events in the resulting transcript. Scripted auto-approval cannot verify human prompts. Record unperformed checks as pending, not passed.
@@ -272,9 +272,20 @@ session gets no plan reminder and no plan gate while its request is pending. The
 
 Buttons in an app's own window, such as push or create pull request, are the user's own actions. No hook sees them.
 
+## Upgrading from cross-debate
+
+Releases before 1.0 were called `cross-debate`. The installer moves such an installation over: it replaces the hooks,
+removes the old skill folder and its links, and copies `~/.config/cross-debate/config.json` to
+`~/.config/cross-agent-review/config.json`. The old config file stays, so an older release can still be installed again.
+Review history, project opt-outs, `DEBATE_*` variables and `debate.*` Git settings keep their names.
+
+The installer refuses while a plan or code review is running. It cannot see `review` runs on a pull request or working
+tree, which fail if the old folder goes, so let those finish first. Sessions that were open during the upgrade still call
+the old folder, so their hooks no longer run: tell the user to restart them.
+
 ## Removal
 
-If you need automatic reviews off before removing the hooks, run `npx --yes cross-debate scope disable --cwd "/path/to/project"` for each clone. If a candidate is active, finish it or explicitly waive it before disabling. Linked worktrees share the opt-out.
+If you need automatic reviews off before removing the hooks, run `npx --yes cross-agent-review scope disable --cwd "/path/to/project"` for each clone. If a candidate is active, finish it or explicitly waive it before disabling. Linked worktrees share the opt-out.
 
 Then close your agent sessions and remove the following entries in your editor. Preserve unrelated settings; do not restore a whole old settings backup over newer edits.
 
@@ -283,11 +294,11 @@ Then close your agent sessions and remove the following entries in your editor. 
 | `~/.claude/settings.json` | Hook commands ending in `debate.mjs" hook claude <event>`, and `permissions.allow` entries for this skill's `scripts/debate.mjs` |
 | `~/.codex/hooks.json` | Hook commands ending in `debate.mjs" hook codex <event>` |
 | `~/.cursor/hooks.json` | Hook commands ending in `debate.mjs" hook cursor <event>` |
-| `~/.gemini/config/hooks.json` | The `cross-debate` entry |
+| `~/.gemini/config/hooks.json` | The `cross-agent-review` entry |
 | `~/.config/opencode/plugins/debate.js` | This generated file, after checking its `Generated by` header points to this skill |
-| Each host's `skills/cross-debate` registration | The skill directory or symlink; remove a symlink itself, not its source checkout |
-| `~/.agents/skills/cross-debate` | The copied skill, after removing hooks and other registrations |
+| Each host's `skills/cross-agent-review` registration | The skill directory or symlink; remove a symlink itself, not its source checkout |
+| `~/.agents/skills/cross-agent-review` | The copied skill, after removing hooks and other registrations |
 
 Custom `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_CONFIG_HOME` change those locations. If upgrading left a `skills/debate` compatibility directory, remove it only after checking no other host still uses it. In Codex's `config.toml`, remove this skill's state path from `sandbox_workspace_write.writable_roots` if nothing else uses it; leave other roots and the shared `features.hooks` setting intact.
 
-Remove `~/.config/cross-debate/config.json` (or `$XDG_CONFIG_HOME/cross-debate/config.json`) if you no longer need reviewer configuration. Keep `~/.local/share/debate` (or `DEBATE_HOME`) and `~/.cache/debate-review` if you want review history, Antigravity reviewer conversations and installer backups; deleting them is optional. Restart the agent after removal.
+Remove `~/.config/cross-agent-review/config.json` (or `$XDG_CONFIG_HOME/cross-agent-review/config.json`) if you no longer need reviewer configuration. Keep `~/.local/share/debate` (or `DEBATE_HOME`) and `~/.cache/debate-review` if you want review history, Antigravity reviewer conversations and installer backups; deleting them is optional. Restart the agent after removal.

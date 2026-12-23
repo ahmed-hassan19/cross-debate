@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import * as plan from '../skills/cross-debate/scripts/plan.mjs';
-import * as judge from '../skills/cross-debate/scripts/lib/plan-judge.mjs';
-import * as common from '../skills/cross-debate/scripts/lib/common.mjs';
+import * as plan from '../skills/cross-agent-review/scripts/plan.mjs';
+import * as judge from '../skills/cross-agent-review/scripts/lib/plan-judge.mjs';
+import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
 const env = { ...process.env }, body = '# Plan\nRead the file.\n';
 const reviewer = { implementer: 'opencode', model: 'stub/model', lane: 'plan-main' };
 let root, home, cwd, file;
@@ -16,11 +16,11 @@ beforeEach(() => {
   for (const k of Object.keys(process.env)) if (/^(DEBATE|DELEGATE_|CODEX_|CLAUDE_|GIT_)/.test(k)) delete process.env[k];
   Object.assign(process.env, { HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), DEBATE_HOME: home, PATH: path.join(root, 'bin'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
   write(path.join(root, 'bin/opencode'), '#!/bin/sh\nexit 99\n'); fs.chmodSync(path.join(root, 'bin/opencode'), 0o755);
-  file = path.join(root, 'config/cross-debate/config.json'); fleet(); common.ensureHome(home);
+  file = path.join(root, 'config/cross-agent-review/config.json'); fleet(); common.ensureHome(home);
 });
 afterEach(() => { for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k]; Object.assign(process.env, env); fs.rmSync(root, { recursive: true, force: true }); });
 function fleet(entry = { cli: 'opencode', model: 'stub/model', variant: 'high' }) {
-  write(file, { version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' }, ...(entry ? { lanes: { 'plan-judge': entry } } : {}) });
+  write(file, { version: 'cross-agent-review.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' }, ...(entry ? { lanes: { 'plan-judge': entry } } : {}) });
 }
 function result(dir, doc, extra = {}) { write(path.join(dir, 'result.json'), { status: 'completed', model: 'stub/model', variant: 'high', cost: 0.02, readOnlyViolation: null, finalMessage: JSON.stringify(doc), ...extra }); }
 const review = n => ({ schema: 'debate-plan.review.v1', round: n, plan_rating: 8, summary: 'Reviewed', findings: [{ id: `F${n}`, severity: 'non-blocking', axis: 'correctness', confidence: 0.9, where: 'plan', claim: 'Missing empty input', evidence: 'app:1', recommendation: 'Handle empty input' }], assumptions: [], contests: [] });
@@ -100,7 +100,7 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-judge', part: 
   fs.chmodSync(path.join(root, 'bin/opencode'), 0o755);
   process.env.PATH = `${path.join(root, 'bin')}:/usr/bin:/bin`;
   common.resetOpencodeMajor();
-  const cli = path.resolve('skills/cross-debate/scripts/debate.mjs');
+  const cli = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
   const call = (...args) => { const r = spawnSync(process.execPath, [cli, 'plan', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
   const disputes = path.join(root, 'disputes.json'); write(disputes, payload());
   call('judge', '--run', id, '--disputes', disputes, '--detach');
@@ -116,7 +116,7 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-judge', part: 
 });
 test('native config dials reach plan, judge, readiness and doctor cleanly without --lane', async () => {
   write(file, {
-    version: 'cross-debate.config.v1',
+    version: 'cross-agent-review.config.v1',
     lead: { cli: 'claude', model: 'shared-debate', effort: 'low' },
     challenger: { cli: 'codex', model: 'shared-main', effort: 'high' },
     lanes: { 'plan-judge': { cli: 'opencode', model: 'stub/model', variant: 'high' } },
@@ -174,14 +174,14 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-oc', part: { c
   assert.deepEqual(dialsOf('codex', argv('codex')), { lane: false, model: 'shared-main', effort: 'high', variant: undefined });
   assert.deepEqual(dialsOf('claude', argv('claude')), { lane: false, model: 'shared-debate', effort: 'low', variant: undefined });
 
-  const cli = path.resolve('skills/cross-debate/scripts/debate.mjs'), disputes = path.join(root, 'disputes.json'); write(disputes, payload());
+  const cli = path.resolve('skills/cross-agent-review/scripts/debate.mjs'), disputes = path.join(root, 'disputes.json'); write(disputes, payload());
   const call = (...args) => { const r = spawnSync(process.execPath, [cli, 'plan', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
   call('judge', '--run', id, '--disputes', disputes, '--detach');
   assert.equal(call('wait', '--run', id, '--max-wait', '5s').runStatus, 'awaiting_verdict');
   assert.equal(fs.readFileSync(path.join(root, 'judge-denials'), 'utf8'), 'none', 'a judge gets the same web access as a plan reviewer');
   assert.deepEqual(dialsOf('opencode', argv('opencode-judge')), { lane: false, model: 'stub/model', effort: undefined, variant: 'high' });
 
-  const { reviewerReadiness } = await import('../skills/cross-debate/scripts/setup.mjs');
+  const { reviewerReadiness } = await import('../skills/cross-agent-review/scripts/setup.mjs');
   const ready = await reviewerReadiness(cwd, { seats: ['codex'] });
   assert.equal(ready.checks.find(c => c.lane === 'plan-main').entry.model, 'shared-main');
   assert.equal(ready.optionalChecks[0].entry.model, 'stub/model');

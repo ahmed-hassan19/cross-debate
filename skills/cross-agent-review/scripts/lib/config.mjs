@@ -1,10 +1,12 @@
-// config.mjs — native global-only configuration for cross-debate (~/.config/cross-debate/config.json).
+// config.mjs — native global-only configuration for cross-agent-review (~/.config/cross-agent-review/config.json).
 // Node built-ins only (Node 18+). No project overrides, no legacy delegate-skills coupling.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const CONFIG_VERSION = 'cross-debate.config.v1';
+export const CONFIG_VERSION = 'cross-agent-review.config.v1';
+/** The same document as written before 1.0, when the package was called cross-debate. */
+const LEGACY_CONFIG_VERSION = 'cross-debate.config.v1';
 export const REVIEWER_CLIS = ['claude', 'codex', 'opencode', 'agy'];
 export const CLAUDE_EFFORT = ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'];
 export const LANE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -40,9 +42,18 @@ const TOP_LEVEL_KEYS = new Set([
 
 const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup', 'nativeReviewers']);
 
-export function globalConfigPath() {
+function configPath(name) {
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(base, 'cross-debate', 'config.json');
+  return path.join(base, name, 'config.json');
+}
+/** The file every command writes. */
+export const globalConfigPath = () => configPath('cross-agent-review');
+/** Where settings were before 1.0. Read only, so that going back to an older release still works. */
+export const legacyConfigPath = () => configPath('cross-debate');
+/** The file settings are read from: the old one counts only until the new one exists. */
+export function activeConfigPath() {
+  const [file, legacy] = [globalConfigPath(), legacyConfigPath()];
+  return !fs.existsSync(file) && fs.existsSync(legacy) ? legacy : file;
 }
 
 function isPlainObject(value) {
@@ -166,7 +177,7 @@ export function parseConfigDocument(raw, label = 'config') {
   let doc;
   try { doc = JSON.parse(raw); } catch (error) { return { ok: false, error: `${label}: invalid JSON (${error.message})` }; }
   if (!isPlainObject(doc)) return { ok: false, error: `${label}: expected a JSON object` };
-  if (doc.version !== CONFIG_VERSION) {
+  if (doc.version !== CONFIG_VERSION && doc.version !== LEGACY_CONFIG_VERSION) {
     return { ok: false, error: `${label}: unsupported version ${JSON.stringify(doc.version)} (expected ${CONFIG_VERSION})` };
   }
   for (const key of Object.keys(doc)) {
@@ -206,7 +217,7 @@ export function parseConfigDocument(raw, label = 'config') {
       if (typeof v !== 'boolean') return { ok: false, error: `${label}: options.${k} must be a boolean` };
     }
   }
-  return { ok: true, document: doc };
+  return { ok: true, document: { ...doc, version: CONFIG_VERSION } };
 }
 
 /** Convert a native reviewer spec (`{ cli, model?, effort?, variant? }`) into the internal lane entry shape. */
@@ -219,7 +230,7 @@ export function toLaneEntry(spec) {
   return entry;
 }
 
-/** Materialize effective lanes and settings from a parsed cross-debate.config.v1 document. */
+/** Materialize effective lanes and settings from a parsed cross-agent-review.config.v1 document. */
 export function materializeConfig(doc) {
   const lanes = Object.create(null);
   const fallbackLanes = Object.create(null);
@@ -260,7 +271,7 @@ export function materializeConfig(doc) {
   return { lanes: { ...lanes }, settings };
 }
 
-export function readConfigFile(file = globalConfigPath()) {
+export function readConfigFile(file = activeConfigPath()) {
   if (!file || !fs.existsSync(file)) return null;
   const raw = fs.readFileSync(file, 'utf8');
   const parsed = parseConfigDocument(raw, file);
@@ -268,7 +279,7 @@ export function readConfigFile(file = globalConfigPath()) {
   return { path: file, document: parsed.document };
 }
 
-export function loadGlobalConfig(file = globalConfigPath()) {
+export function loadGlobalConfig(file = activeConfigPath()) {
   const loaded = readConfigFile(file);
   const { lanes, settings } = materializeConfig(loaded?.document ?? null);
   return {

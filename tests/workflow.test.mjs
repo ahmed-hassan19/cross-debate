@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(HERE, 'fixtures');
-const SKILL = path.resolve(HERE, '..', 'skills', 'cross-debate');
+const SKILL = path.resolve(HERE, '..', 'skills', 'cross-agent-review');
 const SCRIPTS = path.join(SKILL, 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
 const SCRATCH = fs.mkdtempSync(path.join(process.env.DEBATE_TEST_SCRATCH || os.tmpdir(), 'debate-test-'));
@@ -29,8 +29,8 @@ process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_SYSTEM = '/dev/null';
 delete process.env.DEBATE_CHILD;
 delete process.env.DEBATE;
-fs.mkdirSync(path.join(XDG, 'cross-debate'), { recursive: true });
-fs.copyFileSync(path.join(FIX, 'lane-config.json'), path.join(XDG, 'cross-debate', 'config.json'));
+fs.mkdirSync(path.join(XDG, 'cross-agent-review'), { recursive: true });
+fs.copyFileSync(path.join(FIX, 'lane-config.json'), path.join(XDG, 'cross-agent-review', 'config.json'));
 fs.mkdirSync(BIN, { recursive: true });
 for (const tool of ['git', 'sh', 'bash', 'zsh', 'env', 'ls']) {
   const r = spawnSync('which', [tool], { encoding: 'utf8' });
@@ -574,7 +574,7 @@ test('review routing follows lane bindings and code preflight accepts the config
   assert.equal(laneConfig.lanes['review-main'].source, 'global');
   assert.equal(recovery.resolveReviewOverride(repo, 'plan-main-claude', { globalOnly: true }).reviewer.source, 'global');
 
-  const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
+  const fleetFile = path.join(XDG, 'cross-agent-review', 'config.json');
   const originalFleet = fs.readFileSync(fleetFile, 'utf8');
   try {
     const fleet = JSON.parse(originalFleet);
@@ -598,7 +598,7 @@ test('review routing follows lane bindings and code preflight accepts the config
   const codePreflight = code.codePreflight(HOME, common.loadRun(HOME, begun.runId));
   assert.equal(codePreflight.ok, true, JSON.stringify(codePreflight));
 
-  // Repo-local .delegate or .cross-debate config files are ignored (global-only config)
+  // Repo-local .delegate or .cross-agent-review config files are ignored (global-only config)
   fs.mkdirSync(path.join(repo, '.delegate'), { recursive: true });
   fs.writeFileSync(path.join(repo, '.delegate', 'config.json'), JSON.stringify({ version: 'delegate-fleet.v1', lanes: { 'plan-main-claude': { implementer: 'claude', model: 'rogue' } } }));
   assert.equal(recovery.resolveReviewOverride(repo, 'plan-main-claude', { globalOnly: true }).reviewer.model, 'model-a');
@@ -818,8 +818,8 @@ test('paired review uses the saved snapshot and waits for the other relay after 
 
 test('bundled read-only reviewers distinguish in-worktree review artifacts from source edits', () => {
   const repo = makeRepo(), bin = path.join(SCRATCH, 'tripwire-cli'), xdg = path.join(bin, 'config');
-  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
-  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', lanes: {
+  fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
+  fs.writeFileSync(path.join(xdg, 'cross-agent-review', 'config.json'), JSON.stringify({ version: 'cross-agent-review.config.v1', lanes: {
     'plan-main': { cli: 'claude', model: 'primary' }, 'plan-debate': { cli: 'codex', model: 'secondary' },
   } }));
   const finalMessage = JSON.stringify(readFix('plan-review-round1.json'));
@@ -3343,7 +3343,7 @@ test('authorized waiver abandons an unchanged base without a receipt, but refuse
 
 test('both plan passes honor seat overrides without changing other seats or masking invalid overrides', () => {
   const repo = makeRepo();
-  const fleetFile = path.join(XDG, 'cross-debate', 'config.json');
+  const fleetFile = path.join(XDG, 'cross-agent-review', 'config.json');
   const original = fs.readFileSync(fleetFile, 'utf8');
   try {
     const fleet = JSON.parse(original);

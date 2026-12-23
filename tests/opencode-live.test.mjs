@@ -26,9 +26,9 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   const provider = path.join(scratch, 'plugins', 'mock-provider.js');
   fs.mkdirSync(path.dirname(provider), { recursive: true });
   fs.copyFileSync(new URL('./fixtures/opencode-mock-provider.js', import.meta.url), provider);
-  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-agent-review');
   fs.mkdirSync(cfgDir, { recursive: true });
-  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [provider] }));
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-agent-review.config.v1', opencodeKeepPlugins: [provider] }));
 
   const repo = path.join(scratch, 'repo');
   fs.mkdirSync(repo);
@@ -39,7 +39,7 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init']);
   const head = git(['rev-parse', 'HEAD']);
 
-  const { dispatch } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
+  const { dispatch } = await import('../skills/cross-agent-review/scripts/lib/reviewers/index.mjs');
   const outDir = path.join(scratch, 'out');
   const response = await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'mock/reviewer' } },
     brief: 'Review only. Reply with one line.', cwd: repo, outDir, timeout: '3m' });
@@ -72,8 +72,8 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
 });
 
 test('OpenCode 2.x as a host: the generated plugin denies an unapproved push and blocks once on an unfinished review', { skip, timeout: 300_000 }, async () => {
-  const setup = await import('../skills/cross-debate/scripts/setup.mjs');
-  const cli = path.resolve(new URL('../skills/cross-debate/scripts/debate.mjs', import.meta.url).pathname);
+  const setup = await import('../skills/cross-agent-review/scripts/setup.mjs');
+  const cli = path.resolve(new URL('../skills/cross-agent-review/scripts/debate.mjs', import.meta.url).pathname);
   /** Run one prompt in a fresh repository whose mock model first calls the shell with `command`. */
   const host = (command, { agent = 'build', reply = 'done' } = {}) => {
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-opencode-host-')));

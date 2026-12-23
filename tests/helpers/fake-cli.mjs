@@ -27,10 +27,10 @@ export function makeFakeBin(dir, scripts = {}) {
   return binDir;
 }
 
-/** Write a native cross-debate.config.v1 file under `<xdg>/cross-debate/config.json`. */
+/** Write a native cross-agent-review.config.v1 file under `<xdg>/cross-agent-review/config.json`. */
 export function writeCrossDebateConfig(xdgDir, doc) {
-  const file = path.join(xdgDir, 'cross-debate', 'config.json');
+  const file = path.join(xdgDir, 'cross-agent-review', 'config.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ version: 'cross-debate.config.v1', ...doc }, null, 2));
+  fs.writeFileSync(file, JSON.stringify({ version: 'cross-agent-review.config.v1', ...doc }, null, 2));
   return file;
 }

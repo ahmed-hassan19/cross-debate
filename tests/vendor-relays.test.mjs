@@ -1,12 +1,12 @@
-// Exercise the bundled relay through every cross-debate dispatch shape, without model calls.
+// Exercise the bundled relay through every cross-agent-review dispatch shape, without model calls.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runRelay, resetOpencodeMajor, isolationArgs } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { dispatch } from '../skills/cross-debate/scripts/lib/reviewers/index.mjs';
+import { runRelay, resetOpencodeMajor, isolationArgs } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { dispatch } from '../skills/cross-agent-review/scripts/lib/reviewers/index.mjs';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-vendor-')));
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -43,9 +43,9 @@ const model = 'cloudflare/@cf/meta/llama';
 const keptPlugin = path.join(scratch, 'plugins', 'provider.js');
 fs.mkdirSync(path.dirname(keptPlugin), { recursive: true });
 fs.writeFileSync(keptPlugin, 'export default { id: "provider" };\n');
-const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-agent-review');
 fs.mkdirSync(cfgDir, { recursive: true });
-fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [keptPlugin] }));
+fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-agent-review.config.v1', opencodeKeepPlugins: [keptPlugin] }));
 
 for (const shape of ['plan', 'judge', 'dispatch', 'resume']) {
   test(`bundled Codex: ${shape} suppresses project docs and stays read-only`, async () => {

@@ -4,12 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import * as common from '../skills/cross-debate/scripts/lib/common.mjs';
-import * as code from '../skills/cross-debate/scripts/code.mjs';
-import { handleHook } from '../skills/cross-debate/scripts/hooks.mjs';
-import { reviewerReadiness, reviewFinalReadiness } from '../skills/cross-debate/scripts/setup.mjs';
+import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import * as code from '../skills/cross-agent-review/scripts/code.mjs';
+import { handleHook } from '../skills/cross-agent-review/scripts/hooks.mjs';
+import { reviewerReadiness, reviewFinalReadiness } from '../skills/cross-agent-review/scripts/setup.mjs';
 
-const CLI = path.resolve('skills/cross-debate/scripts/debate.mjs');
+const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
 
 for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'DEBATE', 'DEBATE_CHILD']) {
   delete process.env[name];
@@ -104,9 +104,9 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-' + stage, par
 
 function writeNativeConfig(root, doc) {
   const xdg = path.join(root, 'xdg');
-  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
-  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
-    version: 'cross-debate.config.v1',
+  fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
+  fs.writeFileSync(path.join(xdg, 'cross-agent-review', 'config.json'), JSON.stringify({
+    version: 'cross-agent-review.config.v1',
     ...doc,
   }));
   return xdg;
@@ -306,9 +306,9 @@ test('configured global review-final resolves its own global-only chain, honors 
     // 6) Malformed review-final (opencode missing model) fails closed
     {
       const badXdg = path.join(root, 'xdg-bad-final');
-      fs.mkdirSync(path.join(badXdg, 'cross-debate'), { recursive: true });
-      fs.writeFileSync(path.join(badXdg, 'cross-debate', 'config.json'), JSON.stringify({
-        version: 'cross-debate.config.v1',
+      fs.mkdirSync(path.join(badXdg, 'cross-agent-review'), { recursive: true });
+      fs.writeFileSync(path.join(badXdg, 'cross-agent-review', 'config.json'), JSON.stringify({
+        version: 'cross-agent-review.config.v1',
         lead: { cli: 'codex', model: 'm-main' },
         challenger: { cli: 'opencode', model: 'p/m-debate' },
         lanes: { 'review-final': { cli: 'opencode' } },
@@ -503,7 +503,7 @@ test('setup.mjs optional checks omit unconfigured review-final, report configure
     const xdg = path.join(root, 'xdg');
     const state = path.join(root, 'state');
     const bin = makeStubBin(root);
-    fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
+    fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
     fs.mkdirSync(home, { recursive: true });
     fs.mkdirSync(state, { recursive: true });
 
@@ -513,9 +513,9 @@ test('setup.mjs optional checks omit unconfigured review-final, report configure
     process.env.PATH = `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
     delete process.env.DELEGATE_SKILLS_DIR;
 
-    const globalFile = path.join(xdg, 'cross-debate', 'config.json');
+    const globalFile = path.join(xdg, 'cross-agent-review', 'config.json');
     const baseDoc = {
-      version: 'cross-debate.config.v1',
+      version: 'cross-agent-review.config.v1',
       lead: { cli: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
       challenger: { cli: 'claude' },
     };

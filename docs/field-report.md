@@ -7,7 +7,7 @@ We froze 585 metadata files at 05:19:45 UTC. In addition to the current history 
 we included the September 30 cleanup archive and the October 3 snapshot’s workflow history, in that order.
 The private files and their SHA-256 inventory stay outside the repository.
 
-[Aggregate JSON snapshot](field-report.json) · [Regeneration procedure](https://github.com/ahmed-hassan19/cross-debate/blob/main/CONTRIBUTING.md#regenerating-the-field-report)
+[Aggregate JSON snapshot](field-report.json) · [Regeneration procedure](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md#regenerating-the-field-report)
 
 Dataset start range (UTC): 2026-09-10T20:03:38.098Z to 2026-12-13T05:16:22.439Z; 1312 recorded starts.
 
@@ -134,4 +134,4 @@ Standalone input is limited to `<owner>__<repo>/<pr>/<sha12>/run.json` and `loca
 
 Only explicitly supplied archives are included. Private source records, prompts, narratives, identities, and paths are excluded from public output. Computation is reproducible locally from frozen metadata; readers cannot independently audit the private source records. Record the inventory cutoff beside a published snapshot.
 
-[Regeneration and private snapshot procedure](https://github.com/ahmed-hassan19/cross-debate/blob/main/CONTRIBUTING.md#regenerating-the-field-report).
+[Regeneration and private snapshot procedure](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md#regenerating-the-field-report).

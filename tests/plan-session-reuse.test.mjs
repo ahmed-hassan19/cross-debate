@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = path.join(ROOT, 'skills', 'cross-debate', 'scripts', 'debate.mjs');
+const CLI = path.join(ROOT, 'skills', 'cross-agent-review', 'scripts', 'debate.mjs');
 
 function makeTmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -188,33 +188,33 @@ function readCaptures(captureFile) {
 }
 
 test('planSessionReuse config validation, env override, and setup.mjs preservation', async () => {
-  const { readSettings, planSessionReuseEnabled } = await import('../skills/cross-debate/scripts/lib/common.mjs');
-  const { applyReviewerPairs } = await import('../skills/cross-debate/scripts/setup.mjs');
+  const { readSettings, planSessionReuseEnabled } = await import('../skills/cross-agent-review/scripts/lib/common.mjs');
+  const { applyReviewerPairs } = await import('../skills/cross-agent-review/scripts/setup.mjs');
   const dir = makeTmp('debate-sess-settings-');
   const xdg = path.join(dir, 'xdg');
-  const cfgFile = path.join(xdg, 'cross-debate', 'config.json');
+  const cfgFile = path.join(xdg, 'cross-agent-review', 'config.json');
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const writeCfg = (doc) => { fs.mkdirSync(path.dirname(cfgFile), { recursive: true }); fs.writeFileSync(cfgFile, JSON.stringify(doc)); };
   try {
     process.env.XDG_CONFIG_HOME = xdg;
     assert.equal(planSessionReuseEnabled(dir, {}), true, 'default must be true');
-    writeCfg({ version: 'cross-debate.config.v1', options: { planSessionReuse: true } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { planSessionReuse: true } });
     assert.equal(readSettings().planSessionReuse, true);
     assert.equal(planSessionReuseEnabled(dir, {}), true);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: '0' }), false);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: 'false' }), false);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { planSessionReuse: false } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { planSessionReuse: false } });
     assert.equal(planSessionReuseEnabled(dir, {}), false);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: '1' }), true);
     assert.equal(planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: 'true' }), true);
     assert.throws(() => planSessionReuseEnabled(dir, { DEBATE_PLAN_SESSION_REUSE: 'maybe' }), /DEBATE_PLAN_SESSION_REUSE/);
 
-    writeCfg({ version: 'cross-debate.config.v1', options: { planSessionReuse: 'yes' } });
+    writeCfg({ version: 'cross-agent-review.config.v1', options: { planSessionReuse: 'yes' } });
     assert.throws(() => readSettings(), /options\.planSessionReuse must be a boolean/);
 
     const updated = applyReviewerPairs(
-      { version: 'cross-debate.config.v1', options: { planSessionReuse: true } },
+      { version: 'cross-agent-review.config.v1', options: { planSessionReuse: true } },
       { planPair: [{ cli: 'claude' }, { cli: 'codex' }], codePair: [{ cli: 'claude' }, { cli: 'codex' }], custom: true },
     );
     assert.equal(updated.options.planSessionReuse, true);
@@ -225,7 +225,7 @@ test('planSessionReuse config validation, env override, and setup.mjs preservati
 });
 
 test('prepareCodexIsolation supports persistent per-role codexHomeDir while isolating HOME and AGENTS.md', async () => {
-  const { prepareCodexIsolation } = await import('../skills/cross-debate/scripts/lib/common.mjs');
+  const { prepareCodexIsolation } = await import('../skills/cross-agent-review/scripts/lib/common.mjs');
   const dir = makeTmp('debate-codex-home-persist-');
   try {
     const realHome = path.join(dir, 'real-home');
@@ -300,7 +300,7 @@ test('prepareCodexIsolation supports persistent per-role codexHomeDir while isol
 });
 
 test('resolveReusableSession enforces round > 1, attempt 1, completed non-superseded agent, and strict identity match', async () => {
-  const { resolveReusableSession } = await import('../skills/cross-debate/scripts/plan.mjs');
+  const { resolveReusableSession } = await import('../skills/cross-agent-review/scripts/plan.mjs');
   const baseAgent = {
     stage: 'primary',
     status: 'completed',
@@ -347,8 +347,8 @@ test('resolveReusableSession enforces round > 1, attempt 1, completed non-supers
 });
 
 test('role-scoped sourceId map distinguishes repeated secondary F1/A1 across three rounds (F7, F11)', async () => {
-  const { buildRoleIdMap, renderResumedHistory, buildResumedBrief } = await import('../skills/cross-debate/scripts/plan.mjs');
-  const { buildPlanDiff } = await import('../skills/cross-debate/scripts/lib/plan-diff.mjs');
+  const { buildRoleIdMap, renderResumedHistory, buildResumedBrief } = await import('../skills/cross-agent-review/scripts/plan.mjs');
+  const { buildPlanDiff } = await import('../skills/cross-agent-review/scripts/lib/plan-diff.mjs');
   const run = {
     cwd: '/tmp/repo',
     rounds: [
@@ -418,13 +418,13 @@ test('E2E: 3-round paired plan session reuse with repeated secondary F1/A1, fail
   const captureFile = path.join(dir, 'captures.jsonl');
   const behaviorFile = path.join(dir, 'behavior.json');
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(path.join(xdg, 'cross-debate'), { recursive: true });
+  fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   initRepo(repo);
   installStubClis(binDir, captureFile, behaviorFile);
 
-  fs.writeFileSync(path.join(xdg, 'cross-debate', 'config.json'), JSON.stringify({
-    version: 'cross-debate.config.v1',
+  fs.writeFileSync(path.join(xdg, 'cross-agent-review', 'config.json'), JSON.stringify({
+    version: 'cross-agent-review.config.v1',
     lanes: {
       'plan-main-claude': { cli: 'codex', model: 'stub-codex', effort: 'high' },
       'plan-debate-claude': { cli: 'claude', model: 'stub-claude', effort: 'high' },
@@ -515,7 +515,7 @@ test('E2E: 3-round paired plan session reuse with repeated secondary F1/A1, fail
     // Persistent isolated CODEX_HOME matched across R1 -> R2, and R3 resumed historyBytes reflects only R2 (smaller than full R1+R2 history)
     const r1Codex = caps1.find(c => c.round === 1 && c.role === 'primary');
     assert.equal(r2Codex.codexHome, r1Codex.codexHome, 'Codex isolated CODEX_HOME must persist across resumed rounds');
-    const { renderHistory, renderResumedHistory } = await import('../skills/cross-debate/scripts/plan.mjs');
+    const { renderHistory, renderResumedHistory } = await import('../skills/cross-agent-review/scripts/plan.mjs');
     const s1Run = JSON.parse(fs.readFileSync(path.join(home, 'runs', d1.runId, 'run.json'), 'utf8'));
     const fullR3HistoryBytes = Buffer.byteLength(renderHistory(s1Run, 3));
     const resumedR3HistoryBytes = Buffer.byteLength(renderResumedHistory(s1Run, 3, 'primary'));
@@ -732,7 +732,7 @@ test('E2E: 3-round paired plan session reuse with repeated secondary F1/A1, fail
 });
 
 test('isSessionFallbackEligible only triggers on missing/expired/unsupported session errors', async () => {
-  const { isSessionFallbackEligible } = await import('../skills/cross-debate/scripts/plan.mjs');
+  const { isSessionFallbackEligible } = await import('../skills/cross-agent-review/scripts/plan.mjs');
   const mk = (result, stderrTail = '', extra = {}) => ({
     resumedSession: 'sess-123',
     resultAtExit: JSON.stringify(result),
@@ -762,7 +762,7 @@ test('isSessionFallbackEligible only triggers on missing/expired/unsupported ses
 });
 
 test('plan-diff parses fence-aware sections, flags reorders, and truncates broad rewrites', async () => {
-  const { parsePlanSections, buildPlanDiff } = await import('../skills/cross-debate/scripts/lib/plan-diff.mjs');
+  const { parsePlanSections, buildPlanDiff } = await import('../skills/cross-agent-review/scripts/lib/plan-diff.mjs');
   const fenced = [
     'Intro.',
     '# Overview',
@@ -867,7 +867,7 @@ test('plan-diff parses fence-aware sections, flags reorders, and truncates broad
 });
 
 test('normalizeResumedClaudeCost subtracts prior cumulative session cost when Claude reports cumulative modelUsage and avoids double-counting', async () => {
-  const { normalizeResumedClaudeCost } = await import('../skills/cross-debate/scripts/plan.mjs');
+  const { normalizeResumedClaudeCost } = await import('../skills/cross-agent-review/scripts/plan.mjs');
   const dir = makeTmp('debate-claude-cost-');
   try {
     const run = {
@@ -938,8 +938,8 @@ test('normalizeResumedClaudeCost subtracts prior cumulative session cost when Cl
 });
 
 test('extractJson recovers complete JSON when a reviewer omits only the trailing closing ``` fence', async () => {
-  const { extractJson: extractCommon } = await import('../skills/cross-debate/scripts/lib/common.mjs');
-  const { extractJson: extractDispatch } = await import('../skills/cross-debate/scripts/lib/reviewers/index.mjs');
+  const { extractJson: extractCommon } = await import('../skills/cross-agent-review/scripts/lib/common.mjs');
+  const { extractJson: extractDispatch } = await import('../skills/cross-agent-review/scripts/lib/reviewers/index.mjs');
 
   const unclosed = '```json\n{\n  "schema": "debate-plan.review.v1",\n  "round": 3,\n  "plan_rating": 7,\n  "findings": []\n}\n';
   assert.deepEqual(extractCommon(unclosed), { schema: 'debate-plan.review.v1', round: 3, plan_rating: 7, findings: [] });

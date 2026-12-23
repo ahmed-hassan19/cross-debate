@@ -4,14 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { canSkipFinal, synthesizeUnanimousFinal } from '../skills/cross-debate/scripts/review.mjs';
-import { renderInline, renderBody } from '../skills/cross-debate/scripts/lib/render.mjs';
-import { joinBackendFindings, codeDoc } from '../skills/cross-debate/scripts/code.mjs';
-import { renderHistory, reviewDoc } from '../skills/cross-debate/scripts/plan.mjs';
+import { canSkipFinal, synthesizeUnanimousFinal } from '../skills/cross-agent-review/scripts/review.mjs';
+import { renderInline, renderBody } from '../skills/cross-agent-review/scripts/lib/render.mjs';
+import { joinBackendFindings, codeDoc } from '../skills/cross-agent-review/scripts/code.mjs';
+import { renderHistory, reviewDoc } from '../skills/cross-agent-review/scripts/plan.mjs';
 import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
-import { createRun } from '../skills/cross-debate/scripts/lib/common.mjs';
+import { createRun } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 
-const CLI = path.resolve('skills/cross-debate/scripts/debate.mjs');
+const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
 
 function makeTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -589,9 +589,9 @@ test('codeDoc and reviewDoc attach earlyStopHint only when awaiting_verdict, und
 });
 
 test('polling wait docs and hints use 180s with --compact while keeping Claude 1s background flow unchanged', () => {
-  const skillMd = fs.readFileSync(path.resolve('skills/cross-debate/SKILL.md'), 'utf8');
-  const codeMd = fs.readFileSync(path.resolve('skills/cross-debate/references/code.md'), 'utf8');
-  const planMd = fs.readFileSync(path.resolve('skills/cross-debate/references/plan.md'), 'utf8');
+  const skillMd = fs.readFileSync(path.resolve('skills/cross-agent-review/SKILL.md'), 'utf8');
+  const codeMd = fs.readFileSync(path.resolve('skills/cross-agent-review/references/code.md'), 'utf8');
+  const planMd = fs.readFileSync(path.resolve('skills/cross-agent-review/references/plan.md'), 'utf8');
   assert.match(skillMd, /wait --run "<run>" --max-wait 1s/);
   assert.match(skillMd, /wait --run "<run>" --max-wait 180s/);
   assert.match(codeMd, /code wait --run "<run>" --max-wait 1s --compact/);

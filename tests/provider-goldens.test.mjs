@@ -6,10 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runRelay, runRelayAsync, resetOpencodeMajor, usageFromRelayDir } from '../skills/cross-debate/scripts/lib/common.mjs';
-import { dispatch } from '../skills/cross-debate/scripts/lib/reviewers/index.mjs';
-import { agyWorkspaceLaunchers } from '../skills/cross-debate/scripts/lib/reviewers/agy.mjs';
-import { failureDetails, isRateLimitedFailoverEligible } from '../skills/cross-debate/scripts/lib/recovery.mjs';
+import { runRelay, runRelayAsync, resetOpencodeMajor, usageFromRelayDir } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { dispatch } from '../skills/cross-agent-review/scripts/lib/reviewers/index.mjs';
+import { agyWorkspaceLaunchers } from '../skills/cross-agent-review/scripts/lib/reviewers/agy.mjs';
+import { failureDetails, isRateLimitedFailoverEligible } from '../skills/cross-agent-review/scripts/lib/recovery.mjs';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-goldens-')));
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -311,9 +311,9 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
   const repo = makeRepo('oc-repo');
   const kept = path.join(scratch, 'kept-provider.js');
   fs.writeFileSync(kept, 'export default { id: "prov" };\n');
-  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate');
+  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-agent-review');
   fs.mkdirSync(cfgDir, { recursive: true });
-  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-debate.config.v1', opencodeKeepPlugins: [kept] }));
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-agent-review.config.v1', opencodeKeepPlugins: [kept] }));
 
   // 2.x isolated
   const cap2File = path.join(scratch, 'cap-oc-2.json');
@@ -366,7 +366,7 @@ test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCOD
 
 test('web lookup: own work may open pages, other people\'s pull requests may only search, and the option turns both off', async () => {
   const repo = makeRepo('web-repo');
-  const cfg = path.join(process.env.XDG_CONFIG_HOME, 'cross-debate', 'config.json');
+  const cfg = path.join(process.env.XDG_CONFIG_HOME, 'cross-agent-review', 'config.json');
   fs.mkdirSync(path.dirname(cfg), { recursive: true });
   let count = 0;
   const launch = async (implementer, web, version) => {
@@ -385,7 +385,7 @@ test('web lookup: own work may open pages, other people\'s pull requests may onl
     [true, undefined, ['Read,Glob,Grep,WebSearch', 'WebSearch'], 'web_search=cached', ['edit', 'webfetch', 'shell']],
     [false, 'full', ['Read,Glob,Grep', null], 'web_search=disabled', ['edit', 'webfetch', 'websearch', 'shell']],
   ]) {
-    fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-debate.config.v1', options: { webLookup: enabled } }));
+    fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-agent-review.config.v1', options: { webLookup: enabled } }));
     const label = `${enabled} ${web}`;
     const { argv } = await launch('claude', web);
     assert.deepEqual([flag(argv, '--tools'), flag(argv, '--allowedTools')], claude, label);
@@ -400,7 +400,7 @@ test('web lookup: own work may open pages, other people\'s pull requests may onl
     assert.deepEqual(JSON.parse(v1.OPENCODE_PERMISSION), rules ? { read: { '*.env': 'deny' }, ...rules } : { webfetch: 'allow', read: { '*.env': 'deny' } }, `${label}: the user's own rules stay`);
     assert.equal(v1.OPENCODE_CONFIG_CONTENT, JSON.stringify({ model: 'kept', agent: { plan: { permission: rules ? { '*': 'allow', ...rules } : { bash: 'allow', '*': 'allow' } } } }), `${label}: denials come last`);
   }
-  fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-debate.config.v1' }));
+  fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-agent-review.config.v1' }));
   process.env.DEBATE_WEB_LOOKUP = '0';
   try {
     assert.equal(codexSearch((await launch('codex', 'full')).argv), 'web_search=disabled', 'the environment overrides the config');
@@ -430,7 +430,7 @@ test('Antigravity golden: stream-json brief, deny rules, own config directory, a
     '--model', 'gemini-4-carbon', '--effort', 'high',
   ]);
   assert.deepEqual(capture.stdin.split('\n').filter(Boolean).map(line => JSON.parse(line)), [{ event: 'user', message: { content: 'Review "this"\nplan.' } }]);
-  assert.equal(capture.child, '1', 'the reviewer must be exempt from cross-debate hooks');
+  assert.equal(capture.child, '1', 'the reviewer must be exempt from cross-agent-review hooks');
   for (const tool of ['write_file', 'command', 'unsandboxed', 'read_url', 'execute_url', 'download_url', 'mcp']) assert.ok(capture.settings.permissions.deny.includes(`${tool}(*)`), tool);
   assert.deepEqual(capture.settings.permissions.allow, ['read_file(*)']);
   assert.equal(run.result.status, 'completed');

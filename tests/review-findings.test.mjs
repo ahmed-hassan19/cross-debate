@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { coerceEfficiency, finalizeFindings, gateSuggestion } from '../skills/cross-debate/scripts/review.mjs';
-import { renderInline, suggestionBlock } from '../skills/cross-debate/scripts/lib/render.mjs';
-import { validateFindings } from '../skills/cross-debate/scripts/lib/validate.mjs';
-import { anchor } from '../skills/cross-debate/scripts/lib/diff.mjs';
-import { joinBackendFindings } from '../skills/cross-debate/scripts/code.mjs';
+import { coerceEfficiency, finalizeFindings, gateSuggestion } from '../skills/cross-agent-review/scripts/review.mjs';
+import { renderInline, suggestionBlock } from '../skills/cross-agent-review/scripts/lib/render.mjs';
+import { validateFindings } from '../skills/cross-agent-review/scripts/lib/validate.mjs';
+import { anchor } from '../skills/cross-agent-review/scripts/lib/diff.mjs';
+import { joinBackendFindings } from '../skills/cross-agent-review/scripts/code.mjs';
 
 const finding = (over) => ({ id: 'F1', file: 'a.js', line_start: 10, line_end: 12, severity: 'non-blocking', axis: 'correctness', claim: 'c', ...over });
 
