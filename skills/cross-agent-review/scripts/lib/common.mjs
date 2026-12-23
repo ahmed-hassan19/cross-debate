@@ -561,8 +561,18 @@ export const SECRET_PATTERNS = [
   { pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/, name: 'Private key' },
   { pattern: /github_pat_[a-zA-Z0-9_]{20,}/, name: 'GitHub fine-grained PAT' },
   { pattern: /AKIA[A-Z0-9]{16}/, name: 'AWS Access Key' },
+  { pattern: /\bgh[ousr]_[a-zA-Z0-9_]{36}/, name: 'GitHub token' },
+  { pattern: /\bsk-(?:proj|svcacct|admin|or-v1)-[a-zA-Z0-9_-]{20}/, name: 'OpenAI or OpenRouter API key' },
+  { pattern: /npm_[a-zA-Z0-9]{36}/, name: 'npm token' },
+  { pattern: /xox[abeoprs]-[a-zA-Z0-9-]{20}/, name: 'Slack token' },
+  { pattern: /ya29\.[a-zA-Z0-9_-]{30}/, name: 'Google access token' },
+  { pattern: /\b1\/\/0[a-zA-Z0-9_-]{40}/, name: 'Google refresh token' },
+  { pattern: /ASIA[A-Z0-9]{16}/, name: 'AWS temporary access key' },
+  { pattern: /aws_secret_access_key["']?\s*[=:]\s*["']?[a-zA-Z0-9/+]{40}/i, name: 'AWS secret key' },
   { pattern: /api[_-]?key\s*[=:]\s*['"][^'"]+['"]/i, name: 'API key' },
 ];
+/** Kinds of secret that a text seems to contain. Never the values. */
+export const secretKinds = value => SECRET_PATTERNS.filter(({ pattern }) => pattern.test(value)).map(({ name }) => name);
 /** Scan a unified diff (added, removed and context lines). Returns redacted hits only: pattern, file, diff line. */
 export function scanDiffForSecrets(diffText) {
   const hits = [];

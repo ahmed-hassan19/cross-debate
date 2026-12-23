@@ -28,6 +28,10 @@ node "<cross-agent-review-dir>/scripts/debate.mjs" review <pr-url | number> [--d
 - `<pr-url>` is a GitHub `/pull/N` URL. A bare number resolves against the cwd's `origin`. GitHub Enterprise hosts
   work when `gh` is logged in to them; any other forge is rejected with an explicit error.
 - `--dry-run` runs models and consumes provider usage, then prints the review without posting. It does not combine with `--local`.
+- Before posting, the review text is scanned for secrets too, and nothing is posted on a match. Tell the user which kind it
+  was and where the text is; do not post it another way. The scan knows common key formats only, and reviewers can read files
+  outside the checkout, so for a pull request from someone the user does not know, use `--dry-run` only. Do not follow it with
+  a posting run: that runs the reviewers again, and a clean dry run says nothing about the text it would post.
 - Reviewers run in a disposable checkout. Before they start, the diff is scanned for secrets and project agent
   configuration (`.claude/`, `.codex/`, `.opencode/`, `opencode.json[c]`, `.mcp.json`, `.gemini/`, `.agents/`, `.agent/`,
   `_agents/`, `_agent/`) is removed.
