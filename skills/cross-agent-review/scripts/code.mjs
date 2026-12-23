@@ -48,8 +48,8 @@ Usage:
   stats [--kind plan|code] [--seat <seat>] [--since 30d] [--json]
 
 Seats: ${SEATS.join('|')}.
-Reviewers receive the commit message and the plan the change implements. begin picks this session's latest finished plan for
-the repository unless an earlier candidate already used it; --plan-run names another one, or none.
+Reviewers receive the commit message and the plan the change implements. begin picks this session's newest plan for the
+repository if it is finished and no earlier candidate used it; --plan-run names another one, or none.
 --native asks the agent to start the reviewers; it needs options.nativeReviewers in the user's config (native --help).
 
 Environment: DEBATE_HOME (default ~/.local/share/debate). --help never launches a model.
@@ -731,6 +731,8 @@ async function reviewCommand(flags) {
   if (flags.timeout) { if (!parseDuration(flags.timeout)) throw usage('--timeout must be a duration like 30m'); updateRun(home, run.runId, (r) => { r.timeout = flags.timeout; return r; }); }
   requireActive(home, run);
   const plan = flags.planRun === undefined ? undefined : planForCandidate(home, { planRun: flags.planRun });
+  // Saved before preflight, so a rerun after a failed check keeps the choice.
+  if (plan !== undefined) updateRun(home, run.runId, (r) => { r.code.planRunId = plan?.runId ?? null; return r; });
   if (flags.native) { nativeReviewers(flags, []); run.native = true; }
   const pre = codePreflight(home, run);
   if (!pre.ok) {
@@ -746,7 +748,7 @@ async function reviewCommand(flags) {
     return 0;
   }
   const native = nativeReviewers({ native: run.native }, pre.reviewers);
-  updateRun(home, run.runId, (r) => { r.code.secretScan = { at: nowIso(), clean: true, hits: [], candidateCommit: pre.candidateCommit }; if (plan !== undefined) r.code.planRunId = plan?.runId ?? null; if (run.native) r.native = true; return r; });
+  updateRun(home, run.runId, (r) => { r.code.secretScan = { at: nowIso(), clean: true, hits: [], candidateCommit: pre.candidateCommit }; if (run.native) r.native = true; return r; });
   if (!flags.retry && !flags.resume) startCodeRound(home, run.runId, pre);
   else updateRun(home, run.runId, (r) => { const rd = currentRound(r); if (rd && rd.candidateCommit !== pre.candidateCommit) throw usage(`candidate moved to ${pre.candidateCommit.slice(0, 12)} since round ${rd.round} started; the retry must review the same commit`); return r; });
   updateLedger(home, { repoKey: run.code.repoKey, worktreeRoot: run.code.worktreeRoot, gitDir: run.code.gitDir }, (l) => { if (l.active && l.active.runId === run.runId) { l.active.candidateCommit = pre.candidateCommit; l.active.candidateTree = pre.candidateTree; l.active.phase = 'candidate'; } return l; });

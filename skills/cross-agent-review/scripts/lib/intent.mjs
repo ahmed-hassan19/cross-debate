@@ -22,6 +22,17 @@ export function commitMessages(repoDir, range) {
   });
 }
 
+/** Replace each `git log --oneline` subject that seems to hold a secret. */
+export function redactSubjects(oneline) {
+  let count = 0;
+  const text = oneline.split('\n').map((line) => {
+    if (!secretKinds(line).length) return line;
+    count += 1;
+    return `${line.split(' ')[0]} [subject left out: may contain a secret]`;
+  }).join('\n');
+  return { text, warnings: count ? [`author intent: left out ${count} commit subject(s), which may contain a secret`] : [] };
+}
+
 function excerpt(text, max) {
   if (text.length <= max) return { text, truncated: false };
   const lineEnd = text.lastIndexOf('\n', max);

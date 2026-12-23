@@ -29,7 +29,7 @@ if (args[0] === '--version') { console.log(${JSON.stringify(version)}); process.
 const brief = fs.readFileSync(0, 'utf8');
 const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
 let file = null; try { file = fs.readFileSync('.debate-review/author-intent.md', 'utf8'); } catch {}
-fs.appendFileSync(process.env.BRIEFS, JSON.stringify({ stage, cli: require('node:path').basename(process.argv[1]), brief, file }) + '\\n');
+fs.appendFileSync(process.env.BRIEFS, JSON.stringify({ stage, cli: require('node:path').basename(process.argv[1]), brief, file, commits: fs.readFileSync('.debate-review/commits.txt', 'utf8') }) + '\\n');
 if (args.includes('limited')) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
 const text = '\`\`\`json\\n' + JSON.stringify(${JSON.stringify(PAYLOADS)}[stage]) + '\\n\`\`\`';
 ${answer}`;
@@ -196,6 +196,36 @@ test('a message that seems to hold a secret stays out of every brief and the run
   assert.ok(doc.warnings.some(w => /author intent: left out the commit messages/.test(w)));
   assert.ok(!JSON.stringify(doc).includes(secret));
   for (const { brief } of t.briefs()) assert.ok(!brief.includes(secret) && brief.includes('REQ-PLAN'));
+});
+
+for (const body of ['', '\n\nREQ-BODY: keep it.']) {
+  test(`a secret in a commit subject ${body ? 'with' : 'without'} a body reaches no reviewer`, () => {
+    const t = setup();
+    const { runId } = t.begin();
+    const secret = `ghp_${'b'.repeat(36)}`;
+    t.commit(`feat: use ${secret}${body}`);
+    const doc = t.code('review', '--run', runId);
+    assert.ok(doc.warnings.some(w => /left out 1 commit subject/.test(w)));
+    const rows = t.briefs();
+    assert.equal(rows.length, 3);
+    for (const { stage, brief, commits } of rows) {
+      assert.ok(!brief.includes(secret), stage);
+      assert.ok(!commits.includes(secret) && commits.includes('subject left out'), stage);
+    }
+  });
+}
+
+test('--plan-run survives a failed preflight', () => {
+  const t = setup();
+  t.plan('UNRELATED');
+  const { runId } = t.begin();
+  t.commit('feat: e');
+  const stray = path.join(t.repo, 'stray.txt');
+  fs.writeFileSync(stray, 'x');
+  assert.equal(t.code('review', '--run', runId, '--plan-run', 'none').status, 'unsupported_state');
+  fs.rmSync(stray);
+  assert.equal(t.code('review', '--run', runId).status, 'completed');
+  for (const { brief } of t.briefs()) assert.ok(!brief.includes('UNRELATED'));
 });
 
 test('intent stays bounded, and quoted text cannot close its own block', () => {

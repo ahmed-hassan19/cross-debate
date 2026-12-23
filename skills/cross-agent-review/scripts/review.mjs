@@ -29,7 +29,7 @@ export const AGENT_CONFIG = ['.claude', '.codex', '.opencode', 'opencode.json', 
   '.agents', '.agent', '_agents', '_agent', '.gemini'];
 
 import { buildBrief } from './lib/briefs.mjs';
-import { INTENT_FILE, buildIntent, commitMessages } from './lib/intent.mjs';
+import { INTENT_FILE, buildIntent, commitMessages, redactSubjects } from './lib/intent.mjs';
 import { reviewContextIndexEnabled, buildContextIndex } from './lib/context-index.mjs';
 
 const HELP = `debate.mjs review — two-model debate review of a GitHub PR or a local working tree
@@ -674,7 +674,10 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       save();
       throw new Error(`${secretHits.length} potential secret(s) in the diff; no reviewer ran: ${secretHits.map(h => `${h.file} (diff line ${h.diffLine}, ${h.pattern})`).join('; ')}`);
     }
-    const commits = text('git', ['-C', worktree, 'log', pr.emptyBase ? 'HEAD' : `${baseRef}..HEAD`, '--oneline']);
+    const subjects = redactSubjects(text('git', ['-C', worktree, 'log', pr.emptyBase ? 'HEAD' : `${baseRef}..HEAD`, '--oneline']));
+    const commits = subjects.text;
+    // A local change has no description of its own: its body is the same list of subjects.
+    if (opts.local) pr.body = redactSubjects(pr.body).text;
     const lineMap = diffLineMap(diff);
     // The worktree is this command's disposable checkout of possibly untrusted code. Agent configuration in it would
     // run when a reviewer starts (a headless Claude session loads project hooks), so it is removed first.
@@ -766,6 +769,8 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
 
     runLog.warnings = [];
     const warn = (list) => { for (const w of list) { log(w); runLog.warnings.push(w); } };
+
+    warn(subjects.warnings);
 
     // A pull request states its intent in its title, body and linked issues; a local change does so in its commits and plan.
     let intent = null;
