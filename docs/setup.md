@@ -6,7 +6,7 @@ or edit real host settings on your behalf. Start with [the README](../README.md#
 ## Change settings, or turn reviews off for a project
 
 ```sh
-npx --yes cross-debate settings
+npx --yes cross-agent-review settings
 ```
 
 One screen shows both reviewers, their models and effort, the backup used when a reviewer hits its usage limit, whether
@@ -15,13 +15,13 @@ with left and right, press Enter to type a model name, and save with `s`. Settin
 separate reviewers per agent, stay as they are in `~/.config/cross-agent-review/config.json`; the screen says where they
 apply. In a terminal that cannot show it, the same command asks questions instead.
 
-Rerun `npx --yes cross-debate` to update. Use `--version` to see both the installer and installed skill versions.
+Rerun `npx --yes cross-agent-review` to update; Enter keeps your current reviewers. Use `--version` to see both the installer and installed skill versions.
 
 ```sh
-npx --yes cross-debate off            # no automatic reviews in this project
-npx --yes cross-debate on             # and on again
-npx --yes cross-debate scope status   # is it on?
-npx --yes cross-debate check          # check the installation
+npx --yes cross-agent-review off            # no automatic reviews in this project
+npx --yes cross-agent-review on             # and on again
+npx --yes cross-agent-review scope status   # is it on?
+npx --yes cross-agent-review check          # check the installation
 ```
 
 Run these inside the project, or add `--cwd "/path/to/project"`. Git projects and separate clones receive automatic
@@ -36,10 +36,54 @@ writable root; it does not parse TOML.
 Finish or explicitly waive any active candidate before turning reviews off. For complete removal, follow the
 [removal steps](../skills/cross-agent-review/references/operations.md#removal), preserving unrelated settings.
 
+## How a review runs
+
+In Claude Code, Codex, OpenCode 2.2.1 or later and Antigravity's `agy` (experimental), a plan is reviewed before your agent
+presents it, and local commits before your agent finishes. In Cursor (experimental), an older OpenCode or any other agent,
+ask for it: `Use cross-agent-review to review this plan.`
+
+Both reviewers read a plan at the same time, without seeing each other's findings. For code, the Challenger checks the
+Lead's findings and looks for missed problems, then the Lead settles disagreements. Your agent verifies every claim either
+way, including ones a reviewer withdrew. If the right fix depends on a product decision, it can ask you first.
+
+A plan's score is the lower of the two reviewers' scores. Its review ends when:
+
+- it scores 8 or more out of 10 with no blocking findings, and your agent's only edits address non-blocking feedback or
+  clarify assumptions that were settled;
+- your agent changed nothing; or
+- three rounds are done, even if the score is below 8. Check the final report for open concerns.
+
+Code reviews also end after three rounds at most, but have no score to reach. If a code review fails, the commit stays open
+for review until a retry succeeds or you explicitly waive it.
+
+### Commit and push checks
+
+Your agent needs your approval for the exact commit and destination before it pushes. To keep reviews but lift the commit
+and push restrictions for ordinary Git commands in a project, run `npx --yes cross-agent-review scope git-gate disable`.
+Your agent still needs your approval, and the hook can still block push commands it doesn't support. Restore the
+restrictions with `scope git-gate enable`.
+
+### Only the findings
+
+To print a review of your working tree, or preview one of a GitHub pull request (with `gh` signed in):
+
+```sh
+npx --yes cross-agent-review review --local --base HEAD
+npx --yes cross-agent-review review https://github.com/OWNER/REPO/pull/123 --dry-run
+```
+
+Both use your model quota, and your agent hasn't verified these findings. Without `--dry-run`, the second command posts one
+comment review on GitHub.
+
+For a pull request from someone you don't know, use `--dry-run` only. Reviewers can read files outside the project, and a pull
+request can try to talk them into quoting one. A review that contains a key in a known format isn't posted, but the check
+can't recognize every secret. Posting also runs the reviewers again, so a clean dry run doesn't vouch for the posted text.
+
 ## Upgrade from cross-debate
 
-Cross-Agent Review was called `cross-debate` before 1.0. Run the installer once in your own terminal. It moves your
-reviewer settings to `~/.config/cross-agent-review/config.json`, replaces the hooks and removes the old skill folder.
+Cross-Agent Review was called `cross-debate` before 1.0. Run `npx --yes cross-agent-review` once in your own terminal, and
+press Enter to keep your current reviewers. It copies all reviewer settings to
+`~/.config/cross-agent-review/config.json`, replaces the hooks and removes the old skill folder.
 Review history and project opt-outs stay as they are. Wait for running reviews to finish first, including pull request
 reviews, which the installer cannot detect. Restart your agents afterwards: sessions left open have no reviews or push
 checks until then.
@@ -80,11 +124,12 @@ What is not covered:
   is covered.
 - Push and pull request buttons in an app's window are your own actions, so cross-agent-review doesn't restrict them.
 
-Tried on macOS on 2026-12-22 with Claude: a T3 Code 0.1.17 thread and an Orca 1.4.319 chat. Codex hasn't been tried in
-either app yet.
+Tried on macOS in December 2026 with Claude as the main agent, in T3 Code and Orca 1.4.319. Codex hasn't been tried in either
+app yet.
 
 Your agent can also start the reviewers inside the app, where you can watch them. Turn that on in the settings
-screen, which shows the row when T3 Code or Orca is installed. Read about the [weaker isolation](configuration.md#native-reviewers) first.
+screen, which shows the row when T3 Code or Orca is installed. We tried it with Claude and OpenCode reviewers: plan and code
+reviews in T3 Code, a plan review in Orca. Read about the [weaker isolation](configuration.md#native-reviewers) first.
 
 ### Adding another app
 
@@ -105,7 +150,7 @@ ask for each review. You still need one of the four reviewer CLIs.
 
 | Check or symptom | Action |
 |---|---|
-| Missing reviewer or lane | Sign in to the intended CLI, put it on `PATH`, then rerun `npx --yes cross-debate` to configure reviewers. |
+| Missing reviewer or lane | Sign in to the intended CLI, put it on `PATH`, then rerun `npx --yes cross-agent-review` to configure reviewers. |
 | Invalid `config.json` | Check `~/.config/cross-agent-review/config.json` against [configuration](configuration.md) and run `setup doctor`. |
 | Hook definition found but no review | Check the Git project scope and restart the host. Definitions alone do not prove execution. |
 | `codex hook trust` warns untrusted or modified | Codex skips hooks until trusted, and a changed command needs trusting again. Rerun the installer, or run `/hooks` in Codex and trust the cross-agent-review hooks. |
@@ -147,4 +192,4 @@ Add `--write` only in your own terminal. OpenCode lanes require `--opencode-mode
 reviewers run isolated; if a plugin defines a lane's provider, add its absolute path to `opencodeKeepPlugins` in
 `~/.config/cross-agent-review/config.json`.
 Restart your host; in Codex, run `/hooks` and trust the cross-agent-review hooks; then follow
-[your first review](../README.md#your-first-review).
+[your first review](../README.md#try-it).

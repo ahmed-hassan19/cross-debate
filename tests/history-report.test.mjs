@@ -92,6 +92,46 @@ test('plan ratings compare first and last rated rounds and render as rates', t =
   assert.match(markdown, /\| Accepted findings marked fixed \| not recorded \| 0 of 0 \(n\/a\) \|/);
 });
 
+test('a window leaves out later reviews from every source', t => {
+  const { options, write, raw } = fixture(t);
+  const later = { createdAt: '2026-02-01T00:00:00Z' };
+  raw(options.home, run('kept')); raw(options.home, run('later', later));
+  write(path.join(options.home, 'stats.jsonl'), [run('kept-stats'), run('later-stats', later)].map(r => JSON.stringify(statsRowFromRun(r))).join('\n'));
+  write(path.join(options.reviewCache, 'owner__repo/1/abcdef012345/run.json'), standalone());
+  write(path.join(options.reviewCache, 'owner__repo/2/abcdef012345/run.json'), { ...standalone(), startedAt: later.createdAt });
+  const all = aggregateHistory(readHistory(options));
+  assert.deepEqual([all.workflows.code.runs, all.statsOnly.runs, all.standalone.records, all.dataset.until], [2, 2, 2, null]);
+  const report = aggregateHistory(readHistory({ ...options, until: '2026-02-01T00:00:00.000Z' }));
+  assert.deepEqual([report.workflows.code.runs, report.statsOnly.runs, report.standalone.records, report.coverage.startedAfterWindow], [1, 1, 1, 3]);
+  assert.equal(report.coverage.selected.standalone, 1);
+  assert.match(renderMarkdown(report), /Reviews that started at or after 2026-02-01T00:00:00\.000Z are left out: 3\./);
+});
+
+test('a window keeps a review whose start was not recorded', t => {
+  const { options, raw } = fixture(t);
+  raw(options.home, run('undated', { createdAt: undefined, startedAt: undefined }));
+  const report = aggregateHistory(readHistory({ ...options, until: '2026-02-01T00:00:00.000Z' }));
+  assert.deepEqual([report.workflows.code.runs, report.coverage.startedAfterWindow], [1, 0]);
+});
+
+test('a problem both plan reviewers raised counts once when the second copy is listed', t => {
+  const { options, raw } = fixture(t);
+  const mild = { ...finding('S2'), severity: 'non-blocking' };
+  raw(options.home, run('twice', { kind: 'plan', rounds: [
+    round(1, [finding('F1'), finding('S1'), mild], [{ ...verdict('F1'), change: 'Step 2 checks the lock.' }, verdict('S1'), verdict('S2')]), round(2)] }));
+  raw(options.home, run('discarded', { kind: 'plan', rounds: [round(1, [finding()], [verdict('F1', 'discard')])] }));
+  raw(options.home, run('code'));
+  const history = readHistory(options), copy = { runId: 'twice', round: 1, findingId: 'S1' };
+  assert.equal(aggregateHistory(history).planWithoutRepeats, null);
+  const report = aggregateHistory(history, { repeats: [copy, copy] });
+  assert.deepEqual(report.planWithoutRepeats, { repeatsLeftOut: 1, acceptedBlocking: 2, runsWithAcceptedBlocking: 1, firstRoundCorrected: 1 });
+  assert.equal(report.workflows.plan.findings.acceptedBlocking, 3, 'the raw count stays');
+  assert.match(renderMarkdown(report), /\| Accepted blocking findings, each problem once per round \| 2 \| n\/a \|/);
+  for (const wrong of [{ ...copy, round: 3 }, { ...copy, runId: 'discarded', findingId: 'F1' }, { ...copy, runId: 'code', findingId: 'F1' }]) {
+    assert.throws(() => aggregateHistory(history, { repeats: [copy, wrong] }), /1 of 2 repeats match no accepted plan finding/);
+  }
+});
+
 test('occurrences join same-round verdicts and separate outcomes and partial measurement coverage', t => {
   const { options, raw, write } = fixture(t);
   const multi = run('multi', { rounds: [round(1), round(2, [finding(), finding('F2')], [verdict('F1', 'discard'), verdict('orphan')])] });
@@ -154,4 +194,23 @@ test('stats since filters exported rows and kind filters audit totals without ch
   const doc = JSON.parse(result.stdout);
   assert.deepEqual(Object.keys(doc), ['ok', 'home', 'filters', 'summary', 'rows']);
   assert.equal(doc.rows.length, 2); assert.equal(doc.summary.runs, 1); assert.equal(doc.summary.audits, 1);
+});
+
+test('the README states the numbers of the published field report', () => {
+  const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  const report = JSON.parse(read('docs/field-report.json')), { plan, code } = report.workflows, once = report.planWithoutRepeats;
+  const readme = read('README.md').replace(/\s+/g, ' '), plans = plan.runsContaining.withVerdicts, reviews = code.runsContaining.withVerdicts;
+  const minutes = run => Math.round(run.wallElapsedSeconds.median / 60);
+  const day = time => new Date(time).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+  for (const phrase of [
+    `${once.acceptedBlocking + code.findings.recordedFixedBlocking} blocking problems caught`,
+    `${once.acceptedBlocking} in plans, before any code was written, from ${plans} plan reviews`,
+    `${code.findings.recordedFixedBlocking} in code, fixed before the push, from ${reviews} code reviews`,
+    `rose from ${plan.ratings.first.median} to ${plan.ratings.last.median} or more out of 10`,
+    `More than ${Math.floor(once.firstRoundCorrected / 50) * 50} points were corrected in the first drafts of ${plans} plans`,
+    `${plans} plan reviews and ${reviews} code reviews, ${day(report.dataset.earliestStart)} to ${day(report.dataset.latestStart)}, 2026`,
+    `of the ${plan.ratings.multiRoundRuns} plans that took more than one round, the median started at ${plan.ratings.first.median} and ${plan.ratings.lastAtLeast8} finished at 8 or more`,
+    `about ${minutes(code)} minutes and a plan about ${minutes(plan)} (medians)`,
+  ]) assert.ok(readme.includes(phrase), phrase);
+  assert.ok(readme.includes('Over half of plans had a blocking problem') && once.runsWithAcceptedBlocking / plans > 0.5);
 });
