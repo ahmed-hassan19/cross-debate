@@ -236,7 +236,9 @@ test('another app needs only a table row for its reminder, push gate, and hook e
 });
 
 test('doctor describes installed apps, hooks older than the push tool gate, and app homes that are not gated', () => {
-  const doctor = (...args) => spawnSync(process.execPath, [CLI, 'setup', 'doctor', '--cwd', SCRATCH, ...args], { encoding: 'utf8' }).stdout;
+  // Only Claude Code is on this computer: an app's own folder for another agent is reported anyway.
+  const env = { ...process.env, PATH: '/usr/bin:/bin' };
+  const doctor = (...args) => spawnSync(process.execPath, [CLI, 'setup', 'doctor', '--cwd', SCRATCH, ...args], { encoding: 'utf8', env }).stdout;
   assert.doesNotMatch(doctor(), /app (T3 Code|Orca)/);
   const settings = path.join(process.env.HOME, '.claude', 'settings.json');
   fs.mkdirSync(path.dirname(settings), { recursive: true });

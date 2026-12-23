@@ -3,27 +3,37 @@
 Run installation and settings changes yourself in a terminal. Agents must not install hooks, run `--write`,
 or edit real host settings on your behalf. Start with [the README](../README.md#install).
 
-## Update or change a project's review setting
-
-Rerun `npx --yes cross-debate` to update or change reviewers. It preserves unrelated entries in
-`~/.config/cross-agent-review/config.json`. Use `--version` to see both the installer and installed skill versions.
+## Change settings, or turn reviews off for a project
 
 ```sh
-npx --yes cross-debate scope enable --cwd "/path/to/project"
-npx --yes cross-debate scope status --cwd "/path/to/project"
-npx --yes cross-debate setup doctor --agent codex --cwd "/path/to/project"
+npx --yes cross-debate settings
 ```
 
-Git projects and separate clones receive automatic reviews by default; `scope disable` opts out a repository and its
-linked worktrees, and `scope enable` reverses an opt-out. Updating activates existing Git projects unless explicitly
-opted out. Non-Git directories stay off. Without `--agent`, doctor checks all hosts without launching any reviewer.
+One screen shows both reviewers, their models and effort, the backup used when a reviewer hits its usage limit, whether
+reviewers may check facts online, and whether the current project is reviewed. Choose with the up and down arrows, change
+with left and right, press Enter to type a model name, and save with `s`. Settings the screen does not offer, such as
+separate reviewers per agent, stay as they are in `~/.config/cross-agent-review/config.json`; the screen says where they
+apply. In a terminal that cannot show it, the same command asks questions instead.
+
+Rerun `npx --yes cross-debate` to update. Use `--version` to see both the installer and installed skill versions.
+
+```sh
+npx --yes cross-debate off            # no automatic reviews in this project
+npx --yes cross-debate on             # and on again
+npx --yes cross-debate scope status   # is it on?
+npx --yes cross-debate check          # check the installation
+```
+
+Run these inside the project, or add `--cwd "/path/to/project"`. Git projects and separate clones receive automatic
+reviews by default; `off` covers a repository and its linked worktrees. Updating activates existing Git projects unless explicitly
+opted out. Non-Git directories stay off. `check` looks at the agents this computer
+has, or at one with `--agent codex`, without launching any reviewer.
 A single configured CLI works, though repeating the same CLI and model reduces diversity.
 Restart the host, verify CLI sign-in yourself, and run a small plan or code review to confirm hooks fire.
-For Codex, doctor reports whether Codex trusts each cross-agent-review hook and prints the required hook feature and
+For Codex, `check` reports whether Codex trusts each cross-agent-review hook and prints the required hook feature and
 writable root; it does not parse TOML.
 
-To stop automatic reviews for a repository, run `npx --yes cross-debate scope disable --cwd "/path/to/project"`.
-Finish or explicitly waive any active candidate first. For complete removal, follow the
+Finish or explicitly waive any active candidate before turning reviews off. For complete removal, follow the
 [removal steps](../skills/cross-agent-review/references/operations.md#removal), preserving unrelated settings.
 
 ## Upgrade from cross-debate

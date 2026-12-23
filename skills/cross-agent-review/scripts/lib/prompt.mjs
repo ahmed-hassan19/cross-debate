@@ -7,19 +7,53 @@ export const CANCEL = Symbol('cancel');
 export const isCancel = (value) => value === CANCEL;
 
 let pending = '';
+/** Wait for more input from stdin; false at EOF. Lines and keys share `pending`, so switching between them loses nothing. */
+function fill() {
+  const buf = Buffer.alloc(256);
+  for (;;) {
+    let n = 0;
+    try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === 'EAGAIN') { sleepMs(20); continue; } }
+    pending += buf.toString('utf8', 0, n);
+    return n > 0;
+  }
+}
 /** Read one line from stdin synchronously; returns null at EOF. */
 export function readLine() {
   while (!pending.includes('\n')) {
-    const buf = Buffer.alloc(256);
-    let n = 0;
-    try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === 'EAGAIN') { sleepMs(20); continue; } n = 0; }
-    if (!n) { const rest = pending; pending = ''; return rest || null; }
-    pending += buf.toString('utf8', 0, n);
+    if (!fill()) { const rest = pending; pending = ''; return rest || null; }
   }
   const i = pending.indexOf('\n');
   const line = pending.slice(0, i);
   pending = pending.slice(i + 1);
   return line.replace(/\r$/, '');
+}
+
+const ARROWS = { A: 'up', B: 'down', C: 'right', D: 'left' };
+// An arrow, another ESC O or ESC [ sequence, an ESC that starts neither, or a character. Only an unfinished sequence at
+// the end of the input matches nothing, so no input can hold back the keys after it.
+const KEY = /^(?:\x1b[[O]([A-D])|\x1bO[\x20-\x7e]|\x1b\[[\x20-\x3f]*[\x40-\x7e]|\x1b(?!$|O$|\[[\x20-\x3f]*$)|[^\x1b])/u;
+/**
+ * Read one key press synchronously, in raw mode: an arrow name, `enter`, `cancel` for Ctrl-C and EOF, or the character.
+ * Other escape sequences are skipped. A lone Escape is too: it looks like the start of an arrow key until the next key.
+ */
+export function readKey() {
+  for (;;) {
+    const [key, arrow] = pending.match(KEY) ?? [];
+    if (!key) { if (fill()) continue; pending = ''; return 'cancel'; }
+    pending = pending.slice(key.length);
+    if (arrow) return ARROWS[arrow];
+    if (key === '\r' || key === '\n') return 'enter';
+    if (key === '\x03') return 'cancel';
+    if (!key.startsWith('\x1b')) return key;
+  }
+}
+/** Run `fn` with keys delivered one by one and not echoed. `fn` gets a function that lifts this while a line is typed. */
+export function withRawMode(fn, stdin = process.stdin) {
+  const within = (raw, run) => {
+    stdin.setRawMode(raw);
+    try { return run(); } finally { stdin.setRawMode(!raw); }
+  };
+  return within(true, () => fn(run => within(false, run)));
 }
 
 /** Print a question with optional numbered choices and default, then read one line. */

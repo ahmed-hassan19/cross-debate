@@ -50,7 +50,8 @@ allowlists match. Do not assume a username, home directory, or skill installatio
 | The user asks for a review of a GitHub PR or the working tree | [references/review.md](references/review.md) |
 | `wait` returns `nativeRequests`, or the user asks to start the reviewers natively | [references/native.md](references/native.md) |
 | Scope, dirty artifacts, reviewer failure and recovery, hooks, hosts | [references/operations.md](references/operations.md) |
-| Lanes missing, hooks absent, or install problems | run `setup doctor`; direct the user to the installer in their own terminal if configuration is needed |
+| Lanes missing, hooks absent, or install problems | run `setup doctor`; direct the user to the installer or `settings` in their own terminal if configuration is needed |
+| The user wants other reviewers, models or a backup | tell them to run `npx --yes cross-agent-review settings` in their own terminal |
 
 A hook reminder or denial names the workflow to follow; obey it rather than working around the gate.
 

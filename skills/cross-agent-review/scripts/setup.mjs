@@ -35,7 +35,7 @@ Global reviewer config lives at ~/.config/cross-agent-review/config.json (or $XD
 Edit config.json directly for advanced overrides (fallbacks, fallbackByCli, opencodeKeepPlugins, plan-judge,
 review-final, or workflow options), then run "setup doctor" to validate it.
 --write shows the change and asks y/N in an interactive terminal, keeping a *.debate-bak backup.
-doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in.
+doctor checks the agents this computer has unless --agent selects one. It never launches reviewers or verifies sign-in.
 `;
 
 /** Fully supported hosts first, then experimental ones; the installer, help and doctor list them in this order. */
@@ -48,7 +48,7 @@ export const HOST_LABELS = {
   agy: 'Antigravity (experimental)',
 };
 /** Reviewer names, kept apart from the hosts the installer offers. */
-const REVIEWER_LABELS = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity' };
+export const REVIEWER_LABELS = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity' };
 const HOOK_TIMEOUT = 15;
 const anyOf = (values) => new Intl.ListFormat('en', { type: 'disjunction' }).format(values);
 
@@ -105,6 +105,12 @@ export function hostHomes(env = process.env) {
     agy: path.join(home, '.gemini', 'config'),
   };
 }
+const HOST_BINARIES = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode', agy: 'agy' };
+/** Agents this computer has: a settings folder or the program. */
+export function installedHosts() {
+  const homes = hostHomes();
+  return AGENTS.filter(host => fs.existsSync(homes[host]) || onPath(HOST_BINARIES[host]));
+}
 /** Where a host finds the skill. Antigravity reads the shared ~/.agents/skills itself, so a link would list it twice. */
 export function hostSkillDir(host) {
   return path.join(['agy', 'other'].includes(host) ? path.join(os.homedir(), '.agents') : hostHomes()[host], 'skills', 'cross-agent-review');
@@ -127,7 +133,7 @@ function lineDiff(before, after) {
   const next = new Set(after.split('\n'));
   return [...before.split('\n').filter(l => !next.has(l)).map(l => `- ${l}`), ...after.split('\n').filter(l => !old.has(l)).map(l => `+ ${l}`)].join('\n');
 }
-function requireTty(what = '--write') {
+export function requireTty(what = '--write') {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw usage(`${what} needs an interactive terminal; run this command yourself (in Claude Code: type ! followed by the command)`);
 }
 
@@ -815,7 +821,9 @@ async function codexTrustRow(file) {
 
 export async function doctorCommand(flags) {
   if (flags.agent !== undefined && !SEATS.includes(flags.agent)) throw usage(`--agent must be one of ${SEATS.join('|')}`);
-  const seats = flags.agent ? [flags.agent] : AGENTS;
+  const found = installedHosts();
+  // Without an agent that has hooks, the reviewers are still checked, as any other agent would use them.
+  const seats = flags.agent ? [flags.agent] : found.length ? found : ['other'];
   const cwd = path.resolve(flags.cwd || process.cwd());
   const rows = [];
   const add = (level, what, detail) => rows.push({ level, what, detail });
@@ -863,6 +871,7 @@ export async function doctorCommand(flags) {
   add('warn', 'reviewer sign-in', 'unverified; sign in using each configured CLI in your own terminal (doctor does not launch reviewers)');
   const writable = probeWritable(debateHome());
   add(writable ? 'fail' : 'ok', 'DEBATE_HOME', writable || debateHome());
+  if (!flags.agent && !found.length) add('warn', 'hooks', `none installed: found no ${anyOf(AGENTS.map(host => HOST_LABELS[host].replace(' (experimental)', '')))}`);
   for (const agent of seats.filter(seat => AGENTS.includes(seat))) {
     const { file } = hookEntries(agent, invokedCli());
     let present = false, isLegacy = false;
@@ -890,7 +899,7 @@ export async function doctorCommand(flags) {
   }
   for (const app of installedApps()) {
     add('ok', `app ${app.label}`, app.note);
-    for (const { host, dir } of app.uncoveredHomes()) if (seats.includes(host)) add('warn', `app ${app.label}`, `${HOST_LABELS[host]} sessions using ${dir} are not gated: cross-agent-review does not install hooks there`);
+    for (const { host, dir } of app.uncoveredHomes()) if (!flags.agent || seats.includes(host)) add('warn', `app ${app.label}`, `${HOST_LABELS[host]} sessions using ${dir} are not gated: cross-agent-review does not install hooks there`);
   }
   const mark = { ok: '✓', warn: '!', fail: '✗' };
   for (const r of rows) process.stdout.write(`${mark[r.level]} ${r.what}: ${r.detail}\n`);
@@ -903,9 +912,7 @@ export async function doctorCommand(flags) {
 
 export async function runSetup(ui = createPrompt()) {
   const available = REVIEWER_CLIS.filter(onPath);
-  const homes = hostHomes();
-  const bins = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode', agy: 'agy' };
-  const detected = AGENTS.filter(a => fs.existsSync(homes[a]) || onPath(bins[a]));
+  const detected = installedHosts();
   ui.intro('cross-agent-review setup');
   try {
     const file = globalConfigPath();
