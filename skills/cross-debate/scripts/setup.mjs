@@ -540,7 +540,7 @@ export const DebateGitGate = async ({ directory }) => ({
 const UNATTRIBUTED = 'opencode-unattributed';
 const queued = new Map();
 
-// Session hooks (OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later): baseline and reminder at each prompt, plan and code gates when the session
+// Session hooks (OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later): reminder at each prompt, plan and code gates when the session
 // goes idle. One server hosts many sessions, so these run asynchronously, and any failure passes.
 const SOURCE = 'cross-debate';
 const sessions = new Map();

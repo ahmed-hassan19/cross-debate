@@ -71,7 +71,7 @@ test('an isolated OpenCode 2.x reviewer keeps only the configured plugins and le
   assert.ok(pull.tools.has('read') && !['webfetch', 'shell', 'write', 'edit'].some(tool => pull.tools.has(tool)) && !pull.ran, [...pull.tools].join());
 });
 
-test('OpenCode 2.x as a host: the generated plugin denies an unapproved push and blocks once on unreviewed changes', { skip, timeout: 300_000 }, async () => {
+test('OpenCode 2.x as a host: the generated plugin denies an unapproved push and blocks once on an unfinished review', { skip, timeout: 300_000 }, async () => {
   const setup = await import('../skills/cross-debate/scripts/setup.mjs');
   const cli = path.resolve(new URL('../skills/cross-debate/scripts/debate.mjs', import.meta.url).pathname);
   /** Run one prompt in a fresh repository whose mock model first calls the shell with `command`. */
@@ -104,13 +104,14 @@ test('OpenCode 2.x as a host: the generated plugin denies an unapproved push and
   const text = message => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content));
 
   const push = host('git push origin main');
-  assert.equal(push.turns.length, 2, 'an unchanged checkout goes idle without a block');
+  assert.equal(push.turns.length, 2, 'a session without a candidate goes idle without a block');
   assert.match(text(push.turns[0].messages.find(message => message.role === 'system')), /debate-code: before reporting implementation complete.*Seat: opencode\. Session ID: ses_/s);
   assert.match(text(push.turns[1].messages.find(message => message.role === 'tool')), /debate-code: unsupported push command/);
 
-  const edit = host('echo changed >> source.txt');
+  // the shell gets no session ID, so the command takes it from the state that the prompt hook saved
+  const edit = host(`echo changed >> source.txt; node ${JSON.stringify(cli)} code begin --seat opencode --session "$(sed -n 's/.*"sessionId": "\\([^"]*\\)".*/\\1/p' "$DEBATE_HOME"/sessions/opencode*)" --cwd .`);
   assert.equal(edit.turns.length, 3, 'the gate continues the turn once, then lets it go idle');
-  assert.match(text(edit.turns[2].messages.at(-1)), /debate-code: work changed since the session baseline/);
+  assert.match(text(edit.turns[2].messages.at(-1)), /debate-code: active candidate run .* is awaiting its candidate commit/);
   assert.equal(edit.session.generation, 1, 'the gate message is not a user prompt');
 
   const plan = host('', { agent: 'plan', reply: '<proposed_plan>\n# Plan\n</proposed_plan>' });

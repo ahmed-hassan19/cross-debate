@@ -49,8 +49,7 @@ const pushTool = (cwd, input = {}, { agent = 'claude', tool = T3_TOOL, extra = {
 test('a session in an app without plan mode is reminded to cross-review plans; Orca and a plain terminal are not', () => {
   const repo = makeRepo('reminder');
   assert.match(prompt('claude', repo, IN_T3), /^debate-plan: T3 Code has no plan mode.*Session ID: s-claude\./);
-  assert.equal(prompt('claude', repo, {}), null);
-  assert.equal(prompt('claude', repo, { ORCA_WORKTREE_ID: 'w' }), null);
+  for (const env of [{}, { ORCA_WORKTREE_ID: 'w' }]) assert.match(prompt('claude', repo, env), /^debate-code:/);
   assert.match(prompt('claude', repo, { ...IN_T3 }, { permission_mode: 'plan' }), /^debate-plan: this session is in plan mode/, 'a delegated plan-mode thread keeps the gated reminder');
   const codex = prompt('codex', repo, IN_T3).split('\n');
   assert.deepEqual(codex.map(line => line.split(':')[0]), ['debate-plan', 'debate-code'], 'the usual reminder stays');

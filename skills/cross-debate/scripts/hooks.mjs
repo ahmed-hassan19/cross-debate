@@ -7,12 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   SESSION_RE, SHELLS, SKILL_DIR, CLI, usage, nowIso, log, newEventId, debateHome, ensureHome, automationOff, readStdin, cliCommand,
-  loadRun, loadSession, updateSession, loadLedger, updateLedger, auditEvent, sessionKey, ownsCandidate, repoIdentity, headSha, emptyTreeSha, branchOf,
-  startFingerprint, porcelainStatus, hasHiddenIndexBits, splitPlan, checkReceipt, planPathFromTranscript, agyTurnFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
-  repositoryScope, worktreeRoots, gitCommonDir, treeOf, remoteContains, git, appendAuditRow,
+  loadRun, loadSession, updateSession, loadLedger, updateLedger, auditEvent, sessionKey, ownsCandidate, repoIdentity, candidateStateFor,
+  porcelainStatus, splitPlan, checkReceipt, planPathFromTranscript, agyTurnFromTranscript, extractProposedPlan, gitGateDecision, analyzeCommand, tokenizeShell, parseArgs, isPidAlive,
+  repositoryScope, worktreeRoots, appendAuditRow,
 } from './lib/common.mjs';
 import { activeApp, appForPushTool, appPushDecision } from './lib/apps.mjs';
-import { gitlinkEntries } from './lib/local.mjs';
 import { needsUserDecision } from './lib/recovery.mjs';
 
 const PLAN_GUIDE = path.join(SKILL_DIR, 'references', 'plan.md');
@@ -20,7 +19,6 @@ const CODE_GUIDE = path.join(SKILL_DIR, 'references', 'code.md');
 const plan = (args) => cliCommand(`plan ${args}`);
 const code = (args) => cliCommand(`code ${args}`);
 const DEADLINE_MS = 8000;
-const TERMINAL = new Set(['passed', 'waived']);
 
 // ---------- host adapters ----------
 // parse(payload) → { sessionId, cwd, permissionMode, tool: 'shell'|'app_push'|'exit_plan'|null, command, toolCwd, transcriptPath,
@@ -61,11 +59,11 @@ const AGENT_EVENTS = { SessionStart: 'SessionStart', UserPromptSubmit: 'UserProm
 const denyOnly = (render) => (event, result) => (result.kind === 'deny' ? render(result.text) : null);
 /** planGate: where a finished plan is enforced ('tool' = ExitPlanMode, 'stop' = the final proposed_plan). */
 export const HOSTS = {
-  claude: { events: AGENT_EVENTS, planGate: 'tool', remindAlways: false, parse: p => agentParse('claude', p, Boolean(p.agent_id), { includeBackgroundTasks: true }), render: agentRender },
-  codex: { events: AGENT_EVENTS, planGate: 'stop', remindAlways: true, parse: p => agentParse('codex', p, Boolean(p.subagent)), render: agentRender },
+  claude: { events: AGENT_EVENTS, planGate: 'tool', parse: p => agentParse('claude', p, Boolean(p.agent_id), { includeBackgroundTasks: true }), render: agentRender },
+  codex: { events: AGENT_EVENTS, planGate: 'stop', parse: p => agentParse('codex', p, Boolean(p.subagent)), render: agentRender },
   // Experimental: the Git commit/push gate only.
   cursor: {
-    events: { beforeShellExecution: 'PreToolUse' }, planGate: null, remindAlways: false,
+    events: { beforeShellExecution: 'PreToolUse' }, planGate: null,
     parse: p => ({ sessionId: p.conversation_id, cwd: str(p.cwd) || str(p.workspace_roots?.[0]), permissionMode: null, tool: 'shell', command: str(p.command), toolCwd: str(p.cwd), transcriptPath: null, subagent: false, stopHookActive: false, lastMessage: null }),
     render: denyOnly(text => ({ permission: 'deny', user_message: text, agent_message: text })),
   },
@@ -74,7 +72,7 @@ export const HOSTS = {
   // 1.x names its shell tool bash; 2.x names it shell. cwdUnknown: the 2.x plugin could not resolve the shell's directory.
   opencode: {
     events: { 'session.start': 'SessionStart', 'session.prompt': 'UserPromptSubmit', 'tool.execute.before': 'PreToolUse', 'session.idle': 'Stop' },
-    planGate: 'stop', remindAlways: true,
+    planGate: 'stop',
     parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: p.agent === 'plan' ? 'plan' : null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: Boolean(p.parentID), stopHookActive: p.stopHookActive === true, lastMessage: str(p.lastMessage) }),
     render: (_event, { kind, text }) => (kind === 'deny' ? { deny: true, reason: text } : kind === 'block' ? { block: true, reason: text } : { context: text }),
   },
@@ -82,7 +80,7 @@ export const HOSTS = {
   // so the transcript names the prompt. Plan mode only shows as a /plan prefix on the prompt.
   agy: {
     events: { SessionStart: 'SessionStart', PreInvocation: 'UserPromptSubmit', PreToolUse: 'PreToolUse', Stop: 'Stop' },
-    planGate: 'stop', remindAlways: true,
+    planGate: 'stop',
     parse: p => {
       const subagent = Boolean(p.rootConversationId) && p.rootConversationId !== p.conversationId;
       const { prompt, lastMessage, delegated } = !subagent && (p.hookEventName === 'PreInvocation' || p.hookEventName === 'Stop') ? agyTurnFromTranscript(p.transcriptPath) : {};
@@ -103,22 +101,9 @@ const context = (text) => ({ kind: 'context', text });
 
 // ---------- event handlers ----------
 
-function onSessionStart({ seat, sessionId, cwd, input, home, gitOpts }) {
+function onSessionStart({ seat, sessionId, cwd, input, home }) {
   updateSession(home, seat, sessionId, (s) => { s.transcriptPath = input.transcriptPath || s.transcriptPath; s.cwd = cwd; return s; });
-  const scope = repositoryScope(cwd, { home, ...gitOpts });
-  if (!scope.effective) return { output: null, note: 'outside automatic scope' };
-  const { identity } = scope;
-  if (!identity) return { output: null, note: 'not a repository' };
-  const key = sessionKey(seat, sessionId);
-  let recorded = false;
-  updateLedger(home, identity, (l) => {
-    if (l.baselines[key]) return l;
-    const head = headSha(identity.worktreeRoot, gitOpts);
-    l.baselines[key] = { seat, sessionId, headSha: head || emptyTreeSha(identity.worktreeRoot), branch: branchOf(identity.worktreeRoot, gitOpts), startFingerprint: startFingerprint(identity.worktreeRoot, gitOpts), at: nowIso(), source: 'session_start', reason: null, runId: null, eventId: newEventId() };
-    recorded = true;
-    return l;
-  });
-  return { output: null, note: recorded ? 'baseline recorded' : 'baseline already present' };
+  return { output: null, note: 'session recorded' };
 }
 function planReminder(host, seat, sessionId, cwd) {
   return `debate-plan: this session is in plan mode. Before presenting the final plan${host.planGate === 'tool' ? ' (ExitPlanMode is gated)' : ' (put the finished plan inside <proposed_plan> tags in your final message; it is gated at Stop)'}, cross-review it with two reviewer lanes by following ${PLAN_GUIDE}. Seat: ${seat}. Session ID: ${sessionId}. cwd: ${cwd}. Command: ${plan('<subcommand>')}.`;
@@ -140,20 +125,15 @@ function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, env, gitO
   if (identity) {
     const ledger = updateLedger(home, identity, (l) => {
       l.deferrals = l.deferrals.filter(d => !(d.sessionKey === key && d.generation < session.generation));
-      if (l.observerAcknowledgements) l.observerAcknowledgements = l.observerAcknowledgements.filter(a => !(a.sessionKey === key && a.generation < session.generation));
       return l;
     });
     if (ownsCandidate(ledger.active, key)) active = ledger.active;
   }
   const planMode = input.permissionMode === 'plan';
-  if (planMode) return { output: context(planReminder(host, seat, sessionId, cwd)), note: host.remindAlways ? 'plan instruction' : 'plan reminder' };
+  if (planMode) return { output: context(planReminder(host, seat, sessionId, cwd)), note: 'plan reminder' };
   const app = activeApp(env);
-  const reminders = [
-    ...(app && !app.hasPlanMode ? [appPlanReminder(app, seat, sessionId, cwd)] : []),
-    ...(host.remindAlways || active ? [codeReminder(seat, sessionId, cwd, active)] : []),
-  ];
-  if (!reminders.length) return { output: null, note: 'no reminder' };
-  return { output: context(reminders.join('\n')), note: host.remindAlways ? 'code instruction' : active ? 'active candidate reminder' : 'app plan reminder' };
+  const reminders = [...(app && !app.hasPlanMode ? [appPlanReminder(app, seat, sessionId, cwd)] : []), codeReminder(seat, sessionId, cwd, active)];
+  return { output: context(reminders.join('\n')), note: 'code reminder' };
 }
 function exitPlanGate({ seat, sessionId, cwd, input, home, now }) {
   if (input.permissionMode !== 'plan') return { output: null, note: 'not plan mode' };
@@ -213,54 +193,20 @@ function planStopGate({ seat, sessionId, input, home, now }) {
   if (!check.ok) return once(check.reason);
   return { output: null, note: check.warning ? `receipt ok with warning: ${check.warning}` : 'receipt ok' };
 }
-function repositoryWorktrees(root, gitOpts, strict = false) {
-  let roots, commonDir;
-  try {
-    commonDir = gitCommonDir(root, gitOpts);
-    roots = worktreeRoots(root, gitOpts);
-  } catch (error) {
-    if (strict) throw error;
-    roots = [root];
-  }
-  const worktrees = [];
-  for (const wt of roots) {
+/** Every unfinished candidate this session owns, in any worktree of the repository. */
+function ownedCandidates(home, root, key, gitOpts) {
+  let roots = [];
+  try { roots = worktreeRoots(root, gitOpts); } catch { /* check the current worktree alone */ }
+  // Git lists a submodule under another path, and the folder of a deleted worktree belongs to the worktree around it.
+  const owned = new Map();
+  for (const wt of [root, ...roots]) {
     try {
-      if (wt !== root && gitCommonDir(wt, gitOpts) !== commonDir) continue;
       const identity = repoIdentity(wt, gitOpts);
-      if (!identity || identity.worktreeRoot !== fs.realpathSync(wt)) throw new Error('unreadable worktree');
-      worktrees.push(identity);
-    } catch (error) { if (strict) throw error; }
+      const ledger = identity && loadLedger(home, identity.repoKey);
+      if (ownsCandidate(ledger?.active, key)) owned.set(identity.repoKey, { identity, ledger });
+    } catch { /* an unreadable worktree or ledger must not hide the others */ }
   }
-  return worktrees;
-}
-function repositoryReceipts(home, worktrees) {
-  const receipts = [];
-  for (const { repoKey } of worktrees) {
-    try {
-      const ledger = loadLedger(home, repoKey);
-      if (ledger) receipts.push(...ledger.receipts.filter(r => TERMINAL.has(r.outcome)));
-    } catch { /* an unreadable ledger contributes no receipts */ }
-  }
-  return receipts;
-}
-function isReceipted(receipts, sha, tree) {
-  return receipts.some(r => r.commitSha === sha || (tree && r.treeId === tree));
-}
-function headHasReceipt(receipts, root, head, gitOpts) {
-  let tree;
-  try { tree = treeOf(root, head, gitOpts); } catch { /* a commit receipt still matches */ }
-  return isReceipted(receipts, head, tree);
-}
-function cleanCheckout(root, gitOpts) {
-  // Parent status checks the gitlink commit; each initialized child reports its own files once.
-  if (porcelainStatus(root, { ...gitOpts, strict: true }).length || hasHiddenIndexBits(root, gitOpts)) return false;
-  for (const rel of gitlinkEntries(root, { ...gitOpts, encoding: null }).keys()) {
-    const child = path.join(root, rel);
-    if (fs.lstatSync(path.join(child, '.git'), { throwIfNoEntry: false })) {
-      if (!cleanCheckout(child, gitOpts)) return false;
-    } else if (fs.readdirSync(child).length) return false;
-  }
-  return true;
+  return [...owned.values()];
 }
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 function isCurrentCli(scriptPath) {
@@ -343,29 +289,8 @@ function backgroundReviewPass(home, active, sessionKeyValue, backgroundTasks) {
   return null;
 }
 
-function trustedCheckout(home, cwd, identity, head, key, gitOpts, backgroundTasks = []) {
-  const root = identity.worktreeRoot;
-  try {
-    if (!cleanCheckout(root, gitOpts)) return null;
-    let note;
-    try {
-      if (remoteContains(root, head, gitOpts).length) note = 'clean HEAD is on a remote-tracking ref';
-    } catch { /* without publication evidence, check the receipts */ }
-    const worktrees = repositoryWorktrees(root, gitOpts, true);
-    if (!note && headHasReceipt(repositoryReceipts(home, worktrees), root, head, gitOpts)) note = 'clean HEAD has a passed/waived receipt';
-    if (note && (!cleanCheckout(root, gitOpts) || headSha(root, gitOpts) !== head || repoIdentity(cwd, gitOpts)?.repoKey !== identity.repoKey)) return null;
-    for (const wt of worktrees) {
-      const active = loadLedger(home, wt.repoKey)?.active;
-      if (ownsCandidate(active, key)) return existingCandidate(home, active, key, headSha(wt.worktreeRoot, gitOpts), wt.worktreeRoot, backgroundTasks);
-    }
-    return note ? { output: null, note } : null;
-  } catch { /* incomplete evidence grants no automatic exception */ }
-  return null;
-}
-
 /** Give the Stop hook lifecycle-aware guidance for the active code candidate. */
-function activeCodeRunHint(home, active, sessionKeyValue, head, includePending = false) {
-  if (!active?.runId || !ownsCandidate(active, sessionKeyValue)) return null;
+function activeCodeRunHint(home, active, isAwaitingCommit) {
   let run;
   try { run = loadRun(home, active.runId); } catch { return null; }
   if (!run || run.kind !== 'code') return null;
@@ -415,107 +340,54 @@ function activeCodeRunHint(home, active, sessionKeyValue, head, includePending =
     reason: `${label} remains active with outcome ${run.outcome}. Follow its recorded recovery in ${CODE_GUIDE}; an unresolved outcome is not a completed review.`,
     note: 'blocked: unresolved candidate outcome',
   };
-  if (includePending || !['new', 'round_open'].includes(run.status)) return {
-    reason: head === active.baseSha
+  return {
+    reason: isAwaitingCommit
       ? `${label} is awaiting its candidate commit. Commit the intended changes, then run ${code(`review --run ${run.runId}`)}; keep this existing candidate.`
       : `${label} needs review. Amend any outstanding intended changes, then run ${code(`review --run ${run.runId}`)} and follow verdict/finish in ${CODE_GUIDE}.`,
     note: 'blocked: existing candidate needs review',
   };
-  return null;
 }
-function existingCandidate(home, active, key, head, root, backgroundTasks = []) {
-  const bgPass = backgroundReviewPass(home, active, key, backgroundTasks);
-  if (bgPass) return bgPass;
-  const hint = activeCodeRunHint(home, active, key, head, true);
-  const reason = hint?.reason || `this session owns active candidate ${active.runId}; continue review --run ${active.runId} per ${CODE_GUIDE}.`;
-  return { output: block(`debate-code: ${reason} Worktree: ${root}.`), note: hint?.note || 'blocked: active candidate' };
+/** Nothing to review yet: the candidate was begun, but its worktree still matches the base. */
+function isUntouched(home, active, root, gitOpts) {
+  try { return ['new', 'round_open'].includes(loadRun(home, active.runId)?.status) && !porcelainStatus(root, gitOpts).length; } catch { return false; }
 }
-/** Commits reachable from head but not from base nor any remote-tracking ref, each with parents and tree. Null when Git cannot answer. */
-function unpublishedCommits(root, base, head, gitOpts) {
-  try {
-    const r = git(root, ['log', '--format=%H %P %T', `${base}..${head}`, '--not', '--remotes'], { ...gitOpts, allowFail: true });
-    if (r.status !== 0) return null;
-    return r.stdout.split('\n').filter(Boolean).map(line => { const parts = line.trim().split(/\s+/); return { sha: parts[0], tree: parts.at(-1), parents: parts.slice(1, -1) }; });
-  } catch { return null; }
-}
-function codeStopGate({ seat, sessionId, cwd, input, home, gitOpts, identity = null }) {
-  identity ??= repoIdentity(cwd, gitOpts);
-  if (!identity) return { output: null, note: 'not a repository' };
+function candidateStop({ identity, ledger }, { home, key, generation, input, gitOpts }) {
+  const { active } = ledger;
   const root = identity.worktreeRoot;
-  const key = sessionKey(seat, sessionId);
-  const session = loadSession(home, seat, sessionId);
-  const generation = session ? session.generation : 0;
-  let ledger = loadLedger(home, identity.repoKey);
-  if (ledger && ledger.deferrals.some(d => d.sessionKey === key && !d.consumed && d.generation === generation)) {
+  if (ledger.deferrals.some(d => d.sessionKey === key && !d.consumed && d.generation === generation)) {
     let consumed = false;
-    ledger = updateLedger(home, identity, (l) => {
+    updateLedger(home, identity, (l) => {
       const d = l.deferrals.find(x => x.sessionKey === key && !x.consumed && x.generation === generation);
-      if (d) { d.consumed = true; d.consumedAt = nowIso(); consumed = true; auditEvent(l, { type: 'deferral_consumed', seat, sessionId, generation, deferralEventId: d.eventId }); }
+      if (d) { d.consumed = true; d.consumedAt = nowIso(); consumed = true; auditEvent(l, { type: 'deferral_consumed', seat: d.seat, sessionId: d.sessionId, generation, deferralEventId: d.eventId }); }
       return l;
     });
     if (consumed) return { output: null, note: 'deferral consumed' };
   }
-  if (ledger?.observerAcknowledgements?.some(a => a.sessionKey === key && !a.consumed && !a.invalidatedAt)) {
-    let event;
-    ledger = updateLedger(home, identity, l => {
-      const a = l.observerAcknowledgements?.find(a => a.sessionKey === key && !a.consumed && !a.invalidatedAt);
-      if (!a) return l;
-      let valid = false;
-      try {
-        valid = !ownsCandidate(l.active, key) && a.generation === (loadSession(home, seat, sessionId)?.generation ?? 0)
-          && a.headSha === headSha(root, gitOpts) && a.branch === branchOf(root, { ...gitOpts, strict: true }) && a.fingerprint === startFingerprint(root, { ...gitOpts, strict: true });
-      } catch { /* an unreadable snapshot grants no exception */ }
-      if (valid) { a.consumed = true; a.consumedAt = nowIso(); }
-      else a.invalidatedAt = nowIso();
-      event = auditEvent(l, { type: valid ? 'observer_acknowledgement_consumed' : 'observer_acknowledgement_invalidated', seat, sessionId, generation: a.generation, acknowledgementEventId: a.eventId });
-      return l;
-    });
-    if (event) appendAuditRow(home, { ...event, kind: 'code', repoKey: identity.repoKey });
-    if (event?.type === 'observer_acknowledgement_consumed') return { output: null, note: 'observer acknowledgement consumed' };
-  }
   if (input.stopHookActive) return { output: null, note: 'stop_hook_active: already blocked this turn' };
-  const head = headSha(root, gitOpts);
-  const active = ledger?.active;
-  const owns = ownsCandidate(active, key);
   const bgPass = backgroundReviewPass(home, active, key, input.backgroundTasks);
   if (bgPass) return bgPass;
-  const activeHint = activeCodeRunHint(home, active, key, head);
-  if (activeHint) return { output: block(`debate-code: ${activeHint.reason}`), note: activeHint.note };
-  if (!head) return { output: null, note: 'unborn HEAD' };
-  const observerHint = `Edit authorship is unknown.${active ? ` The foreign owner is ${active.seat} session ${active.sessionId}, run ${active.runId}.` : ''} If this session has no outstanding implementation changes of its own, declare it: ${code(`observe --seat ${seat} --session ${sessionId} --cwd ${JSON.stringify(root)}`)} --reason "<basis from this session's actions>". Otherwise use a legitimate unfinished checkpoint or a separate worktree.`;
-  const baseline = ledger && ledger.baselines[key];
-  const deferHint = `If this turn is an unfinished checkpoint or a question, run: ${code(`defer --seat ${seat} --session ${sessionId} --cwd ${JSON.stringify(root)}`)} --reason "<why unfinished>"`;
-  if (head === baseline?.headSha && startFingerprint(root, gitOpts) === baseline.startFingerprint) return { output: null, note: 'nothing changed since the session baseline' };
-  if (owns) return existingCandidate(home, active, key, head, root, input.backgroundTasks);
-  if (!baseline) {
-    const trusted = trustedCheckout(home, cwd, identity, head, key, gitOpts, input.backgroundTasks);
-    if (trusted) return trusted;
-    if (active) return { output: block(`debate-code: no session baseline is registered for ${root}. ${observerHint} ${deferHint}`), note: 'blocked: no baseline' };
-    return { output: block(`debate-code: no session baseline is registered for ${root}. Register the before-change commit explicitly: ${code(`baseline --seat ${seat} --session ${sessionId} --cwd ${JSON.stringify(root)}`)} --base <before-change-sha> --reason "<basis>" (current HEAD ${head.slice(0, 12)} is acceptable only if nothing changed in this session). Then follow ${CODE_GUIDE} (begin/adopt → commit → review → verdict → finish). ${observerHint} ${deferHint}`), note: 'blocked: no baseline' };
+  let isAwaitingCommit = false;
+  try { isAwaitingCommit = candidateStateFor(root, active, gitOpts).state === 'awaiting'; } catch { /* unreadable history still blocks */ }
+  if (isAwaitingCommit && isUntouched(home, active, root, gitOpts)) return { output: null, note: 'candidate has no changes yet' };
+  const hint = activeCodeRunHint(home, active, isAwaitingCommit);
+  const reason = hint?.reason || `this session owns active candidate ${active.runId}; continue review --run ${active.runId} per ${CODE_GUIDE}.`;
+  return { output: block(`debate-code: ${reason} Worktree: ${root}.`), note: hint?.note || 'blocked: active candidate' };
+}
+/**
+ * Block a turn that ends while a review this session began is unfinished. Changes without a candidate pass: Git cannot
+ * tell which session made them. The reminder asks for their review, and the push gate requires it.
+ */
+function codeStopGate({ seat, sessionId, input, home, gitOpts, identity }) {
+  if (!identity) return { output: null, note: 'not a repository' };
+  const key = sessionKey(seat, sessionId);
+  const generation = loadSession(home, seat, sessionId)?.generation ?? 0;
+  let note = 'no unfinished review of this session';
+  for (const candidate of ownedCandidates(home, identity.worktreeRoot, key, gitOpts)) {
+    const result = candidateStop(candidate, { home, key, generation, input, gitOpts });
+    if (result.output) return result;
+    ({ note } = result);
   }
-  let dirty;
-  try { dirty = porcelainStatus(root, gitOpts); } catch { dirty = [{ code: '??', path: '<status unavailable>' }]; }
-  const clean = dirty.length === 0;
-  if (clean && head === baseline.headSha) return { output: null, note: 'clean worktree at the session baseline HEAD' };
-  const receipts = repositoryReceipts(home, repositoryWorktrees(root, gitOpts));
-  const receipted = headHasReceipt(receipts, root, head, gitOpts);
-  if (clean && receipted) return { output: null, note: 'clean HEAD has a passed/waived receipt' };
-  if (receipted) {
-    // the commit is already certified; only the worktree differs, so a full re-review of the same tree is the wrong reflex
-    const shown = dirty.slice(0, 5).map(e => `${(e.code || '??').trim() || '??'} ${e.path}`).join(', ');
-    return { output: block(`debate-code: HEAD ${head.slice(0, 12)} already has a passed/waived receipt; only the worktree is dirty (${dirty.length} entr${dirty.length === 1 ? 'y' : 'ies'}: ${shown}). ${active ? '' : `Remove or ignore generated artifacts, or review intended changes as a new candidate per ${CODE_GUIDE}; do not re-review the unchanged commit. `}${observerHint} ${deferHint}`), note: 'blocked: dirty worktree over a receipted HEAD' };
-  }
-  const moved = head !== baseline.headSha;
-  if (clean && moved) {
-    // promotion: a pull, merge, or checkout brought in only published commits, receipted commits, or merge commits.
-    // Merge commits are trusted structurally; conflict edits inside one are not reviewed here.
-    const since = unpublishedCommits(root, baseline.headSha, head, gitOpts);
-    if (since && since.every(c => c.parents.length >= 2 || isReceipted(receipts, c.sha, c.tree))) return { output: null, note: 'HEAD moved by published, receipted, or merge commits only' };
-  }
-  const promotionHint = moved ? ` If HEAD moved because reviewed work was merged, pulled, or rebased (a promotion, not new work), register it: ${code(`baseline --seat ${seat} --session ${sessionId} --cwd ${JSON.stringify(root)}`)} --base ${head} --reason "promotion: <what was merged and where it was reviewed>"; never create a no-op candidate to re-review promoted work.` : '';
-  const untrackedOnly = !clean && dirty.every(e => e.code === '??');
-  const untrackedHint = untrackedOnly ? ` Every dirty path is untracked: if they are local-only (e.g. CLAUDE.md, AGENTS.md) or generated, add them to .git/info/exclude instead of committing; never stage them just to clear this gate.` : '';
-  return { output: block(`debate-code: work changed since the session baseline ${baseline.headSha.slice(0, 12)} and HEAD ${head.slice(0, 12)} has no passed/waived review receipt${clean ? '' : ' (worktree is dirty)'}.${untrackedHint} ${active ? '' : `Follow ${CODE_GUIDE}: begin (or adopt) → git add -A → git commit → review → verdict → finish, with session ${sessionId} and cwd ${JSON.stringify(root)}.${promotionHint} `}${observerHint} ${deferHint}`), note: 'blocked: unreviewed changes' };
+  return { output: null, note };
 }
 function onStop(ctx) {
   if (ctx.input.unsettled) return { output: null, note: 'turn failed, was cancelled, or still has a subagent running' };

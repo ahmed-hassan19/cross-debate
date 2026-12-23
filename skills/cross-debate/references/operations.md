@@ -16,7 +16,7 @@ automatic retry; never switch agents or bypass the pending judge by finishing or
 
 ## Scope
 
-Automatic coverage is evaluated at invocation time for every seat. Git repositories receive automatic reviews by default, including existing repositories, newly initialized repositories, separate clones, and linked worktrees. There is no repository list, enrollment scan, or registry. Non-repositories receive no automatic review reminders or receipt gates. Minimal session bookkeeping (cwd, transcript, prompt generation) remains available for explicit invocations, without automatic baselines or candidate ledgers outside scope.
+Automatic coverage is evaluated at invocation time for every seat. Git repositories receive automatic reviews by default, including existing repositories, newly initialized repositories, separate clones, and linked worktrees. There is no repository list, enrollment scan, or registry. Non-repositories receive no automatic review reminders or gates. Minimal session bookkeeping (cwd, transcript, prompt generation) remains available for explicit invocations, without candidate ledgers outside scope.
 
 Inspect or change scope using the existing allowlisted entrypoint:
 
@@ -28,9 +28,9 @@ node "<cross-debate-dir>/scripts/debate.mjs" scope enable --cwd "<repo>"
 
 Status is read-only. Scope uses direct repository-local Git boolean `debate.enabled`, shared by linked worktrees; global/system/includes cannot change the default. Missing or true means enabled; explicit false means disabled. Invalid or unreadable local-config reads mean disabled with a diagnostic. If Git cannot identify the repository, scope remains disabled with the existing null-identity behavior. Use `scope disable` to opt out and `scope enable` to reverse it: transitions supersede unconsumed push and delete approvals across linked worktrees. Disable refuses active candidates; finish or explicitly waive first. Missing/prunable/unreadable worktrees or ledgers require explicit repair before changing scope. Re-enabling never revives an old approval. Candidate ledgers remain worktree-specific.
 
-A separate repository-local Git boolean `debate.gitGate` (shared by linked worktrees) controls only the commit/push gate. Missing or true keeps it on. Explicit false keeps plan review, reminders, and the Stop receipt gate, but treats commits and pushes as in an opted-out worktree: no candidate-lineage, `--no-verify`, or permit enforcement; unsupported push syntax stays denied. Invalid or unreadable values keep the gate on with a diagnostic. `scope status` and `setup doctor` report it. Switch it with `scope git-gate disable|enable --cwd "<repo>"` only on an explicit user request; like `scope enable|disable`, the switch takes the scope lock and supersedes unconsumed push and delete approvals across linked worktrees, but it is allowed while a candidate is active. Push approval is still required. The Stop gate still expects one reviewed candidate, so squash extra commits before `code review`. Push and delete approvals recorded while the gate is off are marked `ungated` and never become permits after it is turned back on (even when the key is edited with raw `git config`); request a new approval.
+A separate repository-local Git boolean `debate.gitGate` (shared by linked worktrees) controls only the commit/push gate. Missing or true keeps it on. Explicit false keeps plan review, reminders, and the Stop gate, but treats commits and pushes as in an opted-out worktree: no candidate-lineage, `--no-verify`, or permit enforcement; unsupported push syntax stays denied. Invalid or unreadable values keep the gate on with a diagnostic. `scope status` and `setup doctor` report it. Switch it with `scope git-gate disable|enable --cwd "<repo>"` only on an explicit user request; like `scope enable|disable`, the switch takes the scope lock and supersedes unconsumed push and delete approvals across linked worktrees, but it is allowed while a candidate is active. Push approval is still required. A review still covers one candidate commit, so squash extra commits before `code review`. With the gate off nothing requires a review of a change you push yourself; only the reminder asks for one. Push and delete approvals recorded while the gate is off are marked `ungated` and never become permits after it is turned back on (even when the key is edited with raw `git config`); request a new approval.
 
-Native `.git` write permissions still apply. After reversing an opt-out with `scope enable`, start fresh agent sessions to record a baseline. If Stop needs a baseline after mid-session activation, register the known before-change commit.
+Native `.git` write permissions still apply. Reversing an opt-out with `scope enable` takes effect at the next prompt of running sessions.
 
 Literal `cd` and `git -C` targets determine mutation scope, not the starting shell directory. A guarded push must occupy the whole command, optionally after one literal `cd <dir> &&`; Git `-c`, `--config-env`, `--exec-path`, and `--namespace` overrides are unsupported for guarded mutations. The only other permitted push form is the lease-guarded branch delete returned by `approve-delete`, valid once under its approval. Unsupported push syntax remains denied even outside scope: wrappers, substitutions, pipelines, unresolved/non-worktree targets, Git directory overrides, and GIT_* environment overrides. An ordinary literal push in an opted-out worktree bypasses the automatic permit gate. Explicit skill use still requires candidate/destination approval; do not claim permit enforcement or consumption when guards are off. `DEBATE=off`, the debate-home off file, and child-session suppression retain their existing semantics.
 
@@ -48,23 +48,23 @@ node "<cross-debate-dir>/scripts/debate.mjs" code bind-session --run "<run>" --s
 No per-use user approval is needed for this honor-based declaration. Binding is audited, requires the
 same still-active worktree/candidate, and does not transfer ownership. Repeating an identical binding is
 idempotent; a conflicting native binding is rejected while active. Run files, receipts and the original
-review/resume IDs stay unchanged. Stop, reminders, baseline and observe recognize either identity.
+review/resume IDs stay unchanged. Stop, reminders and `defer` recognize either identity.
 Git caller checks use the bound native ID when present. Same raw IDs on different seats remain distinct.
 Native-ID workflows need no binding. OpenCode/Cursor begin output announces this path; if the native ID
 is unknown (Cursor, OpenCode 1.x, or no reminder was sent), the first denied commit supplies it and an exact binding command for the originating host.
 Workflow-token checkpoint deferrals target the bound native session and its current prompt generation,
-retaining the original workflow identity in audit metadata. A terminal finish/waiver advances both owner
-baselines before removing the alias with active state. Never bind an unrelated concurrent session to clear a denial.
+retaining the original workflow identity in audit metadata. A terminal finish or waiver removes the alias
+with the active state. Never bind an unrelated concurrent session to clear a denial.
 
-| Host | Shell Git gate | Stop/plan hooks | Observe passage | Explicit binding |
-|---|---|---|---|---|
-| Claude | Yes | Yes | Yes | Yes |
-| Codex | Yes, trusted hooks | Yes, trusted hooks | Yes | Yes |
-| OpenCode 2.2.1+ | Yes | Yes | Yes | Yes |
-| OpenCode 1.x and older 2.x | Yes | No | CLI only | Yes |
-| Antigravity (`agy`) | Yes, experimental | Yes, experimental | Yes | Yes |
-| Cursor | Yes, experimental | No | CLI only | Yes |
-| Any other agent (seat `other`) | No | No | CLI only | Not needed |
+| Host | Shell Git gate | Stop/plan hooks | Explicit binding |
+|---|---|---|---|
+| Claude | Yes | Yes | Yes |
+| Codex | Yes, trusted hooks | Yes, trusted hooks | Yes |
+| OpenCode 2.2.1+ | Yes | Yes | Yes |
+| OpenCode 1.x and older 2.x | Yes | No | Yes |
+| Antigravity (`agy`) | Yes, experimental | Yes, experimental | Yes |
+| Cursor | Yes, experimental | No | Yes |
+| Any other agent (seat `other`) | No | No | Not needed |
 
 ## Lost originating session
 
@@ -132,26 +132,11 @@ Independent review remains failed; self-review cannot create a passed debate rec
 
 Reports identify actual reviewer CLI/lane per attempt. Requested model and runtime-served model are distinct; unknown served models remain null, not inferred from lane aliases. Same-model coverage is labeled only when runtime metadata identifies both sides; a second process alone is not independent-model evidence.
 
-## Observer acknowledgements
-
-`code observe --cwd <dir> --seat <seat> --session <id> --reason <basis>` declares no outstanding
-implementation changes of this session's own; without a baseline it covers the whole session. Make this
-honor-based declaration from recorded actions, without per-use user approval. Active owners cannot use it.
-It is separate from checkpoint deferrals and permits one Stop only at the same HEAD, branch, fingerprint
-and prompt generation. Deferrals take priority; acknowledgement consumption precedes recursion handling.
-Drift invalidates permanently, a new prompt prunes earlier generations, and reissuance replaces pending
-acknowledgements. Snapshot read errors grant no exception. Session generation is re-read under the ledger
-lock; this is not a transaction across session files or protection against external filesystem races.
-Baselines, runs, receipts and publication approvals remain untouched. Every seat supports the CLI;
-automatic passage applies only to hosts with a Stop gate (Claude, Codex, OpenCode 2.2.1+ and Antigravity). Older hooks ignore this optional ledger field.
-
 ## Dirty artifacts
 
 Keep clean-worktree checks for review, finish, approval, and guarded publication. Inspect exact paths first. For expected generated files, and local-only files the user keeps uncommitted (e.g. `CLAUDE.md`, `AGENTS.md`), propose a narrow project `.gitignore` entry or local `.git/info/exclude`; for Python checks, `PYTHONDONTWRITEBYTECODE=1` can avoid bytecode. Do not globally ignore untracked files, stage junk, delete unknown files, or re-review an unchanged tree merely because a passed receipt coexists with artifacts. Report the receipt and dirty paths; remove only known task-created artifacts when authorized.
 
-Receipts cover the parent repository tree and gitlinks. Candidate review warns about uncommitted edits inside submodules. With a registered baseline, Stop can accept a reviewed parent checkout while a submodule has uncommitted edits. Without a baseline, Stop checks each initialized submodule for uncommitted changes, including untracked files, and requires visible index entries before it accepts a clean checkout.
-
-Untracked-file fingerprints use size and floored mtime as a cheap change detector; same-size edits with unchanged timestamps are outside this drift-guard threat model.
+Receipts cover the parent repository tree and gitlinks. Candidate review warns about uncommitted edits inside submodules.
 
 ## Hooks and verification
 
@@ -169,14 +154,14 @@ guarantees. Prefer separate worktrees when concurrent sessions implement changes
 
 Hooks are best-effort workflow guards, not a security boundary; the shell parser recognizes a limited set of command forms, not arbitrary scripts or aliases. Heredoc bodies (`<<`, `<<-`, including `$(cat <<'EOF' ... EOF)` commit messages) are prose, so apostrophes and the word `push` inside them are harmless; a bare-delimited body still has its `$(...)` and backquote substitutions analyzed, and a body fed to `bash`, `sh`, `zsh`, `dash`, or `ksh` is tokenized as commands, so a push inside either is still gated. Line continuations are joined and leading reserved words (`{`, `!`, `if`, `then`, `do`, …) skipped before the command word is read; a command word or Git subcommand produced by expansion (`$g push`, `git $p`) is denied because it cannot be classified. A heredoc still counts as a substitution for commit forms while a candidate is active.
 
-Owner lifecycle checks precede baseline, receipt and promotion shortcuts. Pending review, dead-worker,
-verdict, next-round and finish states remain with the owner; failed reviews require retry/user-decision
-recovery. Owners cannot reset their baseline. New/open runs retain unchanged-checkout checkpoints.
-Other sessions never receive instructions to reap, verdict, amend or finish the foreign run. Shared dirt
-has unknown authorship: use observe only without own outstanding edits, otherwise a legitimate checkpoint
-or a separate worktree. This remains true after an active owner closes its run.
+The code Stop gate blocks a session, once per prompt, while a candidate it began is unfinished in any worktree of the
+repository. Pending review, dead worker, verdict, next round and finish stay with the owner; a failed review needs a retry
+or the user's decision. A new or open candidate passes while its worktree is clean at its base. Everything else passes:
+uncommitted or committed changes without a candidate, because Git cannot tell which session made them, and candidates of
+other sessions, whose owners finish them. The code reminder asks for a review of your own changes, and the push gate
+requires an approval, which needs a passed or waived review.
 
-The code Stop gate recognizes a promotion turn without a ledger write. A clean HEAD passes when it carries a passed/waived receipt by commit or by tree from the ledger of any worktree of the repository, or when every commit in `<session baseline>..HEAD` that is not on a remote-tracking ref is receipted (by commit or tree) or is a merge commit; published commits never appear in that list, so a pull, fast-forward, squash merge, or checkout of a published branch passes. Merge commits are trusted structurally: manual conflict edits inside one are not reviewed. A rebase that produced new trees still blocks, with a hint to register the promoted HEAD through `baseline --base "<HEAD>" --reason "promotion: ..."`; receipts match by commit or tree and ignore the base. Stop skips promotion checks when the checkout matches its baseline. For a moved HEAD, it checks worktree registrations and reads the ledgers of the current repository. It repeats the check on each Stop until `baseline` records the promotion. Codex skips new or changed hook definitions until trusted; the installer trusts its own through the Codex app-server and `setup doctor` reports their trust, with `/hooks` as the fallback. Headless runs are not proof of interactive TUI behavior.
+Codex skips new or changed hook definitions until trusted; the installer trusts its own through the Codex app-server and `setup doctor` reports their trust, with `/hooks` as the fallback. Headless runs are not proof of interactive TUI behavior.
 
 Codex, OpenCode and Antigravity plan-mode Stop passes when the final message has no `<proposed_plan>`; the hook cannot verify a plan that was not emitted in that form.
 
@@ -260,9 +245,9 @@ The offline suite exercises every host adapter, lifecycle gates, scope transitio
 | OpenCode 1.x and 2.x builds without session hooks | the same plugin on 2.x; `tool.execute.before` on 1.x | manual use only | no | yes |
 | Any other agent that reads `~/.agents/skills` (seat `other`) | none | manual use only | no | no |
 
-`setup hooks --agent <host>` prints the exact entries; `setup doctor` reports which are installed. The OpenCode plugin uses the 2.x plugin API (`shell` tool) unless `opencode --version` reports 1.x, which gets the 1.x API (`bash` tool); doctor warns when the installed plugin's API does not match the installed OpenCode, because OpenCode then never loads the gate. It also warns when the plugin predates the plan and code gates, or when the installed OpenCode is older than 2.2.1. Every hook runs `debate.mjs hook <host> <event>`, exits 0 on internal errors (fail open), and passes unmapped events through. Claude reminds only in plan mode or while it owns an active candidate; Codex, OpenCode and Antigravity receive a plan or code instruction on every prompt. Antigravity reads the shared `~/.agents/skills` directory, so the installer adds its hooks but no skill link.
+`setup hooks --agent <host>` prints the exact entries; `setup doctor` reports which are installed. The OpenCode plugin uses the 2.x plugin API (`shell` tool) unless `opencode --version` reports 1.x, which gets the 1.x API (`bash` tool); doctor warns when the installed plugin's API does not match the installed OpenCode, because OpenCode then never loads the gate. It also warns when the plugin predates the plan and code gates, or when the installed OpenCode is older than 2.2.1. Every hook runs `debate.mjs hook <host> <event>`, exits 0 on internal errors (fail open), and passes unmapped events through. Claude, Codex, OpenCode and Antigravity receive a plan or code reminder on every prompt. Antigravity reads the shared `~/.agents/skills` directory, so the installer adds its hooks but no skill link.
 
-On OpenCode 2.2.1+ and Antigravity, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, to agents with the seat `other`, or in opted-out repositories. There, invoke the plan and code workflows yourself with your seat, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `baseline`, `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
+On OpenCode 2.2.1+ and Antigravity, use the session ID from the reminder in your instructions. No reminder is sent on Cursor, on older OpenCode versions, to agents with the seat `other`, or in opted-out repositories. There, invoke the plan and code workflows yourself with your seat, and use the actual host session ID if available and valid, or choose a unique token for this task, such as `review-20261002-task`. A valid ID has 1–128 characters, starts with a letter or number, and contains only ASCII letters, numbers, `.`, `_`, `:` or `-`. For a manual code token, bind it to the native ID with `code bind-session` as described in [Session identities](#session-identities); the first denied commit reveals an unknown native ID. Reuse the original workflow value for every `--session` in the task's plan and code commands, including `defer` and `resume`; resume requires the original seat and session. Outside automatic scope, Claude and Codex can also choose a token for an explicit review when no native session ID is available.
 
 ### Desktop apps
 

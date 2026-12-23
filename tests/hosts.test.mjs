@@ -52,6 +52,11 @@ function enrolledRepo(name) {
   common.changeRepositoryScope(dir, true, HOME);
   return dir;
 }
+/** The session begins a code review of the repository, as its agent would. */
+function beginReview(cwd, seat, sessionId) {
+  const r = spawnSync(process.execPath, [CLI, 'code', 'begin', '--seat', seat, '--session', sessionId, '--cwd', cwd], { env: { ...process.env, DEBATE_HOME: HOME }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+}
 function binWith(names) {
   const dir = fs.mkdtempSync(path.join(SCRATCH, 'clis-'));
   for (const name of names) { fs.writeFileSync(path.join(dir, name), '#!/bin/sh\nexit 0\n'); fs.chmodSync(path.join(dir, name), 0o755); }
@@ -221,15 +226,16 @@ async function opencode2Sessions(name, sessions) {
   return { prompt, idle, reminder, generation, sent, reads, registered };
 }
 
-test('the OpenCode 2.x plugin reminds at each prompt and blocks unreviewed changes once per user prompt', async () => {
+test('the OpenCode 2.x plugin reminds at each prompt and blocks an unfinished review once per user prompt', async () => {
   const repo = enrolledRepo('oc-idle');
   const oc = await opencode2Sessions('plugin-v2-idle', { ses_idle: { directory: repo } });
   await oc.prompt('ses_idle', 'go');
   assert.match(await oc.reminder('ses_idle'), /debate-code: .*Seat: opencode\. Session ID: ses_idle\. cwd: .*oc-idle/);
-  await oc.idle('ses_idle');
-  assert.equal(oc.sent.length, 0, 'an unchanged checkout goes idle');
-
   fs.writeFileSync(path.join(repo, 'new.txt'), 'x\n');
+  await oc.idle('ses_idle');
+  assert.equal(oc.sent.length, 0, 'a session without a candidate goes idle');
+
+  beginReview(repo, 'opencode', 'ses_idle');
   await oc.idle('ses_idle', 'done', { background: [{ kind: 'subagent', sessionID: 'ses_idle', childSessionID: 'ses_child' }] });
   assert.equal(oc.sent.length, 0, 'a running subagent wakes the session again');
   for (const stopped of [{ finish: 'error' }, { finish: undefined, error: { type: 'aborted', message: 'stopped' } }]) await oc.idle('ses_idle', '', stopped);
@@ -238,7 +244,7 @@ test('the OpenCode 2.x plugin reminds at each prompt and blocks unreviewed chang
   await oc.idle('ses_idle');
   assert.equal(oc.sent.length, 1);
   assert.equal(oc.sent[0].sessionID, 'ses_idle');
-  assert.match(oc.sent[0].text, /debate-code: work changed since the session baseline/);
+  assert.match(oc.sent[0].text, /debate-code: active candidate run .* is awaiting its candidate commit/);
   // whether or not OpenCode passes the gate's message through the prompt hook, it is not a user prompt
   await oc.prompt('ses_idle', oc.sent[0].text);
   await oc.prompt('ses_idle', 'rewritten by another plugin', { metadata: oc.sent[0].metadata });
@@ -273,6 +279,7 @@ test('the OpenCode 2.x plugin gates each session in its own repository and leave
   assert.match(await oc.reminder('ses_clean'), /cwd: .*oc-clean/);
   assert.equal(await oc.reminder('ses_sub'), '');
   fs.writeFileSync(path.join(changed, 'new.txt'), 'x\n');
+  beginReview(changed, 'opencode', 'ses_changed');
   for (const id of ['ses_sub', 'ses_clean', 'ses_changed']) await oc.idle(id);
   assert.deepEqual(oc.sent.map(message => message.sessionID), ['ses_changed']);
   assert.deepEqual(oc.reads, ['ses_clean', 'ses_changed'], 'a subagent is skipped before its context is read');
@@ -351,16 +358,17 @@ test('Antigravity reminds once per user prompt, even an identical one, and not w
   assert.match(reminder, /^debate-plan: .*inside <proposed_plan> tags/);
 });
 
-test('Antigravity passes an unchanged unpublished checkout and blocks a later edit once per turn', () => {
+test('Antigravity passes changes without a candidate and blocks an unfinished review once per turn', () => {
   const repo = enrolledRepo('agy-stop');
   const agy = agySession('agy-stop', repo);
   agy.user('fix it');
-  assert.equal(agy.hook('SessionStart').note, 'baseline recorded');
-  assert.equal(agy.stop().output, null);
+  assert.equal(agy.hook('SessionStart').note, 'session recorded');
   fs.writeFileSync(path.join(repo, 'new.txt'), 'x\n');
+  assert.equal(agy.stop().output, null);
+  beginReview(repo, 'agy', 'agy-stop');
   const blocked = agy.stop();
   assert.equal(blocked.output.decision, 'continue');
-  assert.match(blocked.output.reason, /^debate-code: work changed since the session baseline/);
+  assert.match(blocked.output.reason, /^debate-code: active candidate run .* is awaiting its candidate commit/);
   assert.equal(agy.stop({ continuationActive: true }).output, null);
   assert.equal(agy.stop({ fullyIdle: false }).output.decision, 'continue', 'a dev server left running does not hold the gate back');
   for (const unsettled of [{ terminationReason: 'USER_CANCELED' }, { terminationReason: 'ERROR' }, { error: 'model overloaded' }]) assert.match(agy.stop(unsettled).note, /cancelled, or still has a subagent running/, JSON.stringify(unsettled));

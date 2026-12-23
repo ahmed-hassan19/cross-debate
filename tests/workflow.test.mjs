@@ -434,8 +434,7 @@ test('an unborn Git session reviews its root commit and can approve that commit 
   gitc(repo, 'config', 'user.name', 'Test');
   const sid = 'root-session';
   assert.equal(hook('codex', 'SessionStart', hookPayload(sid, repo)).output, null);
-  const base = common.loadLedger(HOME, common.repoIdentity(repo).repoKey).baselines[common.sessionKey('codex', sid)].headSha;
-  assert.equal(base, common.emptyTreeSha(repo));
+  const base = common.emptyTreeSha(repo);
   const first = cli('code', ['begin', '--seat', 'codex', '--session', sid, '--cwd', repo]).json;
   assert.equal(first.ok, true, JSON.stringify(first));
   assert.equal(cli('code', ['waive', '--run', first.runId, '--reason', 'user approved: abandon before first commit']).json.outcome, 'abandoned');
@@ -495,7 +494,7 @@ process.exit(r.status ?? 1);
   assert.equal(fs.readFileSync(configPath, 'utf8'), before);
 });
 
-test('scope status is read-only, ignores global/system/includes, accepts Git booleans and symlinks, and mid-session activation has no invented baseline', () => {
+test('scope status is read-only, ignores global/system/includes, accepts Git booleans and symlinks, and takes effect in a running session', () => {
   const repo = makeRepo(undefined, { enrolled: false });
   const isolated = path.join(SCRATCH, 'status-only-home');
   const configPath = path.join(repo, '.git', 'config');
@@ -523,10 +522,10 @@ test('scope status is read-only, ignores global/system/includes, accepts Git boo
   assert.equal(common.repositoryScope(symlink).enabled, false);
   const sid = 'mid-session-scope';
   hook('codex', 'SessionStart', hookPayload(sid, repo));
+  const prompted = () => hook('codex', 'UserPromptSubmit', hookPayload(sid, repo, { prompt: 'continue' })).output;
+  assert.equal(prompted(), null);
   common.changeRepositoryScope(repo, true, HOME);
-  hook('codex', 'UserPromptSubmit', hookPayload(sid, repo, { prompt: 'continue' }));
-  assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).baselines[common.sessionKey('codex', sid)], undefined);
-  assert.equal(hook('codex', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
+  assert.match(prompted().hookSpecificOutput.additionalContext, /debate-code:/);
   const nonrepo = hookPayload('nonrepo-metadata', SCRATCH, { permission_mode: 'plan' });
   for (const seat of ['claude', 'codex']) {
     assert.equal(hook(seat, 'SessionStart', nonrepo).output, null);
@@ -1449,22 +1448,19 @@ test('hooks bypass: child, subagent, DEBATE=off, off file, invalid session', () 
   fs.unlinkSync(path.join(HOME, 'off'));
 });
 
-test('Claude UserPromptSubmit reminders: plan mode, owned active candidate, unrelated prompt; Codex always injects', () => {
+test('every prompt gets the plan or the code reminder on both seats, and only the owner is told about its candidate', () => {
   const repo = makeRepo();
   const sid = 'sess-prompt-1';
-  const r1 = hook('claude', 'UserPromptSubmit', hookPayload(sid, repo, { permission_mode: 'plan', prompt: 'x' }));
-  assert.match(r1.output.hookSpecificOutput.additionalContext, /debate-plan:/);
-  assert.match(r1.output.hookSpecificOutput.additionalContext, new RegExp(sid));
-  assert.equal(hook('claude', 'UserPromptSubmit', hookPayload(sid, repo, { permission_mode: 'default', prompt: 'x' })).output, null);
+  const remind = (seat, session, mode) => hook(seat, 'UserPromptSubmit', hookPayload(session, repo, { permission_mode: mode, prompt: 'x' })).output.hookSpecificOutput.additionalContext;
+  for (const seat of ['claude', 'codex']) {
+    assert.match(remind(seat, sid, 'plan'), new RegExp(`^debate-plan:.*${sid}`));
+    assert.match(remind(seat, sid, 'default'), new RegExp(`^debate-code: before reporting implementation complete.*${sid}`));
+  }
   const begun = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]);
   assert.equal(begun.json.ok, true, begun.stdout);
-  const r3 = hook('claude', 'UserPromptSubmit', hookPayload(sid, repo, { permission_mode: 'default', prompt: 'x' }));
-  assert.match(r3.output.hookSpecificOutput.additionalContext, /debate-code:/);
-  assert.match(r3.output.hookSpecificOutput.additionalContext, new RegExp(begun.json.runId));
-  assert.equal(hook('claude', 'UserPromptSubmit', hookPayload('sess-prompt-other', repo, { permission_mode: 'default', prompt: 'x' })).output, null);
-  assert.match(hook('codex', 'UserPromptSubmit', hookPayload('sess-prompt-c', repo, { permission_mode: 'default', prompt: 'x' })).output.hookSpecificOutput.additionalContext, /debate-code:/);
-  assert.match(hook('codex', 'UserPromptSubmit', hookPayload('sess-prompt-c', repo, { permission_mode: 'plan', prompt: 'x' })).output.hookSpecificOutput.additionalContext, /debate-plan:/);
-  assert.equal(common.loadSession(HOME, 'codex', 'sess-prompt-c').generation, 2);
+  assert.match(remind('claude', sid, 'default'), new RegExp(`owns active candidate run ${begun.json.runId}`));
+  for (const [seat, session] of [['claude', 'sess-prompt-other'], ['codex', sid]]) assert.doesNotMatch(remind(seat, session, 'default'), new RegExp(begun.json.runId));
+  assert.equal(common.loadSession(HOME, 'codex', sid).generation, 3);
 });
 
 test('ExitPlanMode gate: deny without run, pass after finish, deny after a new prompt with re-stamp hint, pass after re-stamp, deny on change, third denial stays denied', () => {
@@ -1547,7 +1543,7 @@ test('Codex Stop plan gate: no proposed_plan passes, missing block blocks once, 
   assert.match(hook('codex', 'Stop', { ...base, last_assistant_message: message.replace('Step 1', 'Step X') }).output.reason, /differs/);
   // Claude plan-mode Stop is not a gate; non-plan Stop routes to code
   assert.match(hook('claude', 'Stop', hookPayload(sid, repo, { permission_mode: 'plan' })).note, /ExitPlanMode/);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo, { permission_mode: 'default' })).output.decision, 'block');
+  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo, { permission_mode: 'default' })).note, 'no unfinished review of this session');
 });
 
 test('OpenCode idle plan gate: a finished tagged plan passes, and a changed one blocks', () => {
@@ -1571,159 +1567,33 @@ test('OpenCode idle plan gate: a finished tagged plan passes, and a changed one 
 
 // ---------- hooks: code side ----------
 
-test('code Stop: no baseline blocks (dirty and clean) without registering; explicit baseline audited; dirty-at-start passes until an edit', () => {
+test('code Stop passes changes that no candidate of this session covers', () => {
   const repo = makeRepo();
-  const sid = 'sess-stop-1';
-  const p = hookPayload(sid, repo);
-  let r = hook('claude', 'Stop', p);
-  assert.equal(r.output.decision, 'block');
-  assert.match(r.output.reason, /no session baseline/);
-  const baselineOf = () => { const l = common.loadLedger(HOME, common.repoIdentity(repo).repoKey); return l ? l.baselines[common.sessionKey('claude', sid)] : undefined; };
-  assert.equal(baselineOf(), undefined);
-  fs.writeFileSync(path.join(repo, 'dirty.txt'), 'x');
-  r = hook('claude', 'Stop', p);
-  assert.match(r.output.reason, /no session baseline/);
-  assert.equal(baselineOf(), undefined);
-  // explicit baseline at HEAD while the worktree is dirty: audited, and nothing changes afterwards → pass
-  const head = gitc(repo, 'rev-parse', 'HEAD');
-  const bl = cli('code', ['baseline', '--seat', 'claude', '--session', sid, '--cwd', repo, '--base', head, '--reason', 'dirty.txt predates this session']);
-  assert.equal(bl.json.ok, true, bl.stdout);
-  assert.ok(common.readStats(HOME).some(row => row.recordType === 'audit' && row.type === 'baseline_registered' && row.eventId === bl.json.baseline.eventId));
-  assert.equal(hook('claude', 'Stop', p).output, null);
-  const before = fs.statSync(path.join(repo, 'dirty.txt'));
-  fs.writeFileSync(path.join(repo, 'dirty.txt'), 'changed');
-  assert.match(hook('claude', 'Stop', p).output.reason, /work changed since the session baseline/);
-  // an untracked file counts by size and mtime, so a true revert restores both
-  fs.writeFileSync(path.join(repo, 'dirty.txt'), 'x');
-  fs.utimesSync(path.join(repo, 'dirty.txt'), before.atimeMs / 1000, before.mtimeMs / 1000);
-  assert.equal(hook('claude', 'Stop', p).output, null);
-  // SessionStart records a baseline once for a fresh session even when the tree is dirty
-  const sid2 = 'sess-stop-2';
-  hook('claude', 'SessionStart', hookPayload(sid2, repo, { source: 'startup' }));
-  assert.equal(hook('claude', 'Stop', hookPayload(sid2, repo)).output, null);
-  fs.writeFileSync(path.join(repo, 'app.py'), 'edited\n');
-  assert.equal(hook('claude', 'Stop', hookPayload(sid2, repo)).output.decision, 'block');
-  gitc(repo, 'checkout', '--', 'app.py');
-  assert.equal(hook('claude', 'Stop', hookPayload(sid2, repo)).output, null);
-  hook('claude', 'SessionStart', hookPayload(sid2, repo, { source: 'resume' }));
-  assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).baselines[common.sessionKey('claude', sid2)].source, 'session_start');
-  // outside a repository the Stop passes
-  assert.equal(hook('claude', 'Stop', hookPayload(sid2, SCRATCH)).output, null);
-});
-
-for (const seat of ['claude', 'codex']) {
-  test(`${seat} Stop without a baseline rechecks a clean published checkout on every prompt`, () => {
-    const repo = makeRepo(), sid = 'checkout-reader';
-    const payload = hookPayload(sid, repo);
-    const stop = () => hook(seat, 'Stop', payload);
-    const base = common.headSha(repo);
-    fs.writeFileSync(path.join(repo, 'later.txt'), 'later');
-    const tip = commitAll(repo, 'later');
-    gitc(repo, 'update-ref', 'refs/remotes/origin/topic', tip);
-    gitc(repo, 'checkout', '-q', '--detach', base);
-
-    for (let prompt = 0; prompt < 2; prompt++) {
-      hook(seat, 'UserPromptSubmit', payload);
-      assert.equal(stop().output, null);
-    }
-    const ledger = common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
-    assert.deepEqual(ledger.baselines, {});
-    assert.equal(ledger.receipts.length, 0);
-    fs.writeFileSync(path.join(repo, 'new.txt'), 'my change');
-    assert.equal(stop().output.decision, 'block');
-    gitc(repo, 'add', 'new.txt');
-    assert.equal(stop().output.decision, 'block');
-    gitc(repo, 'commit', '-q', '-m', 'local change');
-    assert.match(stop().output.reason, /no session baseline/);
-  });
-
-  test(`${seat} Stop without a baseline honors terminal receipts across worktrees and keeps the owner's review pending`, () => {
-    const repo = makeRepo(), sid = 'checkout-owner';
-    const linked = path.join(SCRATCH, `receipts-${seat}`);
-    gitc(repo, 'worktree', 'add', '-q', '--detach', linked);
-    const head = common.headSha(repo), tree = common.treeOf(repo, head);
-    const stop = session => hook(seat, 'Stop', hookPayload(session, repo));
-    const receipt = data => common.updateLedger(HOME, common.repoIdentity(linked), l => {
-      l.receipts = [data];
-      return l;
-    });
-    receipt({ outcome: 'changed_after_review', commitSha: head, treeId: tree });
-    assert.equal(stop(sid).output.decision, 'block');
-    receipt({ outcome: 'passed', commitSha: head });
-    assert.equal(stop(sid).output, null);
-    gitc(repo, 'commit', '-q', '--allow-empty', '-m', 'same tree under a new commit');
-    assert.equal(stop(sid).output.decision, 'block');
-    receipt({ outcome: 'waived', commitSha: head, treeId: tree });
-    assert.equal(stop(sid).output, null);
-    fs.appendFileSync(path.join(repo, 'app.py'), '# local edit\n');
-    assert.equal(stop(sid).output.decision, 'block');
-    gitc(repo, 'restore', 'app.py');
-
-    const runId = cli('code', ['begin', '--seat', seat, '--session', sid, '--cwd', repo]).json.runId;
-    gitc(repo, 'update-ref', 'refs/remotes/origin/main', common.headSha(repo));
-    assert.match(stop(sid).output.reason, /awaiting its candidate commit/);
-    common.updateRun(HOME, runId, r => { r.status = 'awaiting_verdict'; return r; });
-    assert.equal(stop(sid).note, 'blocked: verdict required');
-    assert.equal(stop('another-reader').output, null);
-    assert.equal(common.loadRun(HOME, runId).status, 'awaiting_verdict');
-  });
-}
-
-test('Stop without a baseline blocks when index flags hide tracked edits on a published HEAD', () => {
-  const repo = makeRepo();
-  gitc(repo, 'update-ref', 'refs/remotes/origin/main', common.headSha(repo));
-  const stop = () => hook('codex', 'Stop', hookPayload('index-reader', repo));
-  for (const flag of ['assume-unchanged', 'skip-worktree']) {
-    gitc(repo, 'update-index', `--${flag}`, 'app.py');
-    fs.appendFileSync(path.join(repo, 'app.py'), '# local edit\n');
-    assert.equal(gitc(repo, 'status', '--porcelain'), '');
-    assert.equal(stop().output?.decision, 'block');
-    gitc(repo, 'update-index', `--no-${flag}`, 'app.py');
-    gitc(repo, 'restore', 'app.py');
+  const pass = (session, cwd = repo) => { const r = hook('claude', 'Stop', hookPayload(session, cwd)); assert.equal(r.output, null, r.note); return r.note; };
+  hook('claude', 'SessionStart', hookPayload('reader', repo));
+  assert.equal(pass('reader'), 'no unfinished review of this session');
+  fs.writeFileSync(path.join(repo, 'untracked.txt'), 'x');
+  fs.appendFileSync(path.join(repo, 'app.py'), '# edit\n');
+  pass('reader');
+  commitAll(repo, 'feat: not reviewed');
+  pass('reader');
+  // another session's unfinished review is not this session's business, in the same seat or another
+  const { runId } = cli('code', ['begin', '--seat', 'claude', '--session', 'owner', '--cwd', repo]).json;
+  fs.writeFileSync(path.join(repo, 'owned.txt'), 'x');
+  for (const status of ['running', 'awaiting_verdict', 'continue', 'stopped']) {
+    common.updateRun(HOME, runId, r => { r.status = status; return r; });
+    pass('reader');
+    assert.equal(hook('codex', 'Stop', hookPayload('owner', repo)).output, null);
+    assert.equal(hook('claude', 'Stop', hookPayload('owner', repo)).output.decision, 'block', status);
   }
-  assert.equal(stop().output, null);
-});
-
-test('Stop without a baseline blocks a published checkout with uncommitted submodule edits', () => {
-  const repo = makeRepo(), sub = makeRepo();
-  gitc(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'lib');
-  const tip = commitAll(repo, 'add library');
-  gitc(repo, 'update-ref', 'refs/remotes/origin/main', tip);
-  const stop = () => hook('claude', 'Stop', hookPayload('submodule-reader', repo));
-  assert.equal(stop().output, null);
-  fs.appendFileSync(path.join(repo, 'lib', 'app.py'), '# local edit\n');
-  assert.equal(stop().output.decision, 'block');
-  const lib = path.join(repo, 'lib');
-  gitc(lib, 'update-index', '--assume-unchanged', 'app.py');
-  assert.equal(gitc(repo, 'status', '--porcelain', '--ignore-submodules=none'), '');
-  assert.equal(stop().output?.decision, 'block');
-  gitc(lib, 'update-index', '--no-assume-unchanged', 'app.py');
-  gitc(lib, 'restore', 'app.py');
-  gitc(lib, 'config', 'status.showUntrackedFiles', 'no');
-  fs.writeFileSync(path.join(lib, 'local.txt'), 'untracked');
-  assert.equal(gitc(repo, 'status', '--porcelain', '--ignore-submodules=none'), '');
-  assert.equal(stop().output?.decision, 'block');
-});
-
-test('Stop without a baseline ignores receipts in a replacement clone at a linked worktree path', () => {
-  const repo = makeRepo();
-  const linked = path.join(SCRATCH, 'stale-linked');
-  gitc(repo, 'worktree', 'add', '-q', '--detach', linked);
-  fs.renameSync(linked, linked + '-moved');
-  gitc(SCRATCH, 'clone', '-q', repo, linked);
-  common.updateLedger(HOME, common.repoIdentity(linked), l => {
-    l.receipts.push({ outcome: 'passed', commitSha: common.headSha(repo) });
-    return l;
-  });
-  assert.equal(hook('codex', 'Stop', hookPayload('stale-reader', repo)).output?.decision, 'block');
+  assert.equal(pass('reader', SCRATCH), 'outside automatic scope');
 });
 
 for (const seat of ['claude', 'codex']) {
-  test(`${seat} Stop without a baseline finds its candidate and native alias across linked worktrees and on an unborn branch`, () => {
+  test(`${seat} Stop finds its candidate and native alias across linked worktrees and on an unborn branch`, () => {
     const repo = makeRepo(), linked = path.join(SCRATCH, `owner-linked-${seat}`);
     const sid = 'owning-session', native = 'native-session';
     gitc(repo, 'worktree', 'add', '-q', '--detach', linked);
-    gitc(repo, 'update-ref', 'refs/remotes/origin/main', common.headSha(repo));
     const { runId } = cli('code', ['begin', '--seat', seat, '--session', sid, '--cwd', linked]).json;
     assert.equal(cli('code', ['bind-session', '--run', runId, '--seat', seat, '--session', sid, '--hook-session', native, '--reason', 'same originating session']).status, 0);
     common.updateRun(HOME, runId, r => { r.status = 'awaiting_verdict'; return r; });
@@ -1735,72 +1605,16 @@ for (const seat of ['claude', 'codex']) {
       assert.ok(result.output.reason.includes(linked));
     }
     assert.equal(stop('another-reader', repo).output, null);
+    const defer = cwd => cli('code', ['defer', '--seat', seat, '--session', native, '--cwd', cwd, '--reason', 'question checkpoint']);
+    const elsewhere = defer(repo);
+    assert.equal(elsewhere.status, 2);
+    assert.match(elsewhere.stdout + elsewhere.stderr, /pass the worktree that Stop named as --cwd/);
+    assert.equal(defer(linked).status, 0);
+    assert.equal(stop(native, repo).note, 'deferral consumed');
     gitc(linked, 'switch', '--orphan', 'empty');
     assert.equal(stop(native, linked).note, 'blocked: verdict required');
   });
 }
-
-test('Stop without a baseline accepts clean gitlinks without .gitmodules and rejects incomplete status', t => {
-  const repo = makeRepo(), sub = makeRepo(), lib = path.join(repo, 'lib');
-  gitc(repo, 'update-index', '--add', '--cacheinfo', `160000,${common.headSha(sub)},lib`);
-  gitc(repo, 'commit', '-q', '-m', 'include gitlink');
-  gitc(repo, 'update-ref', 'refs/remotes/origin/main', common.headSha(repo));
-  fs.mkdirSync(lib);
-  const stop = () => hook('codex', 'Stop', hookPayload('gitlink-reader', repo));
-  assert.equal(stop().output, null, 'unpopulated gitlink');
-  gitc(SCRATCH, 'clone', '-q', sub, lib);
-  assert.equal(stop().output, null, 'populated gitlink');
-  fs.appendFileSync(path.join(lib, 'app.py'), 'local edit');
-  assert.equal(stop().output?.decision, 'block');
-  gitc(lib, 'restore', 'app.py');
-  if (process.getuid?.() === 0) { t.diagnostic('chmod cannot restrict root'); return; }
-  for (const dir of [repo, lib]) {
-    const locked = path.join(dir, 'locked');
-    fs.mkdirSync(locked);
-    fs.writeFileSync(path.join(locked, 'local.txt'), 'unsaved work');
-    fs.chmodSync(locked, 0);
-    try {
-      const status = sh(dir, 'git', ['status', '--porcelain', '--untracked-files=all']);
-      assert.equal(status.stdout, '');
-      assert.ok(status.stderr.includes('locked'));
-      assert.equal(stop().output?.decision, 'block');
-    } finally {
-      fs.chmodSync(locked, 0o700);
-      fs.rmSync(locked, { recursive: true });
-    }
-  }
-});
-
-test('Stop without a baseline rechecks HEAD and edits after looking up a remote ref and skips receipts for dirty checkouts', () => {
-  const repo = makeRepo(), head = common.headSha(repo);
-  gitc(repo, 'update-ref', 'refs/remotes/origin/main', head);
-  gitc(repo, 'commit', '-q', '--allow-empty', '-m', 'unpublished');
-  const nextHead = common.headSha(repo);
-  gitc(repo, 'checkout', '-q', '--detach', head);
-  const shim = path.join(SCRATCH, 'stop-git');
-  fs.mkdirSync(shim);
-  const log = path.join(shim, 'worktree-list');
-  fs.writeFileSync(path.join(shim, 'git'), `#!/bin/sh
-if [ "$1 $2" = 'branch -r' ]; then
-  case "$TEST_MUTATION" in
-    head) "$TEST_GIT" update-ref HEAD "$TEST_HEAD" || exit 1 ;;
-    edit) touch changed.txt ;;
-  esac
-fi
-if [ "$1 $2" = 'worktree list' ]; then touch "$TEST_LIST_LOG"; fi
-exec "$TEST_GIT" "$@"
-`, { mode: 0o700 });
-  const stop = mutation => cli('hook', ['codex', 'Stop'], {
-    input: JSON.stringify(hookPayload('drift-reader', repo)),
-    env: { PATH: `${shim}:${process.env.PATH}`, TEST_GIT: fs.realpathSync(path.join(BIN, 'git')), TEST_HEAD: nextHead, TEST_LIST_LOG: log, TEST_MUTATION: mutation },
-  });
-  assert.equal(stop('head').json?.decision, 'block');
-  gitc(repo, 'checkout', '-q', '--detach', head);
-  assert.equal(stop('edit').json?.decision, 'block');
-  fs.rmSync(log, { force: true });
-  assert.equal(stop('').json?.decision, 'block');
-  assert.equal(fs.existsSync(log), false);
-});
 
 test('code Stop reports an active review instead of suggesting a duplicate candidate or deferral', () => {
   const repo = makeRepo();
@@ -1941,10 +1755,9 @@ test('claude Stop pauses for a matching running background review task while kee
   assert.equal(res.note, 'blocked: finish required');
 });
 
-test('owned review obligations beat missing or forged baselines, receipts and promotions', () => {
+test('an unfinished review blocks its owner in every state, also when HEAD already has a receipt', () => {
   for (const status of ['running', 'awaiting_verdict', 'continue', 'stopped', 'review_failed', 'finished']) {
     const repo = makeRepo(), sid = 'owner-order';
-    const identity = common.repoIdentity(repo);
     const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
     fs.writeFileSync(path.join(repo, 'owner.txt'), 'candidate');
     commitAll(repo, 'candidate');
@@ -1956,40 +1769,53 @@ test('owned review obligations beat missing or forged baselines, receipts and pr
       if (status !== 'running') r.rounds[0].attempts[0].status = status === 'review_failed' ? 'failed' : 'completed';
       return r;
     });
-    const stop = () => hook('claude', 'Stop', hookPayload(sid, repo));
-    for (const forged of [false, true]) {
-      if (forged) common.updateLedger(HOME, identity, l => {
-        l.baselines[common.sessionKey('claude', sid)] = { headSha: common.headSha(repo), startFingerprint: common.startFingerprint(repo) };
-        l.receipts.push({ commitSha: common.headSha(repo), outcome: 'passed' });
-        return l;
-      });
-      const result = stop();
-      assert.equal(result.output.decision, 'block');
-      assert.doesNotMatch(result.output.reason, /baseline|promotion:|code begin|git add -A/);
-      assert.match(result.output.reason, new RegExp(runId));
-      if (status === 'review_failed') assert.match(result.output.reason, /--retry/);
-    }
-    const baseline = cli('code', ['baseline', '--seat', 'claude', '--session', sid, '--cwd', repo, '--base', common.headSha(repo), '--reason', 'reset']);
-    assert.equal(baseline.status, 2);
-    assert.match(baseline.stdout + baseline.stderr, /active candidate/);
+    common.updateLedger(HOME, common.repoIdentity(repo), l => { l.receipts.push({ commitSha: common.headSha(repo), outcome: 'passed' }); return l; });
+    const { output } = hook('claude', 'Stop', hookPayload(sid, repo));
+    assert.equal(output.decision, 'block');
+    assert.doesNotMatch(output.reason, /code begin|git add -A/);
+    assert.match(output.reason, new RegExp(runId));
+    assert.ok(output.reason.includes(`Worktree: ${repo}.`));
+    if (status === 'review_failed') assert.match(output.reason, /--retry/);
   }
 });
 
-test('owners without SessionStart and new owners after commit get their existing next action', () => {
-  for (const baseline of [false, true]) {
-    const repo = makeRepo(), sid = 'owner-new';
-    if (baseline) hook('claude', 'SessionStart', hookPayload(sid, repo));
+test('a candidate without changes does not block; its edits and its commit do, also as the first commit of a repository', () => {
+  const unborn = path.join(SCRATCH, 'unborn-stop');
+  fs.mkdirSync(unborn);
+  gitc(unborn, 'init', '-q', '-b', 'main');
+  gitc(unborn, 'config', 'user.email', 'test@example.com');
+  gitc(unborn, 'config', 'user.name', 'Test');
+  for (const repo of [makeRepo(), fs.realpathSync(unborn)]) {
+    const sid = 'owner-new';
     const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
     const stop = () => hook('claude', 'Stop', hookPayload(sid, repo));
-    if (baseline) assert.equal(stop().output, null); // existing unchanged-checkout checkpoint
-    else assert.match(stop().output.reason, /awaiting its candidate commit/);
+    assert.equal(stop().note, 'candidate has no changes yet');
+    assert.equal(stop().output, null);
     fs.writeFileSync(path.join(repo, 'owner.txt'), 'candidate');
     assert.match(stop().output.reason, /awaiting its candidate commit/);
     commitAll(repo, 'candidate');
-    const reason = stop().output.reason;
-    assert.match(reason, new RegExp(`review --run ${runId}`));
-    assert.doesNotMatch(reason, /baseline|promotion:|begin/);
+    assert.match(stop().output.reason, new RegExp(`needs review.*review --run ${runId}`));
   }
+});
+
+test('a leftover entry of a deleted nested worktree does not make Stop check the same candidate twice', () => {
+  const repo = makeRepo(), sid = 'owner-nested', nested = path.join(repo, 'nested');
+  gitc(repo, 'worktree', 'add', '-q', '--detach', nested);
+  fs.rmSync(path.join(nested, '.git'));
+  cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]);
+  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
+  assert.equal(cli('code', ['defer', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'question checkpoint']).status, 0);
+  const deferred = hook('claude', 'Stop', hookPayload(sid, repo));
+  assert.deepEqual([deferred.note, deferred.output], ['deferral consumed', null]);
+});
+
+test('Stop finds a candidate in a submodule, which Git does not list under its own path', () => {
+  const repo = makeRepo(), sid = 'owner-submodule';
+  gitc(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', makeRepo(), 'lib');
+  const lib = path.join(repo, 'lib');
+  assert.equal(cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', lib]).json.ok, true);
+  fs.appendFileSync(path.join(lib, 'app.py'), '# edit\n');
+  assert.equal(hook('claude', 'Stop', hookPayload(sid, lib)).output?.decision, 'block');
 });
 
 test('failed owners get retry or user-decision recovery, never a successful-finish instruction', () => {
@@ -2005,35 +1831,9 @@ test('failed owners get retry or user-decision recovery, never a successful-fini
   const r = hook('claude', 'Stop', hookPayload(sid, repo));
   assert.equal(r.note, 'blocked: reviewer recovery required');
   assert.match(r.output.reason, /user decision/);
-  assert.doesNotMatch(r.output.reason, /Run finish|--retry|baseline|begin/);
+  assert.doesNotMatch(r.output.reason, /Run finish|--retry|begin/);
   common.updateRun(HOME, runId, r => { r.status = 'running'; r.rounds[0].attempts[0].status = 'running'; r.rounds[0].attempts[0].pid = 99999999; return r; });
   assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).note, 'blocked: review worker needs reaping');
-});
-
-test('foreign lifecycle details stay advisory across missing baseline, dirty receipt and fallback blocks', () => {
-  for (const status of ['running', 'awaiting_verdict', 'continue', 'stopped']) {
-    const repo = makeRepo(), sid = 'foreign-reader';
-    const identity = common.repoIdentity(repo);
-    const runId = cli('code', ['begin', '--seat', 'claude', '--session', 'foreign-owner', '--cwd', repo]).json.runId;
-    common.updateRun(HOME, runId, r => { r.status = status; return r; });
-    fs.writeFileSync(path.join(repo, 'foreign.txt'), 'foreign');
-    const stop = () => hook('claude', 'Stop', hookPayload(sid, repo));
-    for (const kind of ['missing', 'fallback', 'receipted', 'closed']) {
-      if (kind === 'fallback') {
-        hook('claude', 'SessionStart', hookPayload(sid, repo));
-        fs.appendFileSync(path.join(repo, 'foreign.txt'), 'changed');
-      }
-      if (kind === 'receipted') common.updateLedger(HOME, identity, l => { l.receipts.push({ commitSha: common.headSha(repo), outcome: 'passed' }); return l; });
-      if (kind === 'closed') common.updateLedger(HOME, identity, l => { l.active = null; return l; });
-      const reason = stop().output.reason;
-      assert.match(reason, /Edit authorship is unknown/);
-      assert.match(reason, /observe --seat claude/);
-      if (kind !== 'closed') {
-        assert.match(reason, /foreign-owner/);
-        assert.doesNotMatch(reason, /wait --run|verdict before|finish --run|Amend|begin|git add -A|baseline --seat/);
-      }
-    }
-  }
 });
 
 test('explicit native binding on every seat preserves workflow IDs, audits once and closes with the candidate', () => {
@@ -2065,12 +1865,10 @@ test('explicit native binding on every seat preserves workflow IDs, audits once 
   }
 });
 
-test('bound original and native owners share Stop, reminder, baseline and observer restrictions', () => {
+test('bound original and native owners share the Stop gate and the reminder', () => {
   for (const seat of ['claude', 'codex']) {
     const repo = makeRepo(), sid = 'workflow-token', native = 'native-owner';
     const runId = cli('code', ['begin', '--seat', seat, '--session', sid, '--cwd', repo]).json.runId;
-    // A pending observer declaration cannot survive becoming a bound owner.
-    assert.equal(cli('code', ['observe', '--seat', seat, '--session', native, '--cwd', repo, '--reason', 'inspection before binding']).status, 0);
     const binding = cli('code', ['bind-session', '--run', runId, '--seat', seat, '--session', sid, '--hook-session', native, '--reason', 'same originating session']);
     assert.equal(binding.status, 0);
     const before = common.loadRun(HOME, runId);
@@ -2082,12 +1880,7 @@ test('bound original and native owners share Stop, reminder, baseline and observ
       assert.match(stop.output.reason, /this session/);
       const reminder = hook(seat, 'UserPromptSubmit', p).output.hookSpecificOutput.additionalContext;
       assert.match(reminder, new RegExp(`owns active candidate run ${runId}`));
-      assert.equal(cli('code', ['baseline', '--seat', seat, '--session', owner, '--cwd', repo, '--base', common.headSha(repo), '--reason', 'reset']).status, 2);
-      assert.equal(cli('code', ['observe', '--seat', seat, '--session', owner, '--cwd', repo, '--reason', 'cannot be observer']).status, 2);
     }
-    const l = common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
-    assert.ok(l.audit.some(e => e.type === 'observer_acknowledgement_invalidated'));
-    assert.ok(!l.audit.some(e => e.type === 'observer_acknowledgement_consumed'));
     assert.equal(common.loadRun(HOME, runId).sessionId, before.sessionId);
   }
 });
@@ -2108,9 +1901,7 @@ test('existing token runs begun outside scope can bind after enabling scope and 
     fs.writeFileSync(verdict, JSON.stringify({ review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], checks: [] }));
     assert.equal(cli('code', ['verdict', '--run', runId, '--round', '1', '--verdicts', verdict]).status, 0);
     assert.equal(cli('code', ['finish', '--run', runId]).json.outcome, 'passed');
-    const ledger = common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
-    assert.equal(ledger.baselines[common.sessionKey(seat, native)].headSha, common.headSha(repo));
-    assert.equal(ledger.active, null);
+    assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).active, null);
     assert.equal(hook(seat, 'Stop', hookPayload(native, repo)).output, null);
   }
 });
@@ -2137,14 +1928,19 @@ test('bound workflow-token deferrals use the native prompt generation and expire
   }
 });
 
-test('deferral sequence: block, defer, stop_hook_active consumes, next prompt, unreviewed Stop blocks again', () => {
+test('deferral sequence: refused without an unfinished review, then block, defer, stop_hook_active consumes, next prompt blocks again', () => {
   const repo = makeRepo();
   const sid = 'sess-defer';
   hook('claude', 'SessionStart', hookPayload(sid, repo));
   hook('claude', 'UserPromptSubmit', hookPayload(sid, repo, { prompt: 'do it' }));
   fs.writeFileSync(path.join(repo, 'new.txt'), 'work');
+  const defer = () => cli('code', ['defer', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'need an answer']);
+  const refused = defer();
+  assert.equal(refused.status, 2);
+  assert.match(refused.stdout + refused.stderr, /no unfinished review in /);
+  cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]);
   assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
-  const d = cli('code', ['defer', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'need an answer']);
+  const d = defer();
   assert.equal(d.json.ok, true, d.stdout);
   const consumed = hook('claude', 'Stop', hookPayload(sid, repo, { stop_hook_active: true }));
   assert.equal(consumed.output, null);
@@ -2153,138 +1949,9 @@ test('deferral sequence: block, defer, stop_hook_active consumes, next prompt, u
   hook('claude', 'UserPromptSubmit', hookPayload(sid, repo, { prompt: 'answer' }));
   assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
   // a stale deferral from an older generation is never consumed
-  cli('code', ['defer', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'again']);
+  assert.equal(defer().json.ok, true);
   hook('claude', 'UserPromptSubmit', hookPayload(sid, repo, { prompt: 'next' }));
   assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
-});
-
-test('observer acknowledgements pass once without changing review, baseline or publication state', () => {
-  for (const status of ['running', 'awaiting_verdict', 'continue', 'stopped', null]) {
-    const repo = makeRepo();
-    const owner = 'observe-owner', sid = 'observe-reader';
-    hook('claude', 'SessionStart', hookPayload(sid, repo));
-    let runId;
-    if (status) {
-      runId = cli('code', ['begin', '--seat', 'claude', '--session', owner, '--cwd', repo]).json.runId;
-      common.updateRun(HOME, runId, r => { r.status = status; return r; });
-    }
-    fs.writeFileSync(path.join(repo, 'foreign.txt'), 'foreign work');
-    const identity = common.repoIdentity(repo);
-    const ledger = () => common.loadLedger(HOME, identity.repoKey);
-    common.updateLedger(HOME, identity, l => { l.receipts.push({ commitSha: common.headSha(repo), outcome: 'passed' }); l.approvals.push({ approvalId: 'untouched' }); return l; });
-    const before = ledger(), runBefore = runId && common.loadRun(HOME, runId);
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
-    const result = cli('code', ['observe', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'inspection only; no own unfinished edits']);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo, { stop_hook_active: true })).note, 'observer acknowledgement consumed');
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo, { stop_hook_active: true })).note, 'stop_hook_active: already blocked this turn');
-    for (const field of ['baselines', 'active', 'receipts', 'approvals', 'deferrals']) assert.deepEqual(ledger()[field], before[field]);
-    if (runId) assert.deepEqual(common.loadRun(HOME, runId), runBefore);
-    assert.equal(ledger().observerAcknowledgements[0].consumed, true);
-    assert.ok(ledger().audit.some(e => e.type === 'observer_acknowledgement_consumed'));
-    assert.ok(common.readStats(HOME).some(e => e.type === 'observer_acknowledgement_consumed' && e.repoKey === identity.repoKey));
-  }
-});
-
-test('observe supports every seat and missing baselines; validates declarations and rejects active owners', () => {
-  const repo = makeRepo(), sid = 'observe-same-id';
-  const identity = common.repoIdentity(repo);
-  const observe = (seat, extra = []) => cli('code', ['observe', '--seat', seat, '--session', sid, '--cwd', repo, '--reason', 'entire session read only', ...extra]);
-  assert.equal(observe('wrong').status, 2);
-  assert.equal(observe('claude', ['--session', '../bad']).status, 2);
-  assert.equal(observe('claude', ['--reason', ' ']).status, 2);
-  assert.equal(observe('claude', ['--cwd', SCRATCH]).status, 2);
-  cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]);
-  assert.equal(observe('claude').status, 2);
-  for (const seat of ['codex', 'cursor', 'opencode']) assert.equal(observe(seat).status, 0);
-  assert.equal(common.loadSession(HOME, 'codex', sid).generation, 0);
-  assert.match(hook('codex', 'Stop', hookPayload(sid, repo)).note, /observer acknowledgement consumed/);
-  const ledger = common.loadLedger(HOME, identity.repoKey);
-  assert.deepEqual(ledger.baselines, {});
-  assert.deepEqual(ledger.deferrals, []); // old hooks only consult deferrals
-});
-
-test('observe replacement, deferral priority, prompt expiry and resume preserve baselines', () => {
-  const repo = makeRepo(), sid = 'observe-lifetime';
-  hook('claude', 'SessionStart', hookPayload(sid, repo));
-  fs.writeFileSync(path.join(repo, 'foreign.txt'), 'foreign');
-  const identity = common.repoIdentity(repo), ledger = () => common.loadLedger(HOME, identity.repoKey);
-  const baseline = ledger().baselines;
-  const observe = () => cli('code', ['observe', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'read only']).json;
-  const first = observe().acknowledgement.eventId, second = observe().acknowledgement.eventId;
-  assert.notEqual(first, second);
-  assert.equal(ledger().observerAcknowledgements.length, 1);
-  cli('code', ['defer', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'question checkpoint']);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).note, 'deferral consumed');
-  assert.equal(ledger().observerAcknowledgements[0].consumed, false);
-  hook('claude', 'SessionStart', hookPayload(sid, repo, { source: 'resume' }));
-  assert.deepEqual(ledger().baselines, baseline);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).note, 'observer acknowledgement consumed');
-  observe();
-  hook('claude', 'UserPromptSubmit', hookPayload(sid, repo));
-  assert.equal(ledger().observerAcknowledgements.length, 0);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
-});
-
-test('observer drift and ownership invalidate permanently without consuming or granting a non-recursive exception', () => {
-  for (const drift of ['head', 'branch', 'fingerprint', 'generation', 'owner']) {
-    const repo = makeRepo(), sid = 'observe-drift';
-    hook('claude', 'SessionStart', hookPayload(sid, repo));
-    fs.writeFileSync(path.join(repo, 'foreign.txt'), 'foreign');
-    const identity = common.repoIdentity(repo), ledger = () => common.loadLedger(HOME, identity.repoKey);
-    assert.equal(cli('code', ['observe', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'inspection']).status, 0);
-    if (drift === 'head') commitAll(repo, 'foreign commit');
-    if (drift === 'branch') gitc(repo, 'checkout', '-b', 'other');
-    if (drift === 'fingerprint') fs.appendFileSync(path.join(repo, 'foreign.txt'), 'change');
-    if (drift === 'generation') common.updateSession(HOME, 'claude', sid, s => { s.generation++; return s; });
-    if (drift === 'owner') {
-      const begun = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json;
-      common.updateRun(HOME, begun.runId, r => { r.status = 'awaiting_verdict'; return r; });
-    }
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block', drift);
-    const a = ledger().observerAcknowledgements[0];
-    assert.ok(a.invalidatedAt, drift);
-    assert.equal(a.consumed, false);
-    assert.ok(ledger().audit.some(e => e.type === 'observer_acknowledgement_invalidated'));
-    assert.ok(!ledger().audit.some(e => e.type === 'observer_acknowledgement_consumed'));
-    if (drift === 'branch') gitc(repo, 'checkout', 'main');
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).output.decision, 'block');
-  }
-});
-
-test('observer supports detached HEAD and unchanged pre-existing dirt without replacing the baseline', () => {
-  const repo = makeRepo(), sid = 'observe-preexisting';
-  gitc(repo, 'checkout', '--detach');
-  fs.writeFileSync(path.join(repo, 'preexisting.txt'), 'preexisting');
-  hook('claude', 'SessionStart', hookPayload(sid, repo));
-  const identity = common.repoIdentity(repo), before = common.loadLedger(HOME, identity.repoKey).baselines;
-  assert.equal(cli('code', ['observe', '--seat', 'claude', '--session', sid, '--cwd', repo, '--reason', 'preexisting dirt; inspection only']).status, 0);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).note, 'observer acknowledgement consumed');
-  assert.deepEqual(common.loadLedger(HOME, identity.repoKey).baselines, before);
-  assert.equal(common.branchOf(SCRATCH), null);
-  assert.throws(() => common.branchOf(SCRATCH, { strict: true }), /cannot read branch/);
-});
-
-test('observer snapshot errors grant no exception and linked worktrees have independent acknowledgements', () => {
-  const repo = makeRepo(), sid = 'observe-errors';
-  const observe = cwd => cli('code', ['observe', '--seat', 'claude', '--session', sid, '--cwd', cwd, '--reason', 'inspection']);
-  assert.equal(observe(repo).status, 0);
-  const index = path.join(repo, '.git', 'index');
-  fs.renameSync(index, index + '.saved'); fs.mkdirSync(index);
-  try {
-    assert.equal(hook('claude', 'Stop', hookPayload(sid, repo, { stop_hook_active: true })).note, 'stop_hook_active: already blocked this turn');
-    assert.equal(observe(repo).status, 1);
-  } finally { fs.rmdirSync(index); fs.renameSync(index + '.saved', index); }
-  const l = common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
-  assert.ok(l.observerAcknowledgements[0].invalidatedAt);
-  const linked = path.join(SCRATCH, 'observe-linked');
-  gitc(repo, 'worktree', 'add', '-b', 'observe-linked', linked);
-  assert.equal(observe(repo).status, 0);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, linked)).output.decision, 'block');
-  assert.equal(observe(linked).status, 0);
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, linked)).note, 'observer acknowledgement consumed');
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).note, 'observer acknowledgement consumed');
 });
 
 test('debate.gitGate=false lets Git commands through while reviews stay on; invalid values keep the gate', () => {
@@ -2383,13 +2050,13 @@ test('git gate: silent without candidate, first commit allowed, second denied, a
   const codexDeny = hook('codex', 'PreToolUse', hookPayload(sid, repo, { tool_name: 'Bash', tool_input: { command: ['bash', '-lc', 'git commit -m "feat: again"'] } }));
   assert.equal(codexDeny.output.hookSpecificOutput.permissionDecision, 'deny');
   assert.equal(hook('claude', 'PreToolUse', hookPayload(sid, repo, { tool_name: 'Read', tool_input: {} })).output, null);
-  // ordinary commit without begin: passes the gate, then Stop blocks it and explicit adoption enables review
+  // ordinary commit without begin: passes the gate and Stop, and explicit adoption enables review
   const sid3 = 'sess-adopt';
   hook('claude', 'SessionStart', hookPayload(sid3, other));
   fs.writeFileSync(path.join(other, 'b.txt'), 'b');
   gitc(other, 'add', '-A');
   gitc(other, 'commit', '-q', '-m', 'feat: b');
-  assert.equal(hook('claude', 'Stop', hookPayload(sid3, other)).output.decision, 'block');
+  assert.equal(hook('claude', 'Stop', hookPayload(sid3, other)).output, null);
   const noEvidence = cli('code', ['begin', '--seat', 'claude', '--session', sid3, '--cwd', other, '--adopt']).json;
   assert.equal(noEvidence.status, 'missing_evidence');
   const adopted = cli('code', ['begin', '--seat', 'claude', '--session', sid3, '--cwd', other, '--adopt', '--base', gitc(other, 'rev-parse', 'HEAD~1'), '--reason', 'committed locally this session, never pushed']).json;
@@ -2593,7 +2260,7 @@ test('code recovery reports the failed stage, refuses changed candidates, and re
   assert.equal(run.recoveries.length, 2);
 });
 
-test('code workflow: begin, commit, review with findings (withdrawn retained), fix + amend, second round clean (omitted final), finish passed, baseline advances, next task begins', () => {
+test('code workflow: begin, commit, review with findings (withdrawn retained), fix + amend, second round clean (omitted final), finish passed, next task begins', () => {
   const repo = makeRepo();
   hook('claude', 'SessionStart', hookPayload(CODE_SID, repo));
   hook('claude', 'UserPromptSubmit', hookPayload(CODE_SID, repo, { prompt: 'implement' }));
@@ -2660,16 +2327,7 @@ test('code workflow: begin, commit, review with findings (withdrawn retained), f
   assert.equal(fin.checks.length, 1);
   const ledger = common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
   assert.equal(ledger.active, null);
-  assert.equal(ledger.baselines[common.sessionKey('claude', CODE_SID)].headSha, c2);
   assert.equal(ledger.receipts.at(-1).outcome, 'passed');
-  assert.equal(hook('claude', 'Stop', hookPayload(CODE_SID, repo)).output, null);
-  // generated junk over a receipted HEAD names the receipt and the junk instead of demanding a re-review
-  fs.mkdirSync(path.join(repo, '__pycache__'));
-  fs.writeFileSync(path.join(repo, '__pycache__', 'a.pyc'), 'x');
-  const junk = hook('claude', 'Stop', hookPayload(CODE_SID, repo)).output;
-  assert.equal(junk.decision, 'block');
-  assert.match(junk.reason, /already has a passed\/waived receipt; only the worktree is dirty \(1 entry: \?\? __pycache__\/a\.pyc\)/);
-  fs.rmSync(path.join(repo, '__pycache__'), { recursive: true });
   assert.equal(hook('claude', 'Stop', hookPayload(CODE_SID, repo)).output, null);
   // repeated finish is idempotent; stats row exists once with 2 rounds
   assert.equal(cli('code', ['finish', '--run', runId]).json.repeated, true);
@@ -3122,124 +2780,24 @@ test('editorial follow-up rejects operational and mixed amendments even on an ot
   }
 });
 
-test('code Stop promotion: receipted commits from a linked worktree, published commits and merge commits pass; a rebase with new trees blocks with the promotion hint until baseline; plain commits still block', () => {
-  const repo = makeRepo();
-  const sid = 'sess-promote';
-  const bare = path.join(SCRATCH, 'bare-promote.git');
+test('a push approved in a linked worktree is consumed only from that worktree', () => {
+  const repo = makeRepo(), sid = 'sess-linked-push';
+  const bare = path.join(SCRATCH, 'bare-linked-push.git');
   gitc(SCRATCH, 'init', '-q', '--bare', '-b', 'main', bare);
   gitc(repo, 'remote', 'add', 'origin', bare);
   gitc(repo, 'push', '-q', 'origin', 'main');
-  hook('claude', 'SessionStart', hookPayload(sid, repo));
-  const stop = () => hook('claude', 'Stop', hookPayload(sid, repo));
-  assert.equal(stop().output, null);
-  // 1. a candidate reviewed (waived) in a linked worktree, approved for push there, then fast-forwarded into the root checkout
-  const linked = path.join(SCRATCH, 'promote-linked');
+  const linked = path.join(fs.realpathSync(SCRATCH), 'linked-push');
   gitc(repo, 'worktree', 'add', '-q', '-b', 'feature', linked);
-  const linkedReal = fs.realpathSync(linked);
-  const lsid = 'sess-promote-linked';
-  const reviewedInLinked = (label) => {
-    const b = cli('code', ['begin', '--seat', 'codex', '--session', lsid, '--cwd', linkedReal]).json;
-    fs.writeFileSync(path.join(linkedReal, `${label}.py`), `${label} = 1\n`);
-    const sha = commitAll(linkedReal, `feat: ${label}`);
-    assert.equal(cli('code', ['waive', '--run', b.runId, '--reason', `user approved: waive ${label}`]).json.outcome, 'waived');
-    return { runId: b.runId, sha };
-  };
-  const c1 = reviewedInLinked('feature1');
-  const approved = cli('code', ['approve-push', '--run', c1.runId, '--remote', 'origin', '--ref', 'refs/heads/feature', '--reason', 'user approved: push the feature branch to origin']).json;
+  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', sid, '--cwd', linked]).json;
+  fs.writeFileSync(path.join(linked, 'feature.py'), 'f = 1\n');
+  commitAll(linked, 'feat: feature');
+  assert.equal(cli('code', ['waive', '--run', runId, '--reason', 'user approved: waive feature']).json.outcome, 'waived');
+  const approved = cli('code', ['approve-push', '--run', runId, '--remote', 'origin', '--ref', 'refs/heads/feature', '--reason', 'user approved: push the feature branch to origin']).json;
   assert.equal(approved.ok, true, JSON.stringify(approved));
-  const bareForm = approved.command.replace(/^cd '[^']*' && /, '');
-  const codexPush = (command) => hook('codex', 'PreToolUse', hookPayload(lsid, repo, { tool_name: 'Bash', tool_input: { command: ['bash', '-lc', command] } }));
-  assert.match(codexPush(bareForm).output.hookSpecificOutput.permissionDecisionReason, /no unconsumed approval/);
-  assert.equal(codexPush(approved.command).output, null);
-  assert.notEqual(common.loadLedger(HOME, common.repoIdentity(linkedReal).repoKey).approvals[0].consumedAt, null);
-  gitc(repo, 'merge', '-q', '--ff-only', 'feature');
-  assert.equal(gitc(repo, 'rev-parse', 'HEAD'), c1.sha);
-  let r = stop();
-  assert.equal(r.output, null, JSON.stringify(r));
-  assert.match(r.note, /receipt/);
-  // 2. a squash merge of a second reviewed candidate: new commit, receipted tree
-  const c2 = reviewedInLinked('feature2');
-  gitc(repo, 'merge', '-q', '--squash', 'feature');
-  gitc(repo, 'commit', '-q', '-m', 'feat: feature2 (squash)');
-  assert.notEqual(gitc(repo, 'rev-parse', 'HEAD'), c2.sha);
-  assert.equal(gitc(repo, 'rev-parse', 'HEAD^{tree}'), gitc(repo, 'rev-parse', `${c2.sha}^{tree}`));
-  r = stop();
-  assert.equal(r.output, null, JSON.stringify(r));
-  // 3. a pull of commits someone else published
-  gitc(repo, 'push', '-q', 'origin', 'main');
-  const clone = path.join(SCRATCH, 'promote-clone');
-  gitc(SCRATCH, 'clone', '-q', bare, clone);
-  gitc(clone, 'config', 'user.email', 'other@example.com');
-  gitc(clone, 'config', 'user.name', 'Other');
-  fs.writeFileSync(path.join(clone, 'other.py'), 'o = 1\n');
-  commitAll(clone, 'feat: other');
-  gitc(clone, 'push', '-q', 'origin', 'main');
-  gitc(repo, 'pull', '-q', '--ff-only', 'origin', 'main');
-  r = stop();
-  assert.equal(r.output, null, JSON.stringify(r));
-  assert.match(r.note, /published, receipted, or merge commits/);
-  // 4. a reviewed commit in the root, then a rebase onto a moved origin/main: new tree, blocked with the promotion hint
-  const b = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json;
-  fs.writeFileSync(path.join(repo, 'topic.py'), 't = 1\n');
-  const t = commitAll(repo, 'feat: topic');
-  cli('code', ['waive', '--run', b.runId, '--reason', 'user approved: waive topic']);
-  assert.equal(stop().output, null);
-  fs.writeFileSync(path.join(clone, 'p.py'), 'p = 1\n');
-  commitAll(clone, 'feat: p');
-  gitc(clone, 'push', '-q', 'origin', 'main');
-  gitc(repo, 'fetch', '-q', 'origin');
-  gitc(repo, 'rebase', '-q', 'origin/main');
-  const rebased = gitc(repo, 'rev-parse', 'HEAD');
-  assert.notEqual(rebased, t);
-  r = stop();
-  assert.equal(r.output.decision, 'block');
-  assert.match(r.output.reason, new RegExp(`promotion, not new work.*--base ${rebased} --reason "promotion:`));
-  const bl = cli('code', ['baseline', '--seat', 'claude', '--session', sid, '--cwd', repo, '--base', rebased, '--reason', 'promotion: topic rebased onto origin/main; reviewed as ' + t.slice(0, 12)]);
-  assert.equal(bl.json.ok, true, bl.stdout);
-  assert.equal(stop().output, null);
-  // 5. a --no-ff merge of a published branch: the merge commit is trusted structurally
-  fs.writeFileSync(path.join(linkedReal, 'feature3.py'), 'f3 = 1\n');
-  commitAll(linkedReal, 'feat: feature3');
-  gitc(linkedReal, 'push', '-q', 'origin', 'feature');
-  gitc(repo, 'merge', '-q', '--no-ff', '-m', 'merge feature', 'feature');
-  assert.equal(gitc(repo, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3);
-  r = stop();
-  assert.equal(r.output, null, JSON.stringify(r));
-  // 6. a plain unreviewed commit still blocks
-  fs.writeFileSync(path.join(repo, 'u.py'), 'u = 1\n');
-  commitAll(repo, 'feat: unreviewed');
-  r = stop();
-  assert.equal(r.output.decision, 'block');
-  assert.equal(r.note, 'blocked: unreviewed changes');
-  // 7. a repository without remotes does not negate everything away
-  const lone = makeRepo();
-  hook('claude', 'SessionStart', hookPayload('sess-lone', lone));
-  fs.writeFileSync(path.join(lone, 'l.py'), 'l = 1\n');
-  commitAll(lone, 'feat: lone');
-  r = hook('claude', 'Stop', hookPayload('sess-lone', lone));
-  assert.equal(r.output.decision, 'block');
-  assert.equal(r.note, 'blocked: unreviewed changes');
-});
-
-test('code Stop with only untracked files hints at excluding them, and passes once they are excluded at the baseline HEAD', () => {
-  const repo = makeRepo();
-  const sid = 'sess-local-only';
-  fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '# local\n');
-  hook('claude', 'SessionStart', hookPayload(sid, repo));
-  const stop = () => hook('claude', 'Stop', hookPayload(sid, repo));
-  fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '# local, edited\n');
-  let r = stop();
-  assert.equal(r.output.decision, 'block');
-  assert.equal(r.note, 'blocked: unreviewed changes');
-  assert.match(r.output.reason, /\.git\/info\/exclude/);
-  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), 'CLAUDE.md\n');
-  r = stop();
-  assert.equal(r.output, null, JSON.stringify(r));
-  // a tracked edit still blocks, without the untracked-only hint
-  fs.appendFileSync(path.join(repo, 'app.py'), '# edit\n');
-  r = stop();
-  assert.equal(r.output.decision, 'block');
-  assert.doesNotMatch(r.output.reason, /\.git\/info\/exclude/);
+  const push = (command) => hook('codex', 'PreToolUse', hookPayload(sid, repo, { tool_name: 'Bash', tool_input: { command: ['bash', '-lc', command] } })).output;
+  assert.match(push(approved.command.replace(/^cd '[^']*' && /, '')).hookSpecificOutput.permissionDecisionReason, /no unconsumed approval/);
+  assert.equal(push(approved.command), null);
+  assert.notEqual(common.loadLedger(HOME, common.repoIdentity(linked).repoKey).approvals[0].consumedAt, null);
 });
 
 test('code backend results: malformed output, base/snapshot mismatch, non-zero exit, retry once, round-three blockers exhaust, post-review mutation warning', () => {
@@ -3754,7 +3312,6 @@ test('authorized waiver abandons an unchanged base without a receipt, but refuse
   hook('claude', 'SessionStart', hookPayload(sid, repo));
   const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
   const ledger = () => common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
-  const baseline = ledger().baselines;
   const head = gitc(repo, 'rev-parse', 'HEAD');
   const waive = reason => cli('code', ['waive', '--run', runId, '--reason', reason]);
   const reason = 'user approved: abandon this unchanged candidate';
@@ -3772,11 +3329,9 @@ test('authorized waiver abandons an unchanged base without a receipt, but refuse
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.json.outcome, 'abandoned');
   assert.equal(result.json.candidateCommit, null);
-  assert.equal(result.json.baselineAdvanced, false);
   assert.equal(ledger().active, null);
   assert.deepEqual(ledger().receipts, []);
   assert.deepEqual(ledger().approvals, []);
-  assert.deepEqual(ledger().baselines, baseline);
   assert.equal(gitc(repo, 'rev-parse', 'HEAD'), head);
   assert.ok(ledger().audit.some(e => e.type === 'candidate_abandoned' && e.runId === runId));
   assert.equal(cli('code', ['approve-push', '--run', runId]).status, 2);

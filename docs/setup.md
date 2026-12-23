@@ -34,7 +34,7 @@ request tool is covered as well. `setup doctor` lists the apps it finds and any 
 
 | | T3 Code | Orca (experimental) |
 |---|---|---|
-| Code review before your agent finishes | yes | yes |
+| Code review before your agent finishes | reminder; a review it began must be finished | same |
 | Commit and push restrictions | yes | yes |
 | Plan review | reminder in Claude threads; ask for it in Codex threads | yes, with `/plan` |
 | The app's own pull request tool | blocked until you approve the push, in Claude and Codex threads | none found |
@@ -43,7 +43,7 @@ What is not covered:
 
 - You can't turn on plan mode in T3 Code, and nothing else marks a message as the final plan. A missed plan review
   therefore can't be blocked, only reminded about. Threads that an agent starts in plan mode are checked as usual. T3 also
-  doesn't tell Codex hooks which app they run in, so Codex threads get no reminder.
+  doesn't tell Codex hooks which app they run in, so Codex threads get no plan reminder.
 - T3 runs Antigravity with its own profile, which doesn't load the cross-debate hooks. Its pull request tool isn't checked
   in OpenCode threads either.
 - A T3 Claude provider set up with a custom home directory doesn't read your `~/.claude` hooks.

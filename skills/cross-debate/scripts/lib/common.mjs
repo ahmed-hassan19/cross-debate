@@ -263,7 +263,7 @@ export function ledgerPath(home, repoKey) {
   return path.join(home, 'ledger', `${repoKey}.json`);
 }
 export function newLedger(identity) {
-  return { schema: LEDGER_SCHEMA, repoKey: identity.repoKey, worktreeRoot: identity.worktreeRoot, gitDir: identity.gitDir, baselines: {}, active: null, receipts: [], deferrals: [], waivers: [], approvals: [], pushAttempts: [], publications: [], audit: [], updatedAt: nowIso() };
+  return { schema: LEDGER_SCHEMA, repoKey: identity.repoKey, worktreeRoot: identity.worktreeRoot, gitDir: identity.gitDir, active: null, receipts: [], deferrals: [], waivers: [], approvals: [], pushAttempts: [], publications: [], audit: [], updatedAt: nowIso() };
 }
 export function loadLedger(home, repoKey) { return readJsonIfExists(ledgerPath(home, repoKey)); }
 export function updateLedger(home, identity, fn) {
@@ -399,9 +399,8 @@ export function treeOf(cwd, commit, opts) { return gitText(cwd, ['rev-parse', `$
 export function parentsOf(cwd, commit, opts) {
   return gitText(cwd, ['rev-list', '--parents', '-n', '1', commit], opts).split(/\s+/).slice(1).filter(Boolean);
 }
-export function branchOf(cwd, { strict = false, ...opts } = {}) {
+export function branchOf(cwd, opts) {
   const r = git(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'], { allowFail: true, ...opts });
-  if (strict && r.status !== 0 && r.status !== 1) throw new Error(`cannot read branch: ${r.stderr}`);
   return r.status === 0 ? r.stdout.trim() : null;
 }
 export function isAncestor(cwd, ancestor, descendant, opts) {
@@ -412,20 +411,10 @@ export function commitsInRange(cwd, base, head, opts) {
   const out = gitText(cwd, ['rev-list', '--parents', '--reverse', `${base}..${head}`], opts);
   return out ? out.split('\n').map(line => { const [sha, ...parents] = line.split(/\s+/); return { sha, parents }; }) : [];
 }
-/** SHA-256 of `git diff HEAD` plus the sorted untracked list with sizes and mtimes. Change detector only, never a content identity. */
-export function startFingerprint(root, { strict = false, ...opts } = {}) {
-  const diff = git(root, ['diff', ...(headSha(root, opts) ? ['HEAD'] : ['--cached']), '--no-ext-diff', '--no-color', '--'], opts).stdout;
-  const raw = git(root, ['ls-files', '-o', '--exclude-standard', '-z'], opts).stdout;
-  const entries = raw.split('\0').filter(Boolean).sort().map(rel => {
-    try { const st = fs.lstatSync(path.join(root, rel)); return `${rel}\0${st.size}\0${Math.floor(st.mtimeMs)}`; } catch (e) { if (strict) throw e; return `${rel}\0missing`; }
-  });
-  return sha256(diff, '\0', entries.join('\n'));
-}
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
 /** Porcelain v1 entries; throws on non-UTF-8 paths. */
-export function porcelainStatus(root, { ignoreSubmodules = 'dirty', strict = false, ...opts } = {}) {
+export function porcelainStatus(root, { ignoreSubmodules = 'dirty', ...opts } = {}) {
   const r = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', `--ignore-submodules=${ignoreSubmodules}`], { ...opts, encoding: 'buffer' });
-  if (strict && r.stderr.length) throw new Error('Git reported an incomplete status');
   let text;
   try { text = STRICT_UTF8.decode(r.stdout); } catch { throw new Error('unsupported path encoding: non-UTF-8 paths in git status'); }
   const tokens = text.split('\0');
@@ -1574,7 +1563,7 @@ export function statsRowFromRun(run) {
     judgeRetryUsed: run.judgeRetryUsed === true,
     orchestratorModel: run.orchestratorModel ?? null, recoveries: run.recoveries ?? [], selfReview: run.selfReview ? { report: run.selfReview.report, snapshot: run.selfReview.snapshot, independent: false } : null,
     tokens: { reviewerKnown: known || {}, complete: anyAgent && complete, orchestrator: run.orchestratorUsage ?? null },
-    operations: { baselineEvents: run.operations?.baselineEvents || [], deferrals: run.operations?.deferrals || [], waivers: run.waiver ? [run.waiver] : [], pushApprovals: (run.approvals || []).map(a => ({ approvalId: a.approvalId, remote: a.remote, destinationRef: a.destinationRef, at: a.at, consumedAt: a.consumedAt })) },
+    operations: { deferrals: run.operations?.deferrals || [], waivers: run.waiver ? [run.waiver] : [], pushApprovals: (run.approvals || []).map(a => ({ approvalId: a.approvalId, remote: a.remote, destinationRef: a.destinationRef, at: a.at, consumedAt: a.consumedAt })) },
     warnings: run.warnings || [],
   };
 }
