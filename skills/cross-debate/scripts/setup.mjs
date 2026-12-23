@@ -15,6 +15,7 @@ import {
   globalConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
 } from './lib/config.mjs';
 import { resolveReviewOverride, diagnostic } from './lib/recovery.mjs';
+import { installedApps, pushToolMatcher } from './lib/apps.mjs';
 import { agyEfforts, discoverModelCatalog, modelMenu } from './lib/model-catalog.mjs';
 import { codexHookStatus } from './lib/codex-hooks.mjs';
 import { agyWorkspaceLaunchers } from './lib/reviewers/agy.mjs';
@@ -26,8 +27,8 @@ const HELP = `debate.mjs setup — configure reviewers and host hooks, then chec
 Usage:
   setup                                          interactive setup wizard (manual clones)
   setup reviewers [--opencode-model <p/m>] [--write]
-  setup hooks --agent claude|codex|cursor|opencode|agy [--write]
-  setup doctor [--agent claude|codex|cursor|opencode|agy|other] [--cwd <dir>]
+  setup hooks --agent claude|codex|opencode|cursor|agy [--write]
+  setup doctor [--agent claude|codex|opencode|cursor|agy|other] [--cwd <dir>]
 
 Recommended installer: npx --yes cross-debate (Node 22+) in your own terminal.
 Global reviewer config lives at ~/.config/cross-debate/config.json (or $XDG_CONFIG_HOME/cross-debate/config.json).
@@ -37,12 +38,13 @@ review-final, or workflow options), then run "setup doctor" to validate it.
 doctor checks all hosts unless --agent selects one. It never launches reviewers or verifies sign-in.
 `;
 
-export const AGENTS = ['claude', 'codex', 'cursor', 'opencode', 'agy'];
+/** Fully supported hosts first, then experimental ones; the installer, help and doctor list them in this order. */
+export const AGENTS = ['claude', 'codex', 'opencode', 'cursor', 'agy'];
 export const HOST_LABELS = {
   claude: 'Claude Code',
   codex: 'Codex',
-  cursor: 'Cursor (experimental)',
   opencode: 'OpenCode',
+  cursor: 'Cursor (experimental)',
   agy: 'Antigravity (experimental)',
 };
 /** Reviewer names, kept apart from the hosts the installer offers. */
@@ -433,11 +435,14 @@ function hookCommand(cli, agent, event) { return `node ${JSON.stringify(cli)} ho
 export function hookEntries(agent, cli) {
   if (/[$`"\\]/.test(cli)) throw usage(`the install path ${cli} contains $, \`, " or \\, which the shell expands inside the double-quoted commands agents run; rename or move the skill directory`);
   const cmd = (event) => hookCommand(cli, agent, event);
+  // Its own group, last: the entries before it keep the text and position that Codex users already trusted.
+  const pushMatcher = pushToolMatcher(agent);
+  const appPush = pushMatcher ? [{ matcher: pushMatcher, command: cmd('PreToolUse') }] : [];
   if (agent === 'claude') {
     return {
       file: path.join(claudeHome(), 'settings.json'),
       events: {
-        PreToolUse: [{ matcher: 'Bash', command: cmd('PreToolUse') }, { matcher: 'ExitPlanMode', command: cmd('PreToolUse') }],
+        PreToolUse: [{ matcher: 'Bash', command: cmd('PreToolUse') }, { matcher: 'ExitPlanMode', command: cmd('PreToolUse') }, ...appPush],
         SessionStart: [{ command: cmd('SessionStart') }], UserPromptSubmit: [{ command: cmd('UserPromptSubmit') }], Stop: [{ command: cmd('Stop') }],
       },
       allow: [...new Set([cli, realCli(cli)])].map(p => `Bash(node ${JSON.stringify(p)}:*)`),
@@ -447,7 +452,7 @@ export function hookEntries(agent, cli) {
     return {
       file: path.join(codexHome(), 'hooks.json'),
       events: {
-        PreToolUse: [{ matcher: '^Bash$', command: cmd('PreToolUse') }],
+        PreToolUse: [{ matcher: '^Bash$', command: cmd('PreToolUse') }, ...appPush],
         SessionStart: [{ command: cmd('SessionStart') }], UserPromptSubmit: [{ command: cmd('UserPromptSubmit') }], Stop: [{ command: cmd('Stop') }],
       },
     };
@@ -832,9 +837,15 @@ export async function doctorCommand(flags) {
       else if (opencodeHasSessionHooks() === false) add('warn', 'opencode version', `${opencodeVersion().join('.')}: ${OPENCODE_GIT_GATE_ONLY}`);
       else if (shape === 2 && !text.includes("'session.idle'")) add('warn', 'opencode plugin', `${file} predates the plan and code gates; ${reinstall}`);
     }
+    const pushMatcher = pushToolMatcher(agent);
+    if (present && pushMatcher && !fs.readFileSync(file, 'utf8').includes(pushMatcher)) add('warn', `hooks ${agent}`, `${file} predates the gate for ${pushMatcher}; in your terminal: node ${JSON.stringify(invokedCli())} setup hooks --agent ${agent} --write`);
     if (agent !== 'codex') continue;
     if (present) add(...await codexTrustRow(file));
     add('warn', 'Codex manual check', `doctor does not parse config.toml. In ${path.join(codexHome(), 'config.toml')}, ensure features.hooks = true and sandbox_workspace_write.writable_roots includes ${JSON.stringify(debateHome())}, preserving existing roots. Restart Codex.`);
+  }
+  for (const app of installedApps()) {
+    add('ok', `app ${app.label}`, app.note);
+    for (const { host, dir } of app.uncoveredHomes()) if (seats.includes(host)) add('warn', `app ${app.label}`, `${HOST_LABELS[host]} sessions using ${dir} are not gated: cross-debate does not install hooks there`);
   }
   const mark = { ok: '✓', warn: '!', fail: '✗' };
   for (const r of rows) process.stdout.write(`${mark[r.level]} ${r.what}: ${r.detail}\n`);

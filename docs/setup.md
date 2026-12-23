@@ -26,6 +26,43 @@ To stop automatic reviews for a repository, run `npx --yes cross-debate scope di
 Finish or explicitly waive any active candidate first. For complete removal, follow the
 [removal steps](../skills/cross-debate/references/operations.md#removal), preserving unrelated settings.
 
+## Apps: T3 Code, Orca and others
+
+T3 Code and Orca run the Claude Code, Codex and other CLIs you already have, with your own settings. Install cross-debate
+once with the normal installer and its hooks work in both. If you add T3 Code later, rerun the installer so that its pull
+request tool is covered as well. `setup doctor` lists the apps it finds and any gaps.
+
+| | T3 Code | Orca (experimental) |
+|---|---|---|
+| Code review before your agent finishes | yes | yes |
+| Commit and push restrictions | yes | yes |
+| Plan review | reminder in Claude threads; ask for it in Codex threads | yes, with `/plan` |
+| The app's own pull request tool | blocked until you approve the push, in Claude and Codex threads | none found |
+
+What is not covered:
+
+- You can't turn on plan mode in T3 Code, and nothing else marks a message as the final plan. A missed plan review
+  therefore can't be blocked, only reminded about. Threads that an agent starts in plan mode are checked as usual. T3 also
+  doesn't tell Codex hooks which app they run in, so Codex threads get no reminder.
+- T3 runs Antigravity with its own profile, which doesn't load the cross-debate hooks. Its pull request tool isn't checked
+  in OpenCode threads either.
+- A T3 Claude provider set up with a custom home directory doesn't read your `~/.claude` hooks.
+- Orca keeps a separate Codex home for each extra Codex account, without the hooks. The default account uses `~/.codex` and
+  is covered.
+- Push and pull request buttons in an app's window are your own actions, so cross-debate doesn't restrict them.
+
+Tried on macOS on 2026-12-22 with Claude: a T3 Code 0.1.17 thread and an Orca 1.4.319 chat. Codex hasn't been tried in
+either app yet.
+
+### Adding another app
+
+An app that only starts the CLIs needs nothing. If it has no plan mode, or gives agents a tool that pushes, add a row to
+`APPS` in `skills/cross-debate/scripts/lib/apps.mjs`. The reminder, the push check, the hook entries and the doctor output
+all come from that row.
+
+Recheck the tool list when an app updates. In T3 Code's source on 2026-12-22, `pull_request_create` was the only agent tool
+that pushes. `pull_request_merge` merges on GitHub, which cross-debate doesn't restrict in the shell either.
+
 ## Agents without their own setup
 
 Any agent that reads skills from `~/.agents/skills` can run reviews when you ask for them. Choose "Another agent" in the

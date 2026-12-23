@@ -18,7 +18,7 @@ const BIN = path.join(SCRATCH, 'bin');
 
 process.env.HOME = path.join(SCRATCH, 'user-home');
 fs.mkdirSync(process.env.HOME, { recursive: true });
-for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'DEBATE', 'DEBATE_CHILD']) delete process.env[name];
+for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'DEBATE', 'DEBATE_CHILD', ...Object.keys(process.env).filter(key => /^(T3CODE|ORCA)_/.test(key))]) delete process.env[name];
 process.env.DEBATE_HOME = HOME;
 process.env.XDG_CONFIG_HOME = XDG;
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';

@@ -23,7 +23,7 @@ export const LEDGER_SCHEMA = 'debate.ledger.v1';
 export const SESSION_SCHEMA = 'debate.session.v1';
 export const REVIEW_SCHEMA = 'debate-plan.review.v1';
 /** `other` is any agent that reads ~/.agents/skills: it reviews on request and has no hooks. */
-export const SEATS = ['claude', 'codex', 'cursor', 'opencode', 'agy', 'other'];
+export const SEATS = ['claude', 'codex', 'opencode', 'cursor', 'agy', 'other'];
 export const MAX_ROUNDS = 3;
 export const RECEIPT_TTL_MS = 24 * 3600 * 1000;
 export const LOCK_STALE_MS = 60_000;

@@ -38,7 +38,7 @@ allowlists match. Do not assume a username, home directory, or skill installatio
 
 | Situation | Read |
 |---|---|
-| A final plan is ready (plan mode, or a plan the user asked to cross-review) | [references/plan.md](references/plan.md) |
+| A final plan is ready (plan mode, a plan the user asked to cross-review, or any plan you present for approval in an app without plan mode, such as T3 Code) | [references/plan.md](references/plan.md) |
 | Implementation is done, or a push or merged-branch delete is requested | [references/code.md](references/code.md) |
 | The user asks for a review of a GitHub PR or the working tree | [references/review.md](references/review.md) |
 | Scope, dirty artifacts, reviewer failure and recovery, hooks, hosts | [references/operations.md](references/operations.md) |
@@ -48,7 +48,7 @@ A hook reminder or denial names the workflow to follow; obey it rather than work
 
 ## Host execution rule
 
-Your seat is your host: `claude`, `codex`, `cursor`, `opencode` or `agy`. Any other agent uses `other`, with a session ID
+Your seat is your host: `claude`, `codex`, `opencode`, `cursor` or `agy`. Any other agent uses `other`, with a session ID
 it makes up once per task and keeps. No hooks run there, so don't wait for a reminder. Claude runs review commands as a Bash call
 with `run_in_background: true`; on completion it reads the result with `wait --run "<run>" --max-wait 1s --compact` (the
 task output file is not pure JSON), or the printed output for `review`. For `plan` and `code` reviews every other host

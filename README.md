@@ -137,7 +137,7 @@ The hook can still block unsupported push commands. Restore the gate with `scope
 <details>
 <summary>Check your installation</summary>
 
-Run from your project. Replace `codex` with `claude`, `cursor`, `opencode` or `agy` as needed.
+Run from your project. Replace `codex` with `claude`, `opencode`, `cursor` or `agy` as needed.
 
 ```sh
 npx --yes cross-debate setup doctor --agent codex
