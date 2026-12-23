@@ -664,32 +664,73 @@ test('unconfigured installation classifies Codex events-only usage limit as rate
 
 // ---------- 3. dispatch.mjs / review.mjs / code.mjs ----------
 
-test('a GitHub pull request review gets web search only, in every role', () => {
-  const origin = makeRepo('repo-pr-origin');
+/** A pull request on a fake GitHub. `gh` is a script that answers reads, and saves a posted review to `postedFile`. */
+function fakePullRequest(name) {
+  const origin = makeRepo(`repo-pr-${name}`);
   const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   const baseSha = git(origin, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(origin, 'app.js'), 'export const value = 2;\n');
   git(origin, 'commit', '-qam', 'feat: update value');
   const head = git(origin, 'rev-parse', 'HEAD');
   git(origin, 'update-ref', 'refs/pull/7/head', head);
-  git(SCRATCH, 'clone', '-q', origin, path.join(USER_HOME, '.cache', 'debate-review', 'clones', 'github__github.com__up__r'));
-  const gh = path.join(BIN, 'gh');
-  const pr = JSON.stringify({ title: 'feat: update value', body: '', url: 'https://github.com/up/r/pull/7', headRefOid: head, headRefName: 'topic', baseRefName: 'main' });
-  fs.writeFileSync(gh, `#!/bin/sh\ncase "$*" in *"pr view"*) echo '${pr}';; *.base.sha*) echo ${baseSha};; esac\n`, { mode: 0o755 });
-  const logFile = path.join(SCRATCH, 'pr-calls.jsonl');
-  const scenarioFile = path.join(SCRATCH, 'pr-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({ logFile, counterFile: path.join(SCRATCH, 'pr-counts.json'), rules: {
-    'claude:fallback-claude': [{ finalMessage: oneMainFinding(head) }, { finalMessage: finalAgreed(head) }],
-    'claude:primary-claude': { finalMessage: debateDispute(head) },
-  } }));
+  git(SCRATCH, 'clone', '-q', origin, path.join(USER_HOME, '.cache', 'debate-review', 'clones', `github__github.com__up__${name}`));
+  const url = `https://github.com/up/${name}/pull/7`, gh = path.join(BIN, 'gh'), postedFile = path.join(SCRATCH, `pr-${name}-posted.json`);
+  const pr = JSON.stringify({ title: 'feat: update value', body: '', url, headRefOid: head, headRefName: 'topic', baseRefName: 'main' });
+  fs.writeFileSync(gh, `#!/bin/sh\ncase "$*" in *"pr view"*) echo '${pr}';; *.base.sha*) echo ${baseSha};; *"--method POST"*) cat > '${postedFile}'; echo '{"id":1,"html_url":"${url}#review"}';; esac\n`, { mode: 0o755 });
   writeGlobalLanes({ 'review-main': { implementer: 'claude', model: 'fallback-claude' }, 'review-debate': { implementer: 'claude', model: 'primary-claude' } });
+  const logFile = path.join(SCRATCH, `pr-${name}-calls.jsonl`), scenarioFile = path.join(SCRATCH, `pr-${name}-scenario.json`), outDir = path.join(SCRATCH, `pr-${name}-out`);
+  const review = ({ args = [], final = finalAgreed(head) } = {}) => {
+    fs.writeFileSync(scenarioFile, JSON.stringify({ logFile, counterFile: path.join(SCRATCH, `pr-${name}-${randomUUID()}.json`), rules: {
+      'claude:fallback-claude': [{ finalMessage: oneMainFinding(head) }, { finalMessage: final }],
+      'claude:primary-claude': { finalMessage: debateDispute(head) },
+    } }));
+    return runCli(['review', url, ...args, '--out-dir', outDir], { FAKE_RELAY_SCENARIO: scenarioFile });
+  };
+  return { head, review, logFile, postedFile, outDir, remove: () => fs.rmSync(gh) };
+}
+
+test('a GitHub pull request review gets web search only, in every role', () => {
+  const pr = fakePullRequest('web');
   try {
-    const review = runCli(['review', 'https://github.com/up/r/pull/7', '--dry-run', '--out-dir', path.join(SCRATCH, 'pr-out')], { FAKE_RELAY_SCENARIO: scenarioFile });
+    const review = pr.review({ args: ['--dry-run'] });
     assert.equal(review.status, 0, review.stderr + review.stdout);
-  } finally { fs.rmSync(gh); }
-  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(fs.existsSync(pr.postedFile), false, 'a dry run posts nothing');
+  } finally { pr.remove(); }
+  const calls = fs.readFileSync(pr.logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(calls.length, 3);
   for (const call of calls) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch'), call.argv.join(' '));
+});
+
+test('the secret scan knows the tokens that command line tools keep in local files', () => {
+  // Assembled from fragments so that this file never contains a credential-shaped literal.
+  const text = n => 'aB3dE5gH1j'.repeat(10).slice(0, n);
+  const secrets = [['gho_', text(36)], ['ghu_', text(36)], ['ghs_', text(36)], ['ghr_', text(36)], ['sk-proj-', `${text(20)}-${text(20)}`], ['sk-svcacct-', text(40)], ['sk-or-v1-', '0a1b2c3d'.repeat(8)],
+    ['npm_', text(36)], ['xoxb-', `1234567890-${text(24)}`], ['ya29.', text(60)], ['1//0', text(60)], ['ASIA', 'C'.repeat(16)], ['aws_secret_access_key = ', text(40)], ['"aws_secret_access_key": "', `${text(40)}"`]];
+  for (const [prefix, rest] of secrets) assert.equal(common.secretKinds(`The file says ${prefix}${rest}.`).length, 1, prefix);
+  for (const ordinary of ['npm_config_registry=https://registry.npmjs.org', 'sk-project-settings', 'see http://example.com/1//0', 'aws_secret_access_key = os.environ["AWS_SECRET_ACCESS_KEY"]', 'gho_ and sk-proj- are prefixes',
+    'test_weekly_highs_and_lows_are_computed_for_each_ticker', 'kiosk-admin-device-registration-form']) assert.deepEqual(common.secretKinds(ordinary), [], ordinary);
+});
+
+test('a pull request review that quotes a secret is not posted, wherever the secret is', () => {
+  const pr = fakePullRequest('secret');
+  const secret = `ghp_${'a1B2'.repeat(9)}`;
+  const quoting = (change) => { const doc = JSON.parse(finalAgreed(pr.head)); change(doc); return JSON.stringify(doc); };
+  try {
+    for (const [where, final] of [
+      ['summary', quoting(doc => { doc.summary = `The notes file says ${secret}.`; })],
+      ['inline comment', quoting(doc => { doc.findings[0].claim = `The value should be ${secret}`; })],
+      ['finding without a line in the diff', quoting(doc => { Object.assign(doc.findings[0], { file: 'other.js', claim: `Found ${secret}` }); })],
+    ]) {
+      const refused = pr.review({ final });
+      assert.notEqual(refused.status, 0, where);
+      assert.equal(fs.existsSync(pr.postedFile), false, `${where}: nothing reached GitHub`);
+      assert.match(refused.stderr, /nothing was posted.*GitHub PAT.*run\.json/s, where);
+      assert.equal((refused.stdout + refused.stderr).includes(secret), false, `${where}: the message does not repeat it`);
+    }
+    const posted = pr.review();
+    assert.equal(posted.status, 0, posted.stderr + posted.stdout);
+    assert.match(fs.readFileSync(pr.postedFile, 'utf8'), /Return value changed without doc note/, 'an ordinary review is still posted');
+  } finally { pr.remove(); }
 });
 
 test('code + review failover: main fails over to fallback #1, final starts on winner, both agents ingested, and round 2 resets to primary', () => {

@@ -16,7 +16,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import { run, text, log, withLogCapture } from './lib/shell.mjs';
-import { scanDiffForSecrets, hasSymlinkParent, loadLaneConfig, OPTIONAL_CODE_FINAL_LANE } from './lib/common.mjs';
+import { scanDiffForSecrets, secretKinds, hasSymlinkParent, loadLaneConfig, OPTIONAL_CODE_FINAL_LANE } from './lib/common.mjs';
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
@@ -996,6 +996,13 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       output += `\n(${kind}: nothing posted; artifacts in ${outDir})\n`;
       if (!quiet) process.stdout.write(output);
     } else {
+      // The pull request can carry instructions, and reviewers can read files outside the checkout.
+      const quoted = secretKinds([body, ...comments.map(c => c.body)].join('\n'));
+      if (quoted.length) {
+        runLog.refusedToPost = quoted;
+        save();
+        throw new Error(`nothing was posted: the review seems to quote a secret (${quoted.join(', ')}). Read it in ${path.join(outDir, 'run.json')} and check where the reviewer got it`);
+      }
       const result = postReview(target, pr, body, comments);
       runLog.postResult = result;
       save();
