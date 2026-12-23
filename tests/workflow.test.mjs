@@ -1657,6 +1657,7 @@ test('claude Stop pauses for a matching running background review task while kee
   let res = stopWith([bgTask()]);
   assert.equal(res.output, null);
   assert.equal(res.note, 'background review task starting');
+  assert.equal(stopWith([bgTask({ command: `${reviewCmd} --plan-run none` })]).note, 'background review task starting');
   assert.equal(stopWith([bgTask({ command: `${reviewCmd} --retry` })]).output?.decision, 'block');
 
   // Running attempt with atomic pid: matching Claude background task passes cleanly.

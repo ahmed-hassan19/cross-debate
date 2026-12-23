@@ -17,7 +17,7 @@ import {
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
   loadLaneConfig, readSettings, incrementalCodeReviewEnabled, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
-  scopeWarning, withRepositoryScopeLock,
+  scopeWarning, withRepositoryScopeLock, gitCommonDir,
 } from './lib/common.mjs';
 import { amendmentFiles, editorialReason, isAgentInstructionPath } from './lib/editorial.mjs';
 import {
@@ -34,9 +34,9 @@ const HELP = `debate.mjs code — review a local candidate commit with the revie
 
 Usage:
   bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <text>
-  begin --cwd <dir> --seat <seat> --session <id> [--base <commit>]
-  begin --cwd <dir> --seat <seat> --session <id> --adopt [--base <commit>] --reason <unpublished-evidence>
-  review --run <id> [--detach] [--native] [--timeout 30m] [--retry]
+  begin --cwd <dir> --seat <seat> --session <id> [--base <commit>] [--plan-run <id>|none]
+  begin --cwd <dir> --seat <seat> --session <id> --adopt [--base <commit>] --reason <unpublished-evidence> [--plan-run <id>|none]
+  review --run <id> [--detach] [--native] [--timeout 30m] [--retry] [--plan-run <id>|none]
   resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--main-lane <lane>] [--debate-lane <lane>] [--final-lane <lane>] [--detach]
   wait --run <id> [--max-wait 180s] [--compact]
   verdict --run <id> --round <n> --verdicts <file>
@@ -48,6 +48,8 @@ Usage:
   stats [--kind plan|code] [--seat <seat>] [--since 30d] [--json]
 
 Seats: ${SEATS.join('|')}.
+Reviewers receive the commit message and the plan the change implements. begin picks this session's latest finished plan for
+the repository unless an earlier candidate already used it; --plan-run names another one, or none.
 --native asks the agent to start the reviewers; it needs options.nativeReviewers in the user's config (native --help).
 
 Environment: DEBATE_HOME (default ~/.local/share/debate). --help never launches a model.
@@ -286,6 +288,28 @@ export function adoptionCheck(root, { baseArg, reason }) {
   return { ok: true, head, baseSha, commits: range.map(c => c.sha), commitsInRange: range.length };
 }
 
+/** The plan reviewers check the candidate against. A stale plan would invite false findings, so only a clear match is automatic. */
+function planForCandidate(home, { seat, sessionId, root, planRun }) {
+  const describe = (run, note) => ({ runId: run.runId, title: run.plan.finalBody.trim().split('\n')[0].slice(0, 120), ...(note ? { note } : {}) });
+  const finished = run => run.kind === 'plan' && run.status === 'finished' && Boolean(run.plan.finalBody?.trim());
+  if (planRun === 'none') return null;
+  if (planRun !== undefined) {
+    const run = loadRun(home, validateRunId(planRun));
+    if (!finished(run)) throw usage(`--plan-run ${planRun} is not a finished plan run`);
+    return describe(run);
+  }
+  const session = loadSession(home, seat, sessionId);
+  const saved = (ids) => (ids || []).flatMap((id) => { try { return [loadRun(home, id)]; } catch { return []; } });
+  const commonDir = (dir) => { try { return gitCommonDir(dir); } catch { return null; } };
+  const repo = commonDir(root);
+  const latest = repo && saved(session?.planRuns).reverse().find(run => commonDir(run.cwd) === repo);
+  if (!latest || !finished(latest)) return null;
+  const used = saved(session.codeRuns).some(run => run.code?.planRunId === latest.runId && TERMINAL_OUTCOMES.has(run.outcome));
+  return used
+    ? { runId: null, note: `an earlier candidate already used plan ${latest.runId}, so reviewers will not see it; if this change also implements it, review with --plan-run ${latest.runId}` }
+    : describe(latest, 'reviewers check this change against this plan; if it does not implement it, review with --plan-run none');
+}
+
 const runSaved = (home, runId) => fs.existsSync(path.join(runDir(home, runId), 'run.json'));
 function beginCommand(flags) {
   const home = debateHome();
@@ -305,6 +329,7 @@ function beginCommand(flags) {
   const head = headSha(root);
   if (!head && flags.base) throw usage('--base requires an existing HEAD in an unborn repository');
   const branch = branchOf(root);
+  const plan = planForCandidate(home, { seat, sessionId, root, planRun: flags.planRun });
   let run;
   let adoption = null;
   if (flags.adopt) {
@@ -321,6 +346,7 @@ function beginCommand(flags) {
     }
     run = newCodeRun({ seat, sessionId, cwd, identity, baseSha: head || emptyTreeSha(root, true), branch, adopted: false, adoptionEvidence: null, commitsInRange: null, candidateCommit: null, candidateTree: null, timeout });
   }
+  run.code.planRunId = plan?.runId ?? null;
   const key = sessionKey(seat, sessionId);
   let busy = null;
   // The run is saved before the ledger names it, so an active entry always has a run that finish or waive can load.
@@ -341,7 +367,7 @@ function beginCommand(flags) {
   const session = updateSession(home, seat, sessionId, (s) => { s.codeRuns.push(run.runId); s.cwd = s.cwd || cwd; return s; });
   if (run.code.adopted) appendAuditRow(home, { type: 'candidate_adopted', eventId: newEventId(), kind: 'code', runId: run.runId, seat, sessionId, generation: session.generation, repoKey: identity.repoKey, baseSha: run.code.baseSha, candidateCommit: head, commitsInRange: run.code.commitsInRange, reason: flags.reason, at: nowIso() });
   upsertStatsRow(home, statsRowFromRun(run));
-  printJson({ ok: true, runId: run.runId, status: run.code.phase, baseSha: run.code.baseSha, branch, candidateCommit: run.code.candidateCommit, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, worktreeRoot: root, repoKey: identity.repoKey, warnings: run.warnings, ...(['opencode', 'cursor'].includes(seat) ? { sessionBinding: `Use the native hook session ID directly${seat === 'opencode' ? ' (the cross-agent-review reminder in your instructions names it)' : ''}, or explicitly bind this manual token with code bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <basis>. If unknown, the first denied commit will supply the native ID and exact command.` } : {}), next: run.code.adopted ? 'review --run <id>' : 'git add -A; git commit -m "<type>: <description>" (separate tool calls), then review --run <id>' });
+  printJson({ ok: true, runId: run.runId, status: run.code.phase, baseSha: run.code.baseSha, branch, candidateCommit: run.code.candidateCommit, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, ...(plan ? { plan } : {}), worktreeRoot: root, repoKey: identity.repoKey, warnings: run.warnings, ...(['opencode', 'cursor'].includes(seat) ? { sessionBinding: `Use the native hook session ID directly${seat === 'opencode' ? ' (the cross-agent-review reminder in your instructions names it)' : ''}, or explicitly bind this manual token with code bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <basis>. If unknown, the first denied commit will supply the native ID and exact command.` } : {}), next: run.code.adopted ? 'review --run <id>' : 'git add -A; git commit -m "<type>: <description>" (separate tool calls), then review --run <id>' });
   return 0;
 }
 
@@ -570,7 +596,7 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
       }
     }
     for (const w of backendRun?.warnings || []) {
-      if (/reviewer diversity is reduced/i.test(w)) run.warnings.push(`round ${roundNo}: ${w}`);
+      if (/reviewer diversity is reduced|^author intent:/i.test(w)) run.warnings.push(`round ${roundNo}: ${w}`);
     }
     run.warnings.push(...nativeWarnings(attempt.agents).map(warning => `round ${roundNo}: ${warning}`));
     attempt.seconds = seconds;
@@ -616,6 +642,12 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   try {
     native = openNative(home, run, attempt, roundNo);
     const finalLane = effectiveFinalLane(run, loadLaneConfig(run.code.worktreeRoot));
+    let plan = null;
+    if (run.code.planRunId) {
+      try { plan = { runId: run.code.planRunId, body: loadRun(home, run.code.planRunId).plan.finalBody }; } catch (e) {
+        updateRun(home, runId, (cur) => { cur.warnings.push(`round ${roundNo}: author intent: reviewers did not see the plan: ${e.message}`); return cur; });
+      }
+    }
     const reviewOpts = {
       local: true,
       repoDir: run.code.worktreeRoot,
@@ -627,6 +659,7 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       outDir: backendDir,
       timeout: run.timeout,
       native,
+      plan,
     };
     if (roundNo >= 2) {
       const incEnabled = incrementalCodeReviewEnabled(home);
@@ -697,6 +730,7 @@ async function reviewCommand(flags) {
   }
   if (flags.timeout) { if (!parseDuration(flags.timeout)) throw usage('--timeout must be a duration like 30m'); updateRun(home, run.runId, (r) => { r.timeout = flags.timeout; return r; }); }
   requireActive(home, run);
+  const plan = flags.planRun === undefined ? undefined : planForCandidate(home, { planRun: flags.planRun });
   if (flags.native) { nativeReviewers(flags, []); run.native = true; }
   const pre = codePreflight(home, run);
   if (!pre.ok) {
@@ -712,7 +746,7 @@ async function reviewCommand(flags) {
     return 0;
   }
   const native = nativeReviewers({ native: run.native }, pre.reviewers);
-  updateRun(home, run.runId, (r) => { r.code.secretScan = { at: nowIso(), clean: true, hits: [], candidateCommit: pre.candidateCommit }; if (run.native) r.native = true; return r; });
+  updateRun(home, run.runId, (r) => { r.code.secretScan = { at: nowIso(), clean: true, hits: [], candidateCommit: pre.candidateCommit }; if (plan !== undefined) r.code.planRunId = plan?.runId ?? null; if (run.native) r.native = true; return r; });
   if (!flags.retry && !flags.resume) startCodeRound(home, run.runId, pre);
   else updateRun(home, run.runId, (r) => { const rd = currentRound(r); if (rd && rd.candidateCommit !== pre.candidateCommit) throw usage(`candidate moved to ${pre.candidateCommit.slice(0, 12)} since round ${rd.round} started; the retry must review the same commit`); return r; });
   updateLedger(home, { repoKey: run.code.repoKey, worktreeRoot: run.code.worktreeRoot, gitDir: run.code.gitDir }, (l) => { if (l.active && l.active.runId === run.runId) { l.active.candidateCommit = pre.candidateCommit; l.active.candidateTree = pre.candidateTree; l.active.phase = 'candidate'; } return l; });
@@ -1121,7 +1155,7 @@ export async function main(argv) {
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
     booleans: ['adopt', 'detach', 'native', 'retry', 'json', 'compact'],
-    values: ['cwd', 'seat', 'session', 'base', 'reason', 'run', 'timeout', 'maxWait', 'round', 'verdicts', 'remote', 'ref', 'kind', 'since', 'attempt', 'mainLane', 'debateLane', 'finalLane', 'selfReview', 'pr', 'hookSession'],
+    values: ['cwd', 'seat', 'session', 'base', 'reason', 'run', 'timeout', 'maxWait', 'round', 'verdicts', 'remote', 'ref', 'kind', 'since', 'attempt', 'mainLane', 'debateLane', 'finalLane', 'selfReview', 'pr', 'hookSession', 'planRun'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }
   if (flags.compact && cmd !== 'wait') throw usage('--compact requires code wait');

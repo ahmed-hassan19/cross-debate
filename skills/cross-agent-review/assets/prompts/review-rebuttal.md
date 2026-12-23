@@ -13,7 +13,7 @@ temp directories; do not run tests or builds. Return exactly one fenced ```json 
 - Position A, the original findings (`F*`):
 {{FINDINGS_JSON}}
 - Position B, verdicts on each `F*` plus any additional findings (`D*`):
-{{DEBATE_JSON}}{{CONTEXT_INDEX}}{{ROUND_CONTEXT}}{{INLINED_INPUTS}}
+{{DEBATE_JSON}}{{CONTEXT_INDEX}}{{AUTHOR_INTENT}}{{ROUND_CONTEXT}}{{INLINED_INPUTS}}
 
 ## Rules
 - Web tools, if you have them, are only for checking outside facts such as library behaviour or a standard; cite
