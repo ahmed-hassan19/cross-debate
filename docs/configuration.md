@@ -5,6 +5,7 @@ Use `npx --yes cross-debate` to change reviewers. Settings live in one global fi
 
 Cross Debate supports four built-in read-only reviewer CLIs: `claude`, `codex`, `opencode`, and `agy` (Antigravity).
 Your seat is your host coding agent, or `other` for an [agent without its own setup](setup.md#agents-without-their-own-setup).
+Your agent can also [start reviewers itself](#native-reviewers).
 
 The installer configures two top-level roles: `lead` (`review-main` and `plan-debate`) and `challenger`
 (`review-debate` and `plan-main`). When you pick reviewers manually, the wizard asks for plan reviewers first,
@@ -66,11 +67,40 @@ a broken seat override fails preflight instead of falling back to the shared lan
 | `config.json` `options.planSessionReuse` (`DEBATE_PLAN_SESSION_REUSE`) | Reuse each plan reviewer's prior CLI session across rounds (`true` by default; set `false` or `DEBATE_PLAN_SESSION_REUSE=0` to start fresh every round) |
 | `config.json` `options.incrementalCodeReview` (`DEBATE_INCREMENTAL_CODE_REVIEW`) | Review small non-contract Round 2+ code amendments incrementally with `.debate-review/round-delta.patch` (`true` by default; set `false` or `DEBATE_INCREMENTAL_CODE_REVIEW=0` to disable) |
 | `config.json` `options.webLookup` (`DEBATE_WEB_LOOKUP`) | Let reviewers check outside facts online ([what each may do](../skills/cross-debate/references/operations.md#web-lookup); `true` by default; set `false` or `DEBATE_WEB_LOOKUP=0` to disable) |
+| `config.json` `options.nativeReviewers` | Inside T3 Code and Orca, let your agent start the reviewers itself ([native reviewers](#native-reviewers); `false` by default) |
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
 | `~/.cache/debate-review/` | Standalone PR and local review artifacts |
 
 `npx --yes cross-debate stats --since 30d` shows local review statistics. Its `gates` section counts how often
 automatic gates denied or blocked an action, grouped by plan or code, hook event, and hook note.
+
+## Native reviewers
+
+Normally cross-debate runs reviewer CLIs in the background. In native mode your agent starts them instead, as threads in
+T3 Code, workers in Orca or its own subagents, so you can watch them work. Cross-debate still writes the briefs, scans
+for secrets, validates the answers and issues the receipt.
+
+There are two ways to turn it on:
+
+- `"options": { "nativeReviewers": true }` uses it for plan and local code reviews inside T3 Code and Orca. The installer asks
+  about it when it finds one of them. In other apps you can then ask your agent for a native review.
+- A native lane always uses it, so that reviewer needs no CLI. `provider` and `model` are both required:
+
+```json
+"lead": { "cli": "native", "provider": "cursor", "model": "model-id" }
+```
+
+Native reviewers are less strict than background ones:
+
+- They load your own settings and instructions, and have the permissions your app gives them. In Orca that can be full access.
+  Cross-debate checks afterwards whether your checkout has changed files, a new commit or another branch, and discards the
+  review if so, but can't prevent it. Your own edits and commits during the review count too.
+- Your agent passes the answer on, so nothing proves which model wrote it. The receipt and the push request say so.
+- GitHub PR reviews never use them. Give a native lane a fallback such as `"fallbacks": [{ "cli": "codex" }]` if you
+  review PRs; `setup doctor` warns when one is missing.
+
+If your agent can't start a reviewer, the review runs in the background when that CLI is installed.
+Versions up to 0.9.1 reject a config file that contains these settings.
 
 ## Optional lanes (`plan-judge` and `review-final`)
 

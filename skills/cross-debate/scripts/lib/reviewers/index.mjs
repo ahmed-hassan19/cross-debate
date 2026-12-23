@@ -40,7 +40,7 @@ function archiveRoleDir(srcDir, destDir) {
  * Returns { implementer, lane, dials } (plus `fallbacks` when configured).
  */
 export function resolveRole(role, { explicit, lane, cwd, home = debateHome() }, shared = {}) {
-  if (explicit === 'opencode') throw new Error(`opencode needs a model, which only a lane supplies; bind it in a lane and pass --${role}-lane <lane> instead of --${role} opencode`);
+  if (explicit === 'opencode' || explicit === 'native') throw new Error(`${explicit} needs a model, which only a lane supplies; bind it in a lane and pass --${role}-lane <lane> instead of --${role} ${explicit}`);
   if (explicit && !Object.hasOwn(CLI_REGISTRY, explicit)) {
     throw new Error(`unsupported reviewer CLI "${explicit}" (expected one of: ${Object.keys(CLI_REGISTRY).join(', ')})`);
   }
@@ -62,7 +62,7 @@ export function resolveRole(role, { explicit, lane, cwd, home = debateHome() }, 
   return withFallbacks({ implementer: entry.implementer, lane, dials: laneDials(entry) });
 }
 
-async function runSingleCandidate({ role, who, brief, cwd, dir, timeout, web, inheritStderr = true }) {
+async function runSingleCandidate({ role, who, brief, cwd, dir, timeout, web, native = null, inheritStderr = true }) {
   if (!Object.hasOwn(CLI_REGISTRY, who.implementer)) {
     throw new Error(`unsupported reviewer "${who.implementer}"; choose one of: ${Object.keys(CLI_REGISTRY).join(', ')}`);
   }
@@ -82,6 +82,7 @@ async function runSingleCandidate({ role, who, brief, cwd, dir, timeout, web, in
     timeout,
     web,
     env: NO_PROJECT_INSTRUCTIONS,
+    native: native && { ...native, role },
     inheritStderr,
   });
   const seconds = run.seconds;
@@ -118,7 +119,7 @@ export async function dispatch({ role, who, brief, cwd, outDir, timeout, web, in
  * Run an ordered candidate chain `[primary, ...fallbacks]` for a role, failing over ONLY on verified
  * terminal `rate_limited` failures. Preserves failed attempts inside `<outDir>/<role>.failovers/`.
  */
-export async function dispatchWithFallback({ role, chain, brief, buildBriefForCandidate, cwd, outDir, timeout, web, inheritStderr = true }) {
+export async function dispatchWithFallback({ role, chain, brief, buildBriefForCandidate, cwd, outDir, timeout, web, native = null, inheritStderr = true }) {
   if (!Array.isArray(chain) || !chain.length) throw new Error(`${role}: at least one reviewer candidate is required`);
   const dir = path.join(outDir, role);
   const archiveRoot = path.join(outDir, `${role}.failovers`);
@@ -131,7 +132,7 @@ export async function dispatchWithFallback({ role, chain, brief, buildBriefForCa
     const built = typeof buildBriefForCandidate === 'function' ? buildBriefForCandidate(candidate) : null;
     const candidateBrief = built && typeof built === 'object' ? built.brief : (built ?? brief);
     const candidateMeta = built && typeof built === 'object' ? built.meta : undefined;
-    const outcome = await runSingleCandidate({ role, who: candidate, brief: candidateBrief, cwd, dir, timeout, web, inheritStderr });
+    const outcome = await runSingleCandidate({ role, who: candidate, brief: candidateBrief, cwd, dir, timeout, web, native, inheritStderr });
     if (outcome.ok) {
       return { text: outcome.text, seconds: outcome.seconds, who: stripRoleFallbacks(candidate), candidateIndex: i, failovers, meta: candidateMeta };
     }

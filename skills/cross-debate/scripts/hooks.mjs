@@ -13,6 +13,7 @@ import {
 } from './lib/common.mjs';
 import { activeApp, appForPushTool, appPushDecision } from './lib/apps.mjs';
 import { needsUserDecision } from './lib/recovery.mjs';
+import { claimReviewerSession, isReviewerSession, pendingRequests } from './lib/reviewers/native.mjs';
 
 const PLAN_GUIDE = path.join(SKILL_DIR, 'references', 'plan.md');
 const CODE_GUIDE = path.join(SKILL_DIR, 'references', 'code.md');
@@ -24,7 +25,7 @@ const DEADLINE_MS = 8000;
 // parse(payload) → { sessionId, cwd, permissionMode, tool: 'shell'|'app_push'|'exit_plan'|null, command, toolCwd, transcriptPath,
 // toolName and toolInput for app_push (a desktop app's own push tool, see lib/apps.mjs),
 // subagent, stopHookActive, lastMessage }, plus prompt (null: no new user prompt) from hosts whose reminder event fires
-// per model call, and unsettled when a Stop is not the end of a turn. render(event, { kind: 'deny'|'block'|'context', text }) → host output.
+// per model call, promptText (what the user or another agent wrote), and unsettled when a Stop is not the end of a turn. render(event, { kind: 'deny'|'block'|'context', text }) → host output.
 
 function commandFromToolInput(input) {
   if (typeof input === 'string') return input;
@@ -46,7 +47,7 @@ function agentParse(agent, payload, subagent, { includeBackgroundTasks = false }
     sessionId: payload.session_id, cwd: str(payload.cwd), permissionMode: payload.permission_mode ?? null, tool, toolName: payload.tool_name, toolInput,
     command: tool === 'shell' ? commandFromToolInput(payload.tool_input) : null, toolCwd: str(input.cwd) || str(input.workdir),
     transcriptPath: str(payload.transcript_path), subagent, stopHookActive: Boolean(payload.stop_hook_active),
-    lastMessage: payload.last_assistant_message ?? null,
+    lastMessage: payload.last_assistant_message ?? null, promptText: str(payload.prompt),
     backgroundTasks: includeBackgroundTasks && Array.isArray(payload.background_tasks) ? payload.background_tasks : [],
   };
 }
@@ -73,7 +74,7 @@ export const HOSTS = {
   opencode: {
     events: { 'session.start': 'SessionStart', 'session.prompt': 'UserPromptSubmit', 'tool.execute.before': 'PreToolUse', 'session.idle': 'Stop' },
     planGate: 'stop',
-    parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: p.agent === 'plan' ? 'plan' : null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: Boolean(p.parentID), stopHookActive: p.stopHookActive === true, lastMessage: str(p.lastMessage) }),
+    parse: p => ({ sessionId: p.sessionID, cwd: str(p.directory), permissionMode: p.agent === 'plan' ? 'plan' : null, tool: p.tool === 'bash' || p.tool === 'shell' ? 'shell' : null, cwdUnknown: p.cwdUnknown === true, command: commandFromToolInput(p.args), toolCwd: str(p.args?.workdir), transcriptPath: null, subagent: Boolean(p.parentID), stopHookActive: p.stopHookActive === true, lastMessage: str(p.lastMessage), promptText: str(p.promptText) }),
     render: (_event, { kind, text }) => (kind === 'deny' ? { deny: true, reason: text } : kind === 'block' ? { block: true, reason: text } : { context: text }),
   },
   // Experimental. PreInvocation runs before every model call and its counter also restarts when a subagent reports back,
@@ -89,7 +90,7 @@ export const HOSTS = {
         tool: p.toolCall?.name === 'run_command' ? 'shell' : null, command: str(p.toolCall?.args?.CommandLine), toolCwd: str(p.toolCall?.args?.Cwd), transcriptPath: str(p.transcriptPath),
         subagent, stopHookActive: p.continuationActive === true,
         // agy stops again when background work ends, but a dev server never does: only a subagent's work is waited for.
-        unsettled: (p.fullyIdle === false && delegated === true) || Boolean(p.error) || ['ERROR', 'USER_CANCELED'].includes(p.terminationReason), prompt, lastMessage: lastMessage ?? null,
+        unsettled: (p.fullyIdle === false && delegated === true) || Boolean(p.error) || ['ERROR', 'USER_CANCELED'].includes(p.terminationReason), prompt, promptText: str(p.lastUserInput), lastMessage: lastMessage ?? null,
       };
     },
     render: (_event, { kind, text }) => (kind === 'deny' ? { decision: 'deny', reason: text } : kind === 'block' ? { decision: 'continue', reason: text } : { injectSteps: [{ systemMessage: { systemMessage: text } }] }),
@@ -129,14 +130,19 @@ function onUserPromptSubmit({ host, seat, sessionId, cwd, input, home, env, gitO
     });
     if (ownsCandidate(ledger.active, key)) active = ledger.active;
   }
+  // A reviewer another agent started must not cross-review the plan it is reviewing.
+  claimReviewerSession(home, { promptText: input.promptText, seat, sessionId, ownRunId: active?.runId });
+  const reviewing = isReviewerSession(home, seat, sessionId);
   const planMode = input.permissionMode === 'plan';
+  if (planMode && reviewing) return { output: null, note: 'reviewer session: no plan reminder' };
   if (planMode) return { output: context(planReminder(host, seat, sessionId, cwd)), note: 'plan reminder' };
   const app = activeApp(env);
-  const reminders = [...(app && !app.hasPlanMode ? [appPlanReminder(app, seat, sessionId, cwd)] : []), codeReminder(seat, sessionId, cwd, active)];
+  const reminders = [...(app && !app.hasPlanMode && !reviewing ? [appPlanReminder(app, seat, sessionId, cwd)] : []), codeReminder(seat, sessionId, cwd, active)];
   return { output: context(reminders.join('\n')), note: 'code reminder' };
 }
 function exitPlanGate({ seat, sessionId, cwd, input, home, now }) {
   if (input.permissionMode !== 'plan') return { output: null, note: 'not plan mode' };
+  if (isReviewerSession(home, seat, sessionId)) return { output: null, note: 'reviewer session: no plan gate' };
   const session = loadSession(home, seat, sessionId);
   const generation = session ? session.generation : 0;
   const runs = session ? session.planRuns : [];
@@ -179,6 +185,7 @@ function onPreToolUse(ctx) {
   return { output: null, note: decision.approvalId ? `push permitted under approval ${decision.approvalId}` : 'pass' };
 }
 function planStopGate({ seat, sessionId, input, home, now }) {
+  if (isReviewerSession(home, seat, sessionId)) return { output: null, note: 'reviewer session: no plan gate' };
   const once = (reason) => (input.stopHookActive ? { output: null, note: `already blocked once: ${reason}` } : { output: block(`debate-plan: ${reason}. Finish the plan with ${plan('finish --run <run-id> --plan -')} (see ${PLAN_GUIDE}) and emit the finished body with its review block inside proposed_plan.`), note: 'blocked' });
   const extracted = extractProposedPlan(input.lastMessage);
   if (extracted.error) return once(extracted.error);
@@ -260,9 +267,15 @@ function matchingReviewBackgroundTask(backgroundTasks, runId, home) {
   }
   return null;
 }
-/** Allow Claude to pause its turn while a host-managed background shell task is running this active review. */
+/**
+ * Allow a turn to pause while the active review runs elsewhere: in a background shell task Claude manages, or in
+ * reviewers the agent started, once it has been given every request that is waiting for an answer.
+ */
 function backgroundReviewPass(home, active, sessionKeyValue, backgroundTasks) {
-  if (!active?.runId || !ownsCandidate(active, sessionKeyValue) || !backgroundTasks?.length) return null;
+  if (!active?.runId || !ownsCandidate(active, sessionKeyValue)) return null;
+  const requests = pendingRequests(home, active.runId);
+  if (requests.length) return requests.every(request => request.handedOutAt) ? { output: null, note: 'waiting for reviewers the agent started' } : null;
+  if (!backgroundTasks?.length) return null;
   let run;
   try { run = loadRun(home, active.runId); } catch { return null; }
   if (!run || run.kind !== 'code') return null;
@@ -299,6 +312,12 @@ function activeCodeRunHint(home, active, isAwaitingCommit) {
   const label = `active candidate run ${run.runId} (this session)`;
 
   if (run.status === 'running' && attempt?.status === 'running') {
+    if (isPidAlive(attempt.pid) && attempt.native) {
+      return {
+        reason: `${label} needs reviewers that you start. Get the next request with ${code(`wait --run ${run.runId} --max-wait 180s --compact`)}, start its reviewer and submit the answer. You may end the turn once wait has given you every pending request; do not start another review.`,
+        note: 'blocked: native reviewer to start',
+      };
+    }
     if (isPidAlive(attempt.pid)) {
       return {
         reason: `${label} has a review attempt running in the background (round ${round.round}, attempt ${attempt.attempt}). Wait for that review to complete; do not start another review or use defer to bypass the active review.`,

@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
   HOST_LABELS, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
-  hookEntries, mergeHooks, opencodePlugin, chooseReviewers, reviewerReadiness,
+  hookEntries, mergeHooks, opencodePlugin, chooseReviewers, hasOnlyNativeReviewers, reviewerReadiness,
 } from '../skills/cross-debate/scripts/setup.mjs';
 import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-debate/scripts/lib/common.mjs';
 import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, parseConfigDocument } from '../skills/cross-debate/scripts/lib/config.mjs';
@@ -193,7 +193,6 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
   try {
     if (!onPath('git')) throw new Error('Install Git, then rerun cross-debate.');
     const available = reviewerCLIs.filter(onPath);
-    if (!available.length) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-debate.');
     const homes = hostHomes();
     const detected = Object.keys(HOST_LABELS).filter(host => fs.existsSync(homes[host]) || onPath(host === 'cursor' ? 'cursor-agent' : host));
     const hosts = await ask('multiselect', {
@@ -203,8 +202,9 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
     const configBefore = read(globalConfigPath());
     const checked = parseConfigDocument(configBefore || json({ version: CONFIG_VERSION }));
     if (!checked.ok) throw new Error(checked.error);
+    if (!available.length && !hasOnlyNativeReviewers(checked.document)) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-debate.');
     const config = await chooseReviewers(ui, { available, current: checked.document });
-    const describe = lane => [lane.implementer, lane.model || 'CLI default model', lane.effort || lane.variant].filter(Boolean).join(' / ');
+    const describe = lane => [lane.implementer, lane.provider, lane.model || 'CLI default model', lane.effort || lane.variant].filter(Boolean).join(' / ');
     const scope = repositoryScope(cwd);
     const readiness = await reviewerReadiness(cwd, { globalConfig: config, seats: hosts });
     if (!readiness.ok) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.error).join('\n'));
@@ -229,6 +229,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
         ...(lanes[`plan-debate-${h}`] ? [`${labels[h]} plans: second opinion from ${describe(lanes[`plan-debate-${h}`])}`] : []),
       ]),
       ...(sameModel.length ? [`The Lead reviewer and Challenger use the same model (${sameModel.join(', ')}), so they'll tend to make the same mistakes. Pick different families if you can.`] : []),
+      ...(readiness.pullRequestGaps.length ? [`GitHub PR reviews will not run: ${readiness.pullRequestGaps.join(', ')} has only native reviewers. Add a fallback with a CLI to use them.`] : []),
       `Current directory: ${scope.identity ? `${compact(scope.identity.worktreeRoot)} (${scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? 'automatic reviews on' : 'explicit opt-out'})` : 'not a Git repository; no automatic reviews here'}`,
       'Automatic reviews run in every Git project by default and consume reviewer-provider usage.',
       'Updating activates existing Git projects unless they already have an explicit opt-out.',

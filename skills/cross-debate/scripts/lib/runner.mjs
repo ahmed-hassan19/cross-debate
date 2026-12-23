@@ -250,9 +250,9 @@ export function registerActiveRun(entry) {
 const FINGERPRINT_UNREADABLE = '<unreadable>';
 const FINGERPRINT_DIRECTORY = '<directory>';
 
-function gitRepoRoot(cwd) {
+function gitRevParse(cwd, ...args) {
   try {
-    return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    return execFileSync('git', ['rev-parse', ...args], {
       cwd,
       encoding: 'utf8',
       timeout: 10_000,
@@ -263,6 +263,10 @@ function gitRepoRoot(cwd) {
     return null;
   }
 }
+
+const gitRepoRoot = cwd => gitRevParse(cwd, '--show-toplevel');
+/** The commit and the branch, which `git status` does not compare. */
+const gitHead = cwd => gitRevParse(cwd, 'HEAD', '--symbolic-full-name', 'HEAD');
 
 function gitStatusEntries(cwd) {
   try {
@@ -458,6 +462,15 @@ export function evaluateReadOnlyTripwire(snapshot, cwd) {
   if (porcelainMoved || changed.length > 0) return true;
   if (snapshot.beforeTree === null || afterTree === null || !complete) return null;
   return false;
+}
+
+/** Watch several trees as one: the returned check is true when any of them changed, or got another commit or branch, null when one can't be compared, else false. */
+export function watchTrees(dirs, excludedPaths = []) {
+  const trees = dirs.map(dir => ({ dir, head: gitHead(dir), snapshot: captureReadOnlyTripwire(dir, excludedPaths) }));
+  return () => {
+    const changed = trees.map(({ dir, head, snapshot }) => gitHead(dir) !== head || evaluateReadOnlyTripwire(snapshot, dir));
+    return changed.includes(true) ? true : changed.includes(null) ? null : false;
+  };
 }
 
 // ---------- shared extraArgs parser ----------

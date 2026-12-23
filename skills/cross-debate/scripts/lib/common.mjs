@@ -72,6 +72,8 @@ export function onPath(name) {
     try { fs.accessSync(path.join(dir, name), fs.constants.X_OK); return true; } catch { return false; }
   });
 }
+/** Whether a lane's reviewer can start here. A native one has no CLI: the agent starts it. */
+export const reviewerInstalled = implementer => implementer === 'native' || onPath(implementer);
 /** True when a parent directory of `rel` under `root` is a symlink. */
 export function hasSymlinkParent(root, rel, { strict = false } = {}) {
   const parts = rel.split('/').filter(Boolean);
@@ -1026,7 +1028,7 @@ export function opencodeHasSessionHooks() {
 /** Forget the probed version; for tests that swap the opencode binary within one process. */
 export function resetOpencodeMajor() { opencodeVersionProbe = undefined; }
 /** Lane dials that still apply to a read-only review (timeout comes from the command, the rest is read-only). */
-export const DIAL_FLAGS = { model: '--model', effort: '--effort', variant: '--variant' };
+export const DIAL_FLAGS = { provider: '--provider', model: '--model', effort: '--effort', variant: '--variant' };
 export function laneDials(entry) {
   return Object.fromEntries(Object.keys(DIAL_FLAGS).filter(field => entry?.[field] !== undefined).map(field => [field, entry[field]]));
 }
@@ -1198,6 +1200,18 @@ export function prepareCodexIsolation({ implementer, extraArgs = [], env = proce
 }
 /** Run one native read-only reviewer asynchronously. Returns Promise<{ exitCode, signal, stderrTail, result, seconds }>. */
 export async function runRelayAsync(options) {
+  if (options.native && (options.native.all || options.implementer === 'native')) {
+    const { runNative } = await import('./reviewers/native.mjs');
+    const asked = await runNative({ ...options, web: reviewerWebAccess(options.web) });
+    if (!asked.notStarted) return asked;
+    const background = await runRelayAsync({ ...options, native: null });
+    const file = path.join(options.outDir, 'result.json');
+    const result = readJsonIfExists(file);
+    if (!result) return background;
+    const noted = { ...result, nativeFailure: asked.notStarted };
+    writeJson(file, noted);
+    return { ...background, result: noted };
+  }
   const web = reviewerWebAccess(options.web);
   if (options.implementer === 'codex') {
     const { runCodex } = await import('./reviewers/codex.mjs');
@@ -1369,6 +1383,12 @@ export function usageFromRelayDir(implementer, dir, parsedResult = undefined) {
   const result = parsedResult !== undefined ? parsedResult : readJsonIfExists(path.join(dir, 'result.json'));
   const out = { usage: null, cost: null, sessionId: null, coverage: 'unreported', status: result ? result.status : 'missing' };
   if (!result) return out;
+  if (result.nativeFailure) out.nativeFailure = result.nativeFailure;
+  if (result.transport === 'native') {
+    // The agent started this reviewer, so its usage and session are the app's to know.
+    const { transport, requestId, requestedProvider, provider, authorization, readOnlyViolation } = result;
+    return { ...out, transport, requestId, requestedProvider, provider, authorization, coverage: readOnlyViolation === true ? 'violation' : readOnlyViolation === false ? 'complete' : 'incomplete' };
+  }
   if (implementer === 'claude') {
     const u = result.usage;
     if (u && typeof u.input_tokens === 'number') {

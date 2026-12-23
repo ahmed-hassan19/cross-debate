@@ -2,7 +2,7 @@
 name: cross-debate
 description: Cross-agent debate review for coding plans and code. Cross-review final plans before they are presented, review a local candidate commit before completion with an explicit-approval push gate, and run two-model reviews of GitHub PRs or working trees. Automatic in Git repositories by default; anywhere on explicit request.
 license: MIT
-compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex, opencode or agy); gh for PR review and branch-delete approval. Claude Code, Codex, OpenCode 2.2.1+ and Antigravity's agy (experimental) are fully gated; OpenCode 1.x, 2.x builds without session hooks, and Cursor (experimental) get the Git gate only; other agents that read ~/.agents/skills run reviews on request.
+compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex, opencode or agy) or an agent that can start its own reviewers (native mode); gh for PR review and branch-delete approval. Claude Code, Codex, OpenCode 2.2.1+ and Antigravity's agy (experimental) are fully gated; OpenCode 1.x, 2.x builds without session hooks, and Cursor (experimental) get the Git gate only; other agents that read ~/.agents/skills run reviews on request.
 ---
 # cross-debate
 
@@ -15,10 +15,17 @@ Standalone PR/local review relays backend findings without an orchestrator verdi
 Resolve `<cross-debate-dir>` to the installed directory containing this SKILL.md, using the path the current skill
 catalog shows (keep a symlinked catalog path as it is). Every command runs through the one entrypoint:
 
-    node "<cross-debate-dir>/scripts/debate.mjs" <plan|code|review|scope|stats|setup> ...
+    node "<cross-debate-dir>/scripts/debate.mjs" <plan|code|review|native|scope|stats|setup> ...
 
 Replace placeholders with actual values and quote the literal absolute entrypoint path so native permission
 allowlists match. Do not assume a username, home directory, or skill installation root.
+
+## Choose a mode
+
+- **Background reviewers** are the default. `debate.mjs` starts the reviewer CLIs itself, isolated and read-only.
+- **Native mode** has you start the reviewers with your app's own threads, workers or subagents and hand back their
+  answers, with the same briefs, checks and receipts. It applies only when the user's config turns it on. You notice it when
+  `plan wait` or `code wait` returns `nativeRequests`: then follow [references/native.md](references/native.md).
 
 ## Scope
 
@@ -41,6 +48,7 @@ allowlists match. Do not assume a username, home directory, or skill installatio
 | A final plan is ready (plan mode, a plan the user asked to cross-review, or any plan you present for approval in an app without plan mode, such as T3 Code) | [references/plan.md](references/plan.md) |
 | Implementation is done, or a push or merged-branch delete is requested | [references/code.md](references/code.md) |
 | The user asks for a review of a GitHub PR or the working tree | [references/review.md](references/review.md) |
+| `wait` returns `nativeRequests`, or the user asks to start the reviewers natively | [references/native.md](references/native.md) |
 | Scope, dirty artifacts, reviewer failure and recovery, hooks, hosts | [references/operations.md](references/operations.md) |
 | Lanes missing, hooks absent, or install problems | run `setup doctor`; direct the user to the installer in their own terminal if configuration is needed |
 
@@ -54,6 +62,7 @@ with `run_in_background: true`; on completion it reads the result with `wait --r
 task output file is not pure JSON), or the printed output for `review`. For `plan` and `code` reviews every other host
 adds `--detach` and polls with `wait --run "<run>" --max-wait 180s --compact` (returning immediately on completion);
 `review` has no detach mode, so other hosts run it in the foreground with a long command timeout.
+In native mode `plan review`, `plan judge` and `code review` always detach, on Claude too: poll with `wait --max-wait 180s --compact`.
 Add `--compact` to `plan wait`, `code wait`, and file-backed `plan finish` commands on every host. Never start a duplicate review while one is running.
 
 ## Setup commands

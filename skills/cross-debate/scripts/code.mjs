@@ -25,6 +25,7 @@ import {
   requireFinishDecision, resolveReviewOverride, resolveFallbackChain, modelIdentity, orchestratorModel,
   currentRound, currentAttempt, setAttemptPid, waitForReview,
 } from './lib/recovery.mjs';
+import { handOutRequests, hasNewRequests, nativeReceipt, nativeReviewers, nativeWarnings, openNative } from './lib/reviewers/native.mjs';
 
 const DEFAULT_TIMEOUT = '30m';
 export const TERMINAL_OUTCOMES = new Set(['passed', 'waived']);
@@ -35,7 +36,7 @@ Usage:
   bind-session --run <id> --seat <seat> --session <workflow-id> --hook-session <native-id> --reason <text>
   begin --cwd <dir> --seat <seat> --session <id> [--base <commit>]
   begin --cwd <dir> --seat <seat> --session <id> --adopt [--base <commit>] --reason <unpublished-evidence>
-  review --run <id> [--detach] [--timeout 30m] [--retry]
+  review --run <id> [--detach] [--native] [--timeout 30m] [--retry]
   resume --run <id> --seat <seat> --session <id> --reason "user authorized: <quote>" [--main-lane <lane>] [--debate-lane <lane>] [--final-lane <lane>] [--detach]
   wait --run <id> [--max-wait 180s] [--compact]
   verdict --run <id> --round <n> --verdicts <file>
@@ -47,6 +48,7 @@ Usage:
   stats [--kind plan|code] [--seat <seat>] [--since 30d] [--json]
 
 Seats: ${SEATS.join('|')}.
+--native asks the agent to start the reviewers; it needs options.nativeReviewers in the user's config (native --help).
 
 Environment: DEBATE_HOME (default ~/.local/share/debate). --help never launches a model.
 `;
@@ -191,6 +193,7 @@ export function compactCodeDoc(doc) {
     implementer: a.implementer,
     model: a.model,
     ...(a.servedModel && a.servedModel !== a.model ? { servedModel: a.servedModel } : {}),
+    ...(a.transport ? { transport: a.transport, provider: a.provider } : {}),
     status: a.status,
     seconds: a.seconds,
     coverage: a.coverage,
@@ -381,6 +384,7 @@ export function codePreflight(home, run, { skipLanes = false } = {}) {
   try { diff = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', `${run.code.baseSha}..${candidateCommit}`, '--']).stdout; } catch (e) { return { ok: false, status: 'unsupported_state', reason: `secret scan failed: ${e.message}`, warnings }; }
   const hits = scanDiffForSecrets(diff);
   if (hits.length) return { ok: false, status: 'secrets_detected', reason: `${hits.length} potential secret(s) in the outgoing diff; inspect the locations, correct the candidate, amend, and review again`, hits, candidateCommit, candidateTree, warnings };
+  const reviewers = [];
   if (!skipLanes) {
     let config;
     let settings;
@@ -393,18 +397,18 @@ export function codePreflight(home, run, { skipLanes = false } = {}) {
       const chosen = run.laneOverrides?.[stage] || lane;
       try {
         const selected = resolveReviewOverride(root, chosen, { globalOnly: true, config });
-        resolveFallbackChain(root, chosen, { config, settings, primaryImplementer: selected.reviewer.implementer });
+        reviewers.push(selected.reviewer, ...resolveFallbackChain(root, chosen, { config, settings, primaryImplementer: selected.reviewer.implementer }));
       } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     }
     const finalLane = effectiveFinalLane(run, config);
     if (finalLane) {
       try {
         const selected = resolveReviewOverride(root, finalLane, { globalOnly: true, config });
-        resolveFallbackChain(root, finalLane, { config, settings, primaryImplementer: selected.reviewer.implementer });
+        reviewers.push(selected.reviewer, ...resolveFallbackChain(root, finalLane, { config, settings, primaryImplementer: selected.reviewer.implementer }));
       } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     }
   }
-  return { ok: true, candidateCommit, candidateTree, root, warnings, hits: [] };
+  return { ok: true, candidateCommit, candidateTree, root, warnings, hits: [], reviewers };
 }
 
 // ---------- rounds, backend, ingest ----------
@@ -431,7 +435,7 @@ export function startCodeRound(home, runId, pre) {
     return run;
   });
 }
-export function startCodeAttempt(home, runId, { retry = false, resume = null, pid = null } = {}) {
+export function startCodeAttempt(home, runId, { retry = false, resume = null, pid = null, native = null } = {}) {
   return updateRun(home, runId, (run) => {
     if (resume) {
       authorizeResume(run, resume, home);
@@ -465,7 +469,7 @@ export function startCodeAttempt(home, runId, { retry = false, resume = null, pi
     }));
     const dir = path.join(`round-${round.round}`, `attempt-${attemptNo}`);
     fs.mkdirSync(path.join(runDir(home, runId), dir, 'backend'), { recursive: true, mode: 0o700 });
-    round.attempts.push({ attempt: attemptNo, resumed: Boolean(resume), laneOverrides: run.laneOverrides ?? null, reviewers, status: 'running', startedAt: nowIso(), finishedAt: null, pid, dir, agents: [], seconds: null, error: null, failure: null, warnings: [], backend: null });
+    round.attempts.push({ attempt: attemptNo, resumed: Boolean(resume), laneOverrides: run.laneOverrides ?? null, reviewers, status: 'running', startedAt: nowIso(), finishedAt: null, pid, dir, native, agents: [], seconds: null, error: null, failure: null, warnings: [], backend: null });
     run.status = 'running';
     return run;
   });
@@ -519,7 +523,7 @@ export function joinBackendFindings(backendRun, roundNo) {
 function agentRecordFromDir(stage, dir, role, secondsFallback, { supersededByFailover = false } = {}) {
   const implementer = role ? role.implementer : null;
   const parsed = readJsonIfExists(path.join(dir, 'result.json'));
-  const info = usageFromRelayDir(implementer, dir, parsed);
+  const { usage, cost, sessionId, coverage, status, ...transport } = usageFromRelayDir(implementer, dir, parsed);
   const result = parsed || {};
   const seconds = secondsFallback ?? (result.startedAt && result.finishedAt ? Math.round((Date.parse(result.finishedAt) - Date.parse(result.startedAt)) / 1000) : null);
   const failureKind = result.status === 'timeout' ? 'timeout' : 'backend';
@@ -529,7 +533,7 @@ function agentRecordFromDir(stage, dir, role, secondsFallback, { supersededByFai
     model: result.model ?? requested, ...modelIdentity(dir, requested, parsed),
     failureDetails: result.status !== 'completed' ? failureDetails(result, failureKind, '', stage) : null,
     dials: { effort: result.effort ?? null, variant: result.variant ?? null },
-    sessionId: info.sessionId, seconds, usage: info.usage, cost: info.cost, coverage: info.coverage, status: info.status,
+    sessionId, seconds, usage, cost, coverage, status, ...transport,
     ...(supersededByFailover ? { supersededByFailover: true } : {}),
   };
 }
@@ -568,6 +572,7 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     for (const w of backendRun?.warnings || []) {
       if (/reviewer diversity is reduced/i.test(w)) run.warnings.push(`round ${roundNo}: ${w}`);
     }
+    run.warnings.push(...nativeWarnings(attempt.agents).map(warning => `round ${roundNo}: ${warning}`));
     attempt.seconds = seconds;
     attempt.backend = { dir: backendDir, exitCode, baseSha: backendRun && backendRun.base ? backendRun.base.sha : null, snapshotCommit: backendRun ? backendRun.snapshotCommit ?? null : null, finishedAt: backendRun ? backendRun.finishedAt ?? null : null };
     if (attempt.agents.some(a => a.coverage === 'violation')) { failAttempt(run, round, attempt, 'read_only_violation', 'a reviewer relay reported a read-only violation; output rejected'); return run; }
@@ -607,7 +612,9 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   if (!round || !attempt || attempt.status !== 'running') throw usage(`round ${roundNo} attempt ${attemptNo} is not running`);
   const attemptDir = path.join(runDir(home, runId), attempt.dir);
   const backendDir = path.join(attemptDir, 'backend');
+  let native = null;
   try {
+    native = openNative(home, run, attempt, roundNo);
     const finalLane = effectiveFinalLane(run, loadLaneConfig(run.code.worktreeRoot));
     const reviewOpts = {
       local: true,
@@ -619,6 +626,7 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       globalLanesOnly: true,
       outDir: backendDir,
       timeout: run.timeout,
+      native,
     };
     if (roundNo >= 2) {
       const incEnabled = incrementalCodeReviewEnabled(home);
@@ -658,10 +666,10 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       if (at && at.status === 'running') failAttempt(cur, rd, at, 'internal', e.message);
       return cur;
     });
-  }
+  } finally { native?.close(); }
 }
 export function waitForCodeRun(home, runId, maxWaitMs) {
-  return waitForReview(home, runId, maxWaitMs);
+  return waitForReview(home, runId, maxWaitMs, { wake: () => hasNewRequests(home, runId) });
 }
 
 async function reviewCommand(flags) {
@@ -689,6 +697,7 @@ async function reviewCommand(flags) {
   }
   if (flags.timeout) { if (!parseDuration(flags.timeout)) throw usage('--timeout must be a duration like 30m'); updateRun(home, run.runId, (r) => { r.timeout = flags.timeout; return r; }); }
   requireActive(home, run);
+  if (flags.native) { nativeReviewers(flags, []); run.native = true; }
   const pre = codePreflight(home, run);
   if (!pre.ok) {
     const cur = updateRun(home, run.runId, (r) => {
@@ -702,14 +711,15 @@ async function reviewCommand(flags) {
     printJson(codeDoc(cur, { status: pre.status, error: pre.reason, secretHits: pre.hits ?? [], roundConsumed: false }));
     return 0;
   }
-  updateRun(home, run.runId, (r) => { r.code.secretScan = { at: nowIso(), clean: true, hits: [], candidateCommit: pre.candidateCommit }; return r; });
+  const native = nativeReviewers({ native: run.native }, pre.reviewers);
+  updateRun(home, run.runId, (r) => { r.code.secretScan = { at: nowIso(), clean: true, hits: [], candidateCommit: pre.candidateCommit }; if (run.native) r.native = true; return r; });
   if (!flags.retry && !flags.resume) startCodeRound(home, run.runId, pre);
   else updateRun(home, run.runId, (r) => { const rd = currentRound(r); if (rd && rd.candidateCommit !== pre.candidateCommit) throw usage(`candidate moved to ${pre.candidateCommit.slice(0, 12)} since round ${rd.round} started; the retry must review the same commit`); return r; });
   updateLedger(home, { repoKey: run.code.repoKey, worktreeRoot: run.code.worktreeRoot, gitDir: run.code.gitDir }, (l) => { if (l.active && l.active.runId === run.runId) { l.active.candidateCommit = pre.candidateCommit; l.active.candidateTree = pre.candidateTree; l.active.phase = 'candidate'; } return l; });
-  const started = startCodeAttempt(home, run.runId, { retry: flags.retry === true, resume: flags.resume ? flags : null, pid: flags.detach ? null : process.pid });
+  const started = startCodeAttempt(home, run.runId, { retry: flags.retry === true, resume: flags.resume ? flags : null, pid: flags.detach || native ? null : process.pid, native });
   const round = currentRound(started);
   const attempt = currentAttempt(round);
-  if (flags.detach) {
+  if (flags.detach || native) {
     const logPath = path.join(runDir(home, run.runId), attempt.dir, 'worker.log');
     const pid = spawnDetached(CLI, ['code', '_worker', '--run', run.runId, '--round', String(round.round), '--attempt', String(attempt.attempt)], logPath);
     setAttemptPid(home, run.runId, round.round, attempt.attempt, pid);
@@ -722,7 +732,8 @@ async function reviewCommand(flags) {
 function waitCommand(flags) {
   const maxWait = parseDuration(flags.maxWait || '180s');
   if (!maxWait) throw usage('--max-wait must be a duration like 180s');
-  const doc = codeDoc(waitForCodeRun(debateHome(), validateRunId(flags.run), maxWait));
+  const run = waitForCodeRun(debateHome(), validateRunId(flags.run), maxWait);
+  const doc = codeDoc(run, handOutRequests(debateHome(), run.runId));
   printJson(flags.compact ? compactCodeDoc(doc) : doc, Boolean(flags.compact));
   return 0;
 }
@@ -861,8 +872,8 @@ function finishCommand(flags) {
   if (run.kind !== 'code') throw usage(`run ${run.runId} is a ${run.kind} run`);
   if (run.status === 'finished' || (run.status === 'continue' && run.outcome === 'blocked')) {
     const identity = TERMINAL_OUTCOMES.has(run.outcome) ? repoIdentity(run.cwd) : null;
-    if (identity && identity.repoKey === run.code.repoKey) closeCandidate(home, run, identity, run.outcome, run.code.unreviewedAmendment ? { unreviewedAmendment: true, reviewedCommit: run.code.reviewedCommit } : {});
-    printJson({ ok: true, runId: run.runId, outcome: run.outcome, candidateCommit: run.code.candidateCommit, unreviewedAmendment: run.code.unreviewedAmendment === true, repeated: true, warnings: run.warnings }); upsertStatsRow(home, statsRowFromRun(run)); return 0; }
+    if (identity && identity.repoKey === run.code.repoKey) closeCandidate(home, run, identity, run.outcome, { ...(run.code.unreviewedAmendment ? { unreviewedAmendment: true, reviewedCommit: run.code.reviewedCommit } : {}), ...nativeReceipt(run) });
+    printJson({ ok: true, runId: run.runId, outcome: run.outcome, candidateCommit: run.code.candidateCommit, unreviewedAmendment: run.code.unreviewedAmendment === true, ...nativeReceipt(run), repeated: true, warnings: run.warnings }); upsertStatsRow(home, statsRowFromRun(run)); return 0; }
   if (['running', 'awaiting_verdict', 'round_open', 'continue'].includes(run.status)) throw usage(`run ${run.runId} is ${run.status}; ${run.status === 'awaiting_verdict' ? 'record the verdict first' : 'a review attempt is open'}`);
   const identity = requireRunIdentity(run);
   const ledger = requireActive(home, run);
@@ -891,10 +902,10 @@ function finishCommand(flags) {
     cur.orchestratorUsage = orchestratorUsageFromTranscript(session ? session.transcriptPath : null, cur.createdAt, now);
     return cur;
   });
-  closeCandidate(home, finished, identity, outcome, unreviewedAmendment ? { unreviewedAmendment: true, reviewedCommit: finished.code.reviewedCommit } : {});
+  closeCandidate(home, finished, identity, outcome, { ...(unreviewedAmendment ? { unreviewedAmendment: true, reviewedCommit: finished.code.reviewedCommit } : {}), ...nativeReceipt(finished) });
   upsertStatsRow(home, statsRowFromRun(finished));
   const last = currentRound(finished);
-  printJson({ ok: true, runId: run.runId, outcome, candidateCommit: state.head, candidateTree: tree, baseSha: run.code.baseSha, branch: run.code.branch, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, rounds: finished.rounds.length, unresolvedFindings: unresolvedBlockers(finished), checks: finished.code.checks, unreviewedAmendment, candidateClosed: TERMINAL_OUTCOMES.has(outcome), warnings: [...finished.warnings, ...(last ? last.warnings : [])], note: 'the candidate commit remains local; pushing requires approve-push after explicit user approval' });
+  printJson({ ok: true, runId: run.runId, outcome, candidateCommit: state.head, candidateTree: tree, baseSha: run.code.baseSha, branch: run.code.branch, adopted: run.code.adopted, commitsInRange: run.code.commitsInRange, rounds: finished.rounds.length, unresolvedFindings: unresolvedBlockers(finished), checks: finished.code.checks, unreviewedAmendment, ...nativeReceipt(finished), candidateClosed: TERMINAL_OUTCOMES.has(outcome), warnings: [...finished.warnings, ...(last ? last.warnings : [])], note: 'the candidate commit remains local; pushing requires approve-push after explicit user approval' });
   return 0;
 }
 function waiveCommand(flags) {
@@ -927,7 +938,7 @@ function waiveCommand(flags) {
     if (abandoned) cur.code.phase = 'abandoned';
     return cur;
   });
-  if (!abandoned) closeCandidate(home, finished, identity, 'waived', { waiverEventId: waiver.eventId });
+  if (!abandoned) closeCandidate(home, finished, identity, 'waived', { waiverEventId: waiver.eventId, ...nativeReceipt(finished) });
   updateLedger(home, identity, (l) => {
     if (abandoned && l.active?.runId === run.runId) {
       l.active = null;
@@ -938,7 +949,7 @@ function waiveCommand(flags) {
   });
   appendAuditRow(home, { type: 'waiver', eventId: waiver.eventId, kind: 'code', runId: run.runId, seat: run.seat, sessionId: run.sessionId, generation: waiver.generation, repoKey: identity.repoKey, commitSha: state.head, waivedFrom: waiver.waivedFrom, reason: flags.reason, at: now });
   upsertStatsRow(home, statsRowFromRun(finished));
-  printJson({ ok: true, runId: run.runId, outcome: finished.outcome, waivedFrom: waiver.waivedFrom, candidateCommit: finished.code.candidateCommit, waiver, candidateClosed: true, note: abandoned ? 'unchanged candidate abandoned; no review receipt or publication approval was created' : 'a waiver never authorizes a push' });
+  printJson({ ok: true, runId: run.runId, outcome: finished.outcome, waivedFrom: waiver.waivedFrom, candidateCommit: finished.code.candidateCommit, waiver, ...nativeReceipt(finished), candidateClosed: true, note: abandoned ? 'unchanged candidate abandoned; no review receipt or publication approval was created' : 'a waiver never authorizes a push' });
   return 0;
 }
 function bindSessionCommand(flags) {
@@ -1020,16 +1031,18 @@ function approvePushCommand(flags) {
   const session = loadSession(home, run.seat, run.sessionId);
   const approval = { approvalId: crypto.randomUUID(), runId: run.runId, sessionId: run.sessionId, seat: run.seat, generation: session ? session.generation : 0, commitSha: head, treeId: run.code.candidateTree, remote: flags.remote, pushUrl, destinationRef: ref, reason: flags.reason, at: nowIso(), consumedAt: null, ...(scopeWarning(root, home).length ? { ungated: true } : {}) };
   const pending = gitText(root, ['log', '--format=%H%x00%s', head, '--not', '--remotes']).split('\n').filter(Boolean).map(l => { const [sha, subject] = l.split('\0'); return { sha, subject }; });
-  updateLedger(home, identity, (l) => {
+  const ledger = updateLedger(home, identity, (l) => {
     for (const a of l.approvals) if (a.consumedAt === null && a.runId === run.runId) a.consumedAt = `superseded:${approval.at}`;
     l.approvals.push(approval);
     auditEvent(l, { type: 'push_approved', approvalId: approval.approvalId, runId: run.runId, seat: run.seat, sessionId: run.sessionId, commitSha: head, remote: flags.remote, pushUrl, destinationRef: ref, reason: flags.reason });
     return l;
   });
   const updated = updateRun(home, run.runId, (cur) => { cur.approvals.push(approval); return cur; });
+  // The push can carry earlier candidates, each with a receipt of its own.
+  const nativeCommits = pending.map(({ sha }) => sha).filter(sha => ledger.receipts.some(({ transport, commitSha }) => transport === 'native' && commitSha === sha));
   appendAuditRow(home, { type: 'push_approved', eventId: approval.approvalId, kind: 'code', runId: run.runId, seat: run.seat, sessionId: run.sessionId, generation: approval.generation, repoKey: identity.repoKey, commitSha: head, remote: flags.remote, destinationRef: ref, reason: flags.reason, at: approval.at });
   upsertStatsRow(home, statsRowFromRun(updated));
-  printJson({ ok: true, approval, command: pushCommand(flags.remote, head, branch, root), unreviewedAmendment: run.code.unreviewedAmendment === true, warnings: scopeWarning(root, home), publicationScope: { commitsNotOnAnyRemote: pending.length, commits: pending.slice(0, 50) }, note: 'execute exactly the returned command; when guards are active the approval is consumed by that single attempt and a failed or ambiguous attempt needs a new approval. Never amend the candidate after this approval.' });
+  printJson({ ok: true, approval, command: pushCommand(flags.remote, head, branch, root), unreviewedAmendment: run.code.unreviewedAmendment === true, ...nativeReceipt(run), ...(nativeCommits.length ? { transport: 'native', nativeCommits } : {}), warnings: scopeWarning(root, home), publicationScope: { commitsNotOnAnyRemote: pending.length, commits: pending.slice(0, 50) }, note: 'execute exactly the returned command; when guards are active the approval is consumed by that single attempt and a failed or ambiguous attempt needs a new approval. Never amend the candidate after this approval.' });
   return 0;
 }
 const NETWORK_TIMEOUT_MS = 30_000;
@@ -1107,7 +1120,7 @@ export async function main(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '--help' || cmd === '-h') { process.stdout.write(HELP); return cmd ? 0 : 2; }
   const { flags } = parseArgs(argv.slice(1), {
-    booleans: ['adopt', 'detach', 'retry', 'json', 'compact'],
+    booleans: ['adopt', 'detach', 'native', 'retry', 'json', 'compact'],
     values: ['cwd', 'seat', 'session', 'base', 'reason', 'run', 'timeout', 'maxWait', 'round', 'verdicts', 'remote', 'ref', 'kind', 'since', 'attempt', 'mainLane', 'debateLane', 'finalLane', 'selfReview', 'pr', 'hookSession'],
   });
   if (flags.help) { process.stdout.write(HELP); return 0; }

@@ -9,6 +9,7 @@ Usage:
   debate.mjs plan <command> ...       cross-review a final plan (plan --help)
   debate.mjs code <command> ...       review a local candidate commit, approve pushes (code --help)
   debate.mjs review <pr|--local> ...  two-model debate review of a GitHub PR or working tree (review --help)
+  debate.mjs native submit ...        hand back the answer of a reviewer you started (native --help)
   debate.mjs setup [reviewers|hooks|doctor] configure reviewers and host hooks, check the install (setup --help)
   debate.mjs scope enable|disable|status [--cwd <dir>] [--json]
   debate.mjs scope git-gate enable|disable [--cwd <dir>] [--json]   lift or restore the commit/push gate; reviews stay on
@@ -72,6 +73,7 @@ export async function main(argv) {
     case 'plan': return runCli((await import('./plan.mjs')).main, rest);
     case 'code': return runCli((await import('./code.mjs')).main, rest);
     case 'review': return review(rest);
+    case 'native': return runCli((await import('./lib/reviewers/native.mjs')).main, rest);
     case 'hook': process.exitCode = (await import('./hooks.mjs')).main(rest); return;
     case 'setup': return runCli((await import('./setup.mjs')).main, rest);
     case 'scope': case 'stats': return runCli(shared, argv);

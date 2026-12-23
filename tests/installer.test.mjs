@@ -25,7 +25,7 @@ const plan = (extra = {}) => prepareInstall({ hosts: ['claude', 'codex'], config
 
 beforeEach(() => {
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-debate-installer-')));
-  for (const key of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_)/.test(key)) delete process.env[key];
+  for (const key of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(key)) delete process.env[key];
   Object.assign(process.env, {
     HOME: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
     XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'),
@@ -449,4 +449,43 @@ test('native prompt UI supports select, multiselect, text validation, confirm, a
   assert.equal(await ui.text({ message: 'Model', validate: v => (v.includes(' ') ? 'no spaces' : undefined) }), 'good');
   assert.equal(await ui.confirm({ message: 'Apply?', initialValue: false }), true);
   assert.equal(ui.isCancel(await ui.select({ message: 'Abort', options: [{ value: 'a', label: 'A' }] })), true);
+});
+
+test('the installer offers to let the agent start reviewers only when an app that can is installed', async () => {
+  let asked = [], notes = {};
+  const wizard = nativeAnswer => ({
+    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; },
+    multiselect: async () => ['claude'], select: async () => 'default', cancel: message => assert.fail(message),
+    confirm: async ({ message }) => { asked.push(message); return message.startsWith('In ') ? nativeAnswer : true; },
+  });
+  assert.equal(await install(wizard(true), home), 0);
+  assert.deepEqual(asked, ['Apply these changes?']);
+  assert.equal(json(config).options, undefined);
+  fs.mkdirSync(path.join(home, '.t3'));
+  asked = [];
+  assert.equal(await install(wizard(false), home), 0);
+  assert.match(asked[0], /^In T3 Code, let your agent start the reviewers itself.*own settings and permissions instead of running isolated/);
+  assert.equal(json(config).options, undefined, 'declining writes nothing');
+  assert.equal(await install(wizard(true), home), 0);
+  assert.deepEqual(json(config).options, { nativeReviewers: true });
+  assert.equal(await install(wizard(false), home), 0);
+  assert.deepEqual(json(config).options, { nativeReviewers: false }, 'and it can be turned off again');
+});
+
+test('a setup whose reviewers are all started by the agent installs without any reviewer CLI and says what it cannot do', async () => {
+  for (const cli of ['claude', 'codex']) fs.rmSync(path.join(home, 'bin', cli));
+  const lead = { cli: 'native', provider: 'cursor', model: 'composer' };
+  let cancelled = null;
+  const notes = {};
+  const ui = {
+    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; },
+    multiselect: async () => ['claude'], select: async () => assert.fail('nothing to choose from'), confirm: async () => true, cancel: message => { cancelled = message; },
+  };
+  assert.equal(await install(ui, home), 1);
+  assert.match(cancelled, /Install and sign in to/);
+  write(config, JSON.stringify({ version: 'cross-debate.config.v1', lead, challenger: { ...lead, provider: 'amp', model: 'smart' } }));
+  assert.equal(await install(ui, home), 0);
+  assert.match(notes['Ready to install'], /Lead reviewer: +native \/ cursor \/ composer/);
+  assert.match(notes['Ready to install'], /GitHub PR reviews will not run: review-main, review-debate/);
+  assert.deepEqual(json(config).lead, lead);
 });

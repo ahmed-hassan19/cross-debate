@@ -604,7 +604,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       const given = opts.repoDir
         ? path.resolve(opts.repoDir)
         : text('git', ['rev-parse', '--show-toplevel']);
-      localSnapshot = snapshotWorkingTree(given, { keep: opts.keep, base: opts.base });
+      localSnapshot = snapshotWorkingTree(given, { keep: opts.keep, base: opts.base, parent: opts.native?.area });
       repoDirForRoles = text('git', ['-C', given, 'rev-parse', '--show-toplevel']);
       pr = localSnapshot.pr;
       worktree = localSnapshot.dir;
@@ -793,6 +793,16 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       debate: [runLog.who.debate, ...(who.debate.fallbacks || [])],
       ...(who.final ? { final: [runLog.who.final, ...(who.final.fallbacks || [])] } : {}),
     };
+    // Only candidate reviews can ask the agent for a reviewer (opts.native). Anywhere else, above all on someone else's
+    // pull request, every reviewer must be an isolated one this command starts itself.
+    for (const [role, chain] of Object.entries(opts.native ? {} : chains)) {
+      const isolated = chain.filter(candidate => candidate.implementer !== 'native');
+      if (isolated.length === chain.length) continue;
+      if (!isolated.length) throw new Error(`${role}: this review needs an isolated background reviewer, and lane ${chain[0].lane} has only native ones; add a claude, codex, opencode or agy fallback for it. No reviewer ran.`);
+      warn([`${role}: skipped the native reviewer of lane ${chain[0].lane}, because this review only uses isolated background reviewers`]);
+      chains[role] = isolated;
+      runLog.who[role] = isolated[0];
+    }
     runLog.failovers = [];
 
     const inlineMaxBytes = resolveInlineMaxBytes();
@@ -850,6 +860,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
           outDir,
           timeout: opts.timeout,
           web: opts.local ? 'full' : 'search',
+          native: opts.native ?? null,
           inheritStderr: !quiet,
         });
       } catch (err) {
