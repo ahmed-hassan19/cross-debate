@@ -83,8 +83,8 @@ What is not covered:
 Tried on macOS on 2026-12-22 with Claude: a T3 Code 0.1.17 thread and an Orca 1.4.319 chat. Codex hasn't been tried in
 either app yet.
 
-Your agent can also start the reviewers inside the app, where you can watch them. The installer asks about this when it finds T3
-Code or Orca. Read about the [weaker isolation](configuration.md#native-reviewers) first.
+Your agent can also start the reviewers inside the app, where you can watch them. Turn that on in the settings
+screen, which shows the row when T3 Code or Orca is installed. Read about the [weaker isolation](configuration.md#native-reviewers) first.
 
 ### Adding another app
 

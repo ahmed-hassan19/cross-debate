@@ -6,7 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createState, enterText, laneNotes, render, settingsRows, update } from '../skills/cross-agent-review/scripts/lib/settings-screen.mjs';
-import { canShowScreen, openSettings, saveSettings } from '../skills/cross-agent-review/scripts/settings.mjs';
+import { openSettings, saveSettings } from '../skills/cross-agent-review/scripts/settings.mjs';
+import { canReadKeys } from '../skills/cross-agent-review/scripts/lib/prompt.mjs';
 import { repositoryScope } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 
 const originalEnv = { ...process.env };
@@ -228,9 +229,9 @@ test('settings needs a terminal, and falls back to questions where keys cannot b
   const result = spawnSync(process.execPath, [cli, 'settings'], { encoding: 'utf8', cwd: home, input: 's' });
   assert.equal(result.status, 2);
   assert.match(result.stdout, /settings needs an interactive terminal/);
-  assert.equal(canShowScreen({ setRawMode() {} }, { TERM: 'xterm' }), true);
-  assert.equal(canShowScreen({ setRawMode() {} }, { TERM: 'dumb' }), false);
-  assert.equal(canShowScreen({}, { TERM: 'xterm' }), false);
+  assert.equal(canReadKeys({ setRawMode() {} }, { TERM: 'xterm' }), true);
+  assert.equal(canReadKeys({ setRawMode() {} }, { TERM: 'dumb' }), false);
+  assert.equal(canReadKeys({}, { TERM: 'xterm' }), false);
 });
 
 test('a settings file that cannot be read is reported by name, not as a crash', () => {

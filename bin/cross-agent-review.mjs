@@ -2,19 +2,22 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
-  HOST_LABELS, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
-  hookEntries, mergeHooks, opencodePlugin, chooseReviewers, hasOnlyNativeReviewers, reviewerReadiness,
+  HOST_LABELS, REVIEWER_LABELS, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
+  hookEntries, mergeHooks, opencodePlugin, chooseReviewers, proposeDefaultConfig, hasOnlyNativeReviewers, reviewerReadiness,
   LEGACY_NAME, hasLegacyHooks, marker, installedHosts,
 } from '../skills/cross-agent-review/scripts/setup.mjs';
-import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, runningReview, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-agent-review/scripts/lib/common.mjs';
-import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, activeConfigPath, legacyConfigPath, parseConfigDocument } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, runningReview, automationOff, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, activeConfigPath, legacyConfigPath, parseConfigDocument, validateReviewerSpec } from '../skills/cross-agent-review/scripts/lib/config.mjs';
 import { trustCodexHooks } from '../skills/cross-agent-review/scripts/lib/codex-hooks.mjs';
 import { createPrompt } from '../skills/cross-agent-review/scripts/lib/prompt.mjs';
+import { laneNotes, runScreen } from '../skills/cross-agent-review/scripts/lib/settings-screen.mjs';
+import { screenState } from '../skills/cross-agent-review/scripts/settings.mjs';
 
 const installCommand = 'npx --yes cross-agent-review';
 /** `other` only needs the skill in ~/.agents/skills, which every installation writes. */
@@ -93,6 +96,10 @@ function refuseDuringReview() {
   if (id) throw new Error(`Review ${id} is still running from the old installation. Wait for it to finish, then rerun the installer.`);
 }
 
+function parseHooks(text, file) {
+  try { return JSON.parse(text); } catch (error) { throw new Error(`${file} is not valid JSON (${error.message})`); }
+}
+
 /** Build every file change before the single Apply prompt. No discovery command writes to agent homes. */
 export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd() }) {
   if (!hosts.length || hosts.some(host => !Object.hasOwn(labels, host))) throw new Error('Choose a supported host');
@@ -118,7 +125,7 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
   if (configBefore !== undefined && read(activeConfigPath()) !== configBefore) throw new Error('Reviewer settings changed while the installer was open; rerun to review them.');
   add(target, 'copy', SKILL_DIR);
   add(globalConfigPath(), 'text', json(parsed.document));
-  for (const host of hosts.filter(name => name !== 'other')) {
+  const addHost = host => {
     const catalog = hostSkillDir(host);
     if (slot(catalog) !== slot(target)) add(catalog, 'link', target);
     const cli = path.join(catalog, 'scripts', 'debate.mjs');
@@ -130,7 +137,7 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
       if (before && !isGeneratedPlugin(before)) throw new Error(`${entries.file} is not a generated cross-agent-review plugin`);
       add(entries.file, 'text', opencodePlugin(cli));
     } else {
-      const doc = before ? JSON.parse(before) : {};
+      const doc = before ? parseHooks(before, entries.file) : {};
       validateHooks(doc, entries.file);
       const changed = add(entries.file, 'text', json(mergeHooks(host, doc, entries)));
       if (host === 'codex' && changed) codexHooksChanged = true;
@@ -140,23 +147,27 @@ export function prepareInstall({ hosts, config, configBefore, cwd = process.cwd(
       const file = path.join(homes.codex, 'config.toml');
       add(file, 'text', mergeCodex(read(file), debateHome()));
     }
+  };
+  for (const host of hosts.filter(name => name !== 'other')) {
+    try { addHost(host); } catch (error) { throw Object.assign(new Error(`${plainLabel(host)}: ${error.message}`), { host }); }
   }
   // Everything from before 1.0 goes after the new files are in place, and the folder that old hooks run from goes last.
   const legacy = Object.keys(HOST_LABELS).map(host => ({ host, ...legacyParts(host) }));
   for (const { host, hooks } of legacy.filter(part => part.hooks && !hosts.includes(part.host))) {
     if (host === 'opencode') add(hooks, 'remove');
-    else add(hooks, 'text', json(mergeHooks(host, JSON.parse(read(hooks)), { events: {} })));
+    else add(hooks, 'text', json(mergeHooks(host, parseHooks(read(hooks), hooks), { events: {} })));
   }
   for (const { entry } of legacy) if (entry) add(entry, 'remove');
   if (ownedSkill(legacyInstallDir())) add(legacyInstallDir(), 'remove');
-  const movesFromOldName = changes.some(change => change.kind === 'remove');
+  const movesFromOldName = changes.some(change => change.kind === 'remove') || legacy.some(({ hooks }) => hooks);
   if (movesFromOldName) refuseDuringReview();
-  return { changes, cwd, target, codexCommands, codexHooksChanged, movesFromOldName, leftAlone: legacy.flatMap(({ foreign }) => foreign ?? []),
+  return { changes, cwd, target, configBefore, codexCommands, codexHooksChanged, movesFromOldName, leftAlone: legacy.flatMap(({ foreign }) => foreign ?? []),
     movedHosts: legacy.filter(({ hooks, entry }) => hooks || entry).map(({ host }) => host) };
 }
 
 /** Back up user settings/config (never the owned skill dir or symlink referents); restore files if applying fails. */
 export function applyInstall(plan) {
+  if (plan.configBefore !== undefined && read(activeConfigPath()) !== plan.configBefore) throw new Error('Reviewer settings changed while the installer was open; rerun to review them.');
   if (plan.movesFromOldName) refuseDuringReview();
   const backupRoot = path.join(debateHome(), 'install-backups', randomUUID());
   const applied = [];
@@ -218,63 +229,136 @@ export function backupCodexConfig(backupRoot) {
   return root;
 }
 
+const plainLabel = host => (host === 'other' ? 'another agent' : HOST_LABELS[host].replace(' (experimental)', ''));
+const list = names => new Intl.ListFormat('en').format(names);
+const compact = file => (file.startsWith(`${os.homedir()}/`) ? `~/${file.slice(os.homedir().length + 1)}` : file);
+const reviewerName = lane => lane.provider ?? REVIEWER_LABELS[lane.implementer];
+const describe = lane => [lane.implementer === 'native' ? `${lane.provider}, started by your agent` : reviewerName(lane), lane.model ?? 'its default model',
+  ...(lane.effort || lane.variant ? [`${lane.effort || lane.variant} effort`] : [])].join(', ');
+
+/** Agents to install for without asking: those that already have our hooks, or on a first installation all of them. */
+function defaultHosts() {
+  const hooked = Object.keys(HOST_LABELS).filter(host => {
+    const text = read(hookEntries(host, path.join(installDir(), 'scripts', 'debate.mjs')).file);
+    return text.replaceAll('\\"', '"').includes(marker(host));
+  });
+  // A CLI that is only used as a reviewer gets no hooks from an update.
+  return hooked.length || ownedSkill(installDir()) || ownedSkill(legacyInstallDir()) ? hooked : installedHosts();
+}
+
+/** The reviewers already chosen, or the first two CLIs with their default models. OpenCode has no default model, so it asks. */
+async function defaultReviewers(ui, available, current) {
+  if (hasOnlyNativeReviewers(current)) return current;
+  const proposal = proposeDefaultConfig(available, current);
+  if (!Object.keys(proposal.templates).length) return proposal.config;
+  const opencodeModel = await ui.text({
+    message: 'Which model should OpenCode review with? Enter provider/model',
+    validate: model => (validateReviewerSpec({ cli: 'opencode', model: model || undefined }, 'opencode') ? 'Enter the provider/model ID from your OpenCode configuration' : undefined),
+  });
+  if (ui.isCancel(opencodeModel)) throw new Error('cancelled');
+  return proposeDefaultConfig(available, current, { opencodeModel }).config;
+}
+
+/** What is about to be installed, in a few lines. */
+function summary({ hosts, config, readiness, plan, hostError, before }) {
+  const { lanes } = readiness;
+  const both = [lanes['review-main'], lanes['review-debate']];
+  const isAutomatic = hosts.some(host => host !== 'other' && !isGitGateOnly(host));
+  const used = [...both, ...readiness.checks.map(check => check.entry)].filter(Boolean);
+  const unavailable = readiness.checks.filter(check => !check.ok);
+  const unavailableOverrides = unavailable.map(check => check.lane).filter(lane => Object.hasOwn(config.lanes ?? {}, lane));
+  const kept = before.keeps(config) ? 'reviewers, other settings' : before.exists ? 'other settings' : null;
+  return [
+    `Your agents   ${hosts.map(host => labels[host]).join(', ')}`,
+    ...both.map((lane, i) => `${['Lead', 'Challenger'][i].padEnd(14)}${lane ? describe(lane) : 'not set'}`),
+    ...laneNotes(config).map(note => `              ${note}`),
+    '',
+    ...(plan?.movesFromOldName ? [`This moves cross-debate to its new name. Your ${kept ? `${kept} and review history are` : 'review history is'} kept.`]
+      : before.keeps(config) ? ['Your current reviewers and other settings are kept.'] : []),
+    ...(before.exists && before.file === globalConfigPath() && stat(legacyConfigPath()) && plan?.movesFromOldName
+      ? [`Reviewers come from ${compact(before.file)}. The older ${compact(legacyConfigPath())} is not used.`] : []),
+    ...(isAutomatic
+      ? [`Reviews will run in every Git project and use your ${list([...new Set(used.map(reviewerName))])} quota.`, `Stop them in one project with: ${installCommand} off`]
+      : ['Reviews run when you ask for one.']),
+    ...(both.every(Boolean) && both[0].implementer === both[1].implementer && both[0].model === both[1].model && both[0].provider === both[1].provider
+      ? ['Both reviewers use the same model, so they will tend to miss the same things. Press c to pick another.'] : []),
+    ...(readiness.pullRequestGaps.length ? [`GitHub PR reviews will not run: ${readiness.pullRequestGaps.join(', ')} has only native reviewers. Add a fallback with a CLI to use them.`] : []),
+    ...(readiness.ok && !hostError ? [] : ['', 'This has to be fixed first:', ...(hostError ? [`  ${hostError}`, '  Or press c to leave that agent out.'] : []), ...unavailable.map(check => `  ${check.error}`),
+      ...(unavailableOverrides.length ? [`  To change ${list(unavailableOverrides)}, edit "lanes" in ${compact(before.file)} and rerun.`] : [])]),
+  ].join('\n');
+}
+function details({ plan, scope }) {
+  return [
+    rolesNote, '',
+    `This directory: ${scope.identity ? `${compact(scope.identity.worktreeRoot)} (${scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? 'reviews on' : 'turned off, and stays off'})` : 'not a Git project, so no automatic reviews here'}`,
+    'Git projects where you have not turned reviews off get them.',
+    '', 'Files to install or update:', ...plan.changes.map(change => `${compact(change.file)}${change.kind === 'remove' ? ' (remove, from cross-debate)' : ''}`),
+    ...plan.leftAlone.map(file => `Left alone, because it is not a cross-debate installation: ${compact(file)}`),
+    ...(plan.codexCommands ? ['Codex is told to trust the hooks added here, and only those.'] : []),
+    'Existing settings are backed up. Whether the reviewer CLIs are signed in is not checked.',
+  ].join('\n');
+}
+const isGitGateOnly = host => host === 'cursor' || (host === 'opencode' && opencodeHasSessionHooks() === false);
+
+function closingNote({ hosts, plan, trusted, cwd, before }) {
+  const automatic = hosts.filter(host => host !== 'other' && !isGitGateOnly(host));
+  const isOptedOut = repositoryScope(cwd).configured === false, isOff = automationOff(debateHome());
+  const restart = [...new Set([...hosts, ...plan.movedHosts])];
+  return [
+    `Installed for ${list(hosts.map(plainLabel))}.`,
+    `Restart ${list(restart.map(plainLabel))} ${plan.movesFromOldName ? 'now: sessions left open have no reviews or push checks until then' : 'to load it'}.`,
+    ...(before.file === legacyConfigPath() ? [`Your settings are now in ${compact(globalConfigPath())}. The old ${compact(legacyConfigPath())} is no longer used; you can delete it.`] : []),
+    ...(hosts.includes('codex') ? [trusted ? 'Codex hooks trusted.' : 'In Codex, run /hooks and trust the cross-agent-review hooks.'] : []),
+    '',
+    ...(isOff ? [`Automatic reviews are paused everywhere, by DEBATE=off or ${compact(path.join(debateHome(), 'off'))}.`] : automatic.length ? [`Try it: in ${new Intl.ListFormat('en', { type: 'disjunction' }).format(automatic.map(plainLabel))}, enter plan mode in a Git project and describe a task. The review runs by itself.`] : []),
+    ...hosts.filter(isGitGateOnly).map(host => `${plainLabel(host)}: ask for each review; hooks gate Git only${host === 'opencode' ? `. Plan and code gates need OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later` : ''}.`),
+    ...(hosts.includes('other') ? ['In your other agent, ask for each review: cross-agent-review has no hooks there, so nothing runs or is blocked automatically.'] : []),
+    ...(isOptedOut ? ['', `Reviews are off in this project. To turn them on: ${installCommand} on`] : []),
+    '',
+    `${installCommand} check${hosts.includes('other') ? ' --agent other' : ''}`.padEnd(50) + 'check the installation',
+    `${installCommand} settings`.padEnd(50) + 'change reviewers',
+    `${installCommand} off`.padEnd(50) + 'no automatic reviews in the current project',
+  ].join('\n');
+}
+
 export async function install(ui = createPrompt(), cwd = process.cwd()) {
-  const ask = async (type, options) => {
-    const answer = await ui[type](options);
-    if (ui.isCancel(answer)) throw new Error('cancelled');
-    return answer;
-  };
-  ui.intro('cross-agent-review · Cross-agent review for plans, code, and pull requests');
-  ui.note(rolesNote, 'Meet your two reviewers');
+  ui.intro(`Cross-Agent Review ${version}`);
   try {
     if (!onPath('git')) throw new Error('Install Git, then rerun cross-agent-review.');
     const available = reviewerCLIs.filter(onPath);
-    const detected = installedHosts();
-    const hosts = await ask('multiselect', {
-      message: 'Where do you work? Space to select, Enter to continue.', required: true,
-      options: Object.entries(labels).map(([value, label]) => ({ value, label })), initialValues: detected,
-    });
     const configBefore = read(activeConfigPath());
     const checked = parseConfigDocument(configBefore || json({ version: CONFIG_VERSION }));
     if (!checked.ok) throw new Error(checked.error);
+    const before = { file: activeConfigPath(), exists: Boolean(configBefore), keeps: config => Boolean(configBefore) && isDeepStrictEqual(config, checked.document) };
     if (!available.length && !hasOnlyNativeReviewers(checked.document)) throw new Error('Install and sign in to Claude Code, Codex, OpenCode, or Antigravity (agy) first, then rerun cross-agent-review.');
-    const config = await chooseReviewers(ui, { available, current: checked.document });
-    const describe = lane => [lane.implementer, lane.provider, lane.model || 'CLI default model', lane.effort || lane.variant].filter(Boolean).join(' / ');
     const scope = repositoryScope(cwd);
-    const readiness = await reviewerReadiness(cwd, { globalConfig: config, seats: hosts });
-    if (!readiness.ok) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.error).join('\n'));
-    const plan = prepareInstall({ hosts, config, configBefore, cwd });
-    const lanes = readiness.lanes;
-    const compact = file => file.startsWith(`${os.homedir()}/`) ? `~/${file.slice(os.homedir().length + 1)}` : file;
-    const repeat = (a, b) => a.implementer === b.implementer && a.model === b.model;
-    const sameModel = [
-      ...(repeat(lanes['review-main'], lanes['review-debate']) ? ['code'] : []),
-      ...hosts.filter(h => repeat(lanes[`plan-main-${h}`] || lanes['plan-main'], lanes[`plan-debate-${h}`] || lanes['plan-debate'])).map(h => `${labels[h]} plans`),
-    ];
-    const roleLine = role => {
-      const code = lanes[role.code], planLane = lanes[role.plan];
-      const same = ['implementer', 'model', 'effort', 'variant'].every(key => code[key] === planLane[key]);
-      return `${role.name}:`.padEnd(15) + describe(code) + (same ? '' : ` (plans: ${describe(planLane)})`);
-    };
-    ui.note([
-      `Hosts: ${hosts.map(h => labels[h]).join(', ')}`,
-      ...roles.map(roleLine),
-      ...hosts.flatMap(h => [
-        ...(lanes[`plan-main-${h}`] ? [`${labels[h]} plans: first opinion from ${describe(lanes[`plan-main-${h}`])}`] : []),
-        ...(lanes[`plan-debate-${h}`] ? [`${labels[h]} plans: second opinion from ${describe(lanes[`plan-debate-${h}`])}`] : []),
-      ]),
-      ...(sameModel.length ? [`The Lead reviewer and Challenger use the same model (${sameModel.join(', ')}), so they'll tend to make the same mistakes. Pick different families if you can.`] : []),
-      ...(readiness.pullRequestGaps.length ? [`GitHub PR reviews will not run: ${readiness.pullRequestGaps.join(', ')} has only native reviewers. Add a fallback with a CLI to use them.`] : []),
-      `Current directory: ${scope.identity ? `${compact(scope.identity.worktreeRoot)} (${scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? 'automatic reviews on' : 'explicit opt-out'})` : 'not a Git repository; no automatic reviews here'}`,
-      'Automatic reviews run in every Git project by default and consume reviewer-provider usage.',
-      'Updating activates existing Git projects unless they already have an explicit opt-out.',
-      'You can turn reviews off for any project after installing.',
-      '', 'Files to install or update:', ...plan.changes.map(change => `${compact(change.file)}${change.kind === 'remove' ? ' (remove, from cross-debate)' : ''}`),
-      ...plan.leftAlone.map(file => `Left alone, because it is not a cross-debate installation: ${compact(file)}`),
-      ...(plan.codexCommands ? ['', 'Codex: trust the cross-agent-review hooks added here (only those).'] : []),
-      '', 'Existing settings are backed up. Reviewer sign-in is not checked.',
-    ].join('\n'), 'Ready to install');
-    if (!await ask('confirm', { message: 'Apply these changes?', initialValue: true })) throw new Error('cancelled');
+    const chooseHosts = initialValues => ui.multiselect({
+      message: 'Which agents do you work with?', required: true,
+      options: Object.entries(labels).map(([value, label]) => ({ value, label })), initialValues,
+    });
+    let hosts = defaultHosts();
+    if (!hosts.length) hosts = await chooseHosts([]);
+    if (ui.isCancel(hosts)) throw new Error('cancelled');
+    let config = await defaultReviewers(ui, available, checked.document);
+    let plan;
+    for (let key = null; key !== 'enter';) {
+      const readiness = await reviewerReadiness(cwd, { globalConfig: config, seats: hosts });
+      let hostError = null;
+      plan = null;
+      try { plan = prepareInstall({ hosts, config, configBefore, cwd }); } catch (error) { if (!error.host) throw error; hostError = error.message; }
+      ui.note(key === 'd' ? details({ plan, scope }) : summary({ hosts, config, readiness, plan, hostError, before }), key === 'd' ? 'Details' : '');
+      const isReady = readiness.ok && Boolean(plan);
+      const keys = [...(isReady ? ['enter'] : []), 'c', ...(plan ? ['d'] : [])];
+      const enter = before.keeps(config) ? 'keep my current reviewers' : 'yes';
+      key = await ui.key({ message: `${isReady ? `Install?  Enter ${enter} · ` : ''}c change · ${plan ? 'd details · ' : ''}q quit`, keys });
+      if (ui.isCancel(key)) throw new Error('cancelled');
+      if (key !== 'c') continue;
+      // Leaving either step keeps what was there, and comes back to the question.
+      const chosen = await chooseHosts(hosts);
+      if (ui.isCancel(chosen)) continue;
+      hosts = chosen;
+      config = await changeReviewers(ui, available, config);
+    }
     let backup = applyInstall(plan);
     let trusted = false;
     if (plan.codexCommands) {
@@ -285,41 +369,20 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       } catch (error) { ui.log.warn(`Could not trust Codex hooks: ${error.message}`); }
     }
     if (backup) ui.log.info(`Backups: ${backup}`);
-    const gitGateOnly = hosts.filter(host => host === 'cursor' || (host === 'opencode' && opencodeHasSessionHooks() === false));
-    const automaticHosts = hosts.filter(host => host !== 'other' && !gitGateOnly.includes(host));
-    const effective = repositoryScope(cwd).effective;
-    const scopeCommand = action => `  ${installCommand} scope ${action} --cwd ${shellQuote(scope.identity.worktreeRoot)}`;
-    const disableHint = () => ['To turn them off for one project:', scopeCommand('disable')];
-    const optOut = !scope.identity ? [] : [
-      'Automatic reviews are on by default in Git projects; existing opt-outs stay in effect.',
-      ...(scope.configured === false
-        ? ['This project is opted out. To turn reviews back on here:', scopeCommand('enable'), ...disableHint()]
-        : [...disableHint(), 'Turn them back on with "scope enable".']),
-    ];
-    ui.note([
-      `Installed cross-agent-review ${version} for ${hosts.map(host => labels[host]).join(', ')}.`,
-      `Current directory: ${scope.identity ? `Git repository; automatic reviews ${effective ? 'on' : 'off'}` : 'not a Git repository; no automatic reviews'}.`,
-      ...(plan.movesFromOldName ? [
-        `Moved from cross-debate. Restart ${plan.movedHosts.map(host => labels[host].replace(' (experimental)', '')).join(', ') || 'your agent'} now: sessions left open have no reviews or push checks until then.`,
-        ...(stat(legacyConfigPath()) ? [`Your settings are now in ${compact(globalConfigPath())}. The old ${compact(legacyConfigPath())} is no longer used; you can delete it.`] : []),
-      ] : ['Restart your agent to load cross-agent-review.']),
-      ...(hosts.includes('codex') ? [trusted ? 'Codex hooks trusted.' : 'In Codex, run /hooks and trust the cross-agent-review hooks.'] : []),
-      'Verify from your project directory:',
-      ...hosts.map(host => `node ${shellQuote(path.join(hostSkillDir(host), 'scripts', 'debate.mjs'))} setup doctor --agent ${host} --cwd ${shellQuote(cwd)}`),
-      ...(effective && automaticHosts.length ? [`In ${automaticHosts.map(host => labels[host]).join(' and ')}, enter plan mode and describe your task. Plan and code reviews run automatically.`] : []),
-      ...optOut,
-      ...(hosts.includes('other') ? ['In your other agent, ask for each review: cross-agent-review has no hooks there, so nothing runs or is blocked automatically.'] : []),
-      'First review prompt: Use cross-agent-review to review a plan for adding a small regression test in this project.',
-      ...gitGateOnly.map(host => `${labels[host]}: request reviews explicitly; hooks gate Git only${host === 'opencode' ? `. Plan and code gates need OpenCode ${OPENCODE_SESSION_HOOKS_MIN} or later` : ''}.`),
-      'Expect reviewer findings, the agent\'s verified decisions, and a review outcome. Sign-in and native hook execution still need an interactive check.',
-    ].join('\n'), 'Next');
-    ui.outro('Installed. Your next agent session can use cross-agent-review.');
+    ui.note(closingNote({ hosts, plan, trusted, cwd, before }), 'Next');
     return 0;
   } catch (error) {
     if (error.message === 'cancelled') { ui.cancel('Cancelled. No settings changed.'); return 0; }
     ui.cancel(error.message);
     return 1;
   }
+}
+
+/** The settings screen, or questions where the terminal cannot show it. Leaving either changes nothing. */
+async function changeReviewers(ui, available, config) {
+  if (ui.readsKeys) return runScreen(await screenState(config, { proposal: true }))?.config ?? config;
+  try { return await chooseReviewers(ui, { available, current: config }); }
+  catch (error) { if (error.message === 'cancelled') return config; throw error; }
 }
 
 async function main(argv) {
