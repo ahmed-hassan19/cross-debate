@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { branchOf, cliCommand, git, gitText, repoIdentity, repositoryScope, resolveCommit, shellQuote } from './common.mjs';
+import { branchOf, cliCommand, git, gitText, githubRepoFromUrl, remotePushUrls, repoIdentity, repositoryScope, resolveCommit, shellQuote } from './common.mjs';
 
 const t3Home = () => process.env.T3CODE_HOME || path.join(os.homedir(), '.t3');
 function orcaData() {
@@ -77,6 +77,13 @@ function pushRemote(root, branch, gitOpts) {
   return remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : null;
 }
 
+/** Remote-tracking refs describe the fetch address, so they say nothing about a push that goes somewhere else. */
+function pushesWhereItFetches(root, remote, gitOpts) {
+  const fetchUrl = git(root, ['remote', 'get-url', remote], { allowFail: true, ...gitOpts }).stdout.trim(), pushUrls = remotePushUrls(root, remote, gitOpts);
+  if (!fetchUrl || pushUrls?.length !== 1) return false;
+  return pushUrls[0] === fetchUrl || (githubRepoFromUrl(fetchUrl) !== null && githubRepoFromUrl(fetchUrl) === githubRepoFromUrl(pushUrls[0]));
+}
+
 /**
  * Gate for an app's own push tool. It pushes commits and never creates them, so it passes only when the branch already
  * equals its remote-tracking ref: whatever it would push went through the shell gate first. Refs are compared by name
@@ -102,6 +109,7 @@ export function appPushDecision({ app, toolName, input, cwd: startedIn, home, gi
   if (!remote) return deny(`it is unclear which remote ${branch} goes to; set remote.pushDefault`);
   // The app drops a leading "<remote>/" from the branch name, so it would push to a ref nobody approved.
   if (branch.startsWith(`${remote}/`)) return deny(`${branch} starts with the name of its remote; rename the branch`);
+  if (!pushesWhereItFetches(root, remote, gitOpts)) return deny(`${remote} pushes to a different address than it fetches from, so what was published there is unknown. After an approved push, open the pull request in the shell with gh pr create`);
   const published = resolveCommit(root, `refs/remotes/${remote}/${branch}`, gitOpts);
   if (published) return published === local ? { decision: 'pass' } : deny(`${branch} is at ${local.slice(0, 12)} and ${remote}/${branch} at ${published.slice(0, 12)}`, { remote, branch });
   // A single-branch or shallow clone records no ref for other branches, even after the approved push.

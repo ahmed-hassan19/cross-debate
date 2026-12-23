@@ -46,6 +46,8 @@ What is not covered:
   doesn't tell Codex hooks which app they run in, so Codex threads get no reminder.
 - T3 runs Antigravity with its own profile, which doesn't load the cross-debate hooks. Its pull request tool isn't checked
   in OpenCode threads either.
+- If a remote pushes to a different address than it fetches from, T3's pull request tool stays blocked even after an
+  approved push. Your agent can use `gh pr create` instead.
 - A T3 Claude provider set up with a custom home directory doesn't read your `~/.claude` hooks.
 - Orca keeps a separate Codex home for each extra Codex account, without the hooks. The default account uses `~/.codex` and
   is covered.
