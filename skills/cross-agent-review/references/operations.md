@@ -283,6 +283,12 @@ The installer refuses while a plan or code review is running. It cannot see `rev
 tree, which fail if the old folder goes, so let those finish first. Sessions that were open during the upgrade still call
 the old folder, so their hooks no longer run: tell the user to restart them.
 
+## Short commands
+
+`on`, `off` and `check` are `scope enable`, `scope disable` and `setup doctor`. `settings` opens a screen for reviewers,
+models, effort, the backup reviewer, online checks and the project switch. It needs the user's own terminal, so never run
+it for them. It leaves `lanes`, `fallbackLanes`, inline `fallbacks` and other options as they are.
+
 ## Removal
 
 If you need automatic reviews off before removing the hooks, run `npx --yes cross-agent-review scope disable --cwd "/path/to/project"` for each clone. If a candidate is active, finish it or explicitly waive it before disabling. Linked worktrees share the opt-out.

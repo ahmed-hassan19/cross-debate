@@ -9,7 +9,7 @@ import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
   HOST_LABELS, ROLES as roles, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
   hookEntries, mergeHooks, opencodePlugin, chooseReviewers, hasOnlyNativeReviewers, reviewerReadiness,
-  LEGACY_NAME, hasLegacyHooks, marker,
+  LEGACY_NAME, hasLegacyHooks, marker, installedHosts,
 } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, runningReview, shellQuote, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, activeConfigPath, legacyConfigPath, parseConfigDocument } from '../skills/cross-agent-review/scripts/lib/config.mjs';
@@ -229,8 +229,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
   try {
     if (!onPath('git')) throw new Error('Install Git, then rerun cross-agent-review.');
     const available = reviewerCLIs.filter(onPath);
-    const homes = hostHomes();
-    const detected = Object.keys(HOST_LABELS).filter(host => fs.existsSync(homes[host]) || onPath(host === 'cursor' ? 'cursor-agent' : host));
+    const detected = installedHosts();
     const hosts = await ask('multiselect', {
       message: 'Where do you work? Space to select, Enter to continue.', required: true,
       options: Object.entries(labels).map(([value, label]) => ({ value, label })), initialValues: detected,
@@ -340,10 +339,11 @@ Install or update:
 Other commands:
   ${installCommand} <command>
 
-  scope enable                Re-enable automatic reviews in this Git project
-  scope disable               Opt this Git project and linked worktrees out
-  scope status                Check automatic review status
-  setup doctor --agent codex  Check one host (or claude, opencode, cursor, agy)
+  settings                    Change reviewers and options on one screen
+  on                          Turn automatic reviews on in this Git project
+  off                         Turn them off here and in linked worktrees
+  scope status                Show whether they are on
+  check                       Check the installation
   review <PR URL> --dry-run    Run models without posting the PR review
 
 Run installation in your own terminal. Node 22+ is required.`);
@@ -355,10 +355,11 @@ Run installation in your own terminal. Node 22+ is required.`);
   }
   let cli = path.join(installDir(), 'scripts', 'debate.mjs');
   if (!fs.existsSync(cli)) {
-    const isCommand = ['plan', 'code', 'review', 'native', 'scope', 'stats', 'setup'].includes(argv[0]);
+    const isOldCommand = ['plan', 'code', 'review', 'native', 'scope', 'stats', 'setup'].includes(argv[0]);
+    const isCommand = isOldCommand || ['settings', 'on', 'off', 'check'].includes(argv[0]);
     const hasOldInstall = ownedSkill(legacyInstallDir());
     // Until the upgrade, the old installation still answers, so an opt-out it printed keeps working.
-    if (isCommand && (help || hasOldInstall)) cli = path.join(help ? SKILL_DIR : legacyInstallDir(), 'scripts', 'debate.mjs');
+    if (help ? isCommand : isOldCommand && hasOldInstall) cli = path.join(help ? SKILL_DIR : legacyInstallDir(), 'scripts', 'debate.mjs');
     else throw new Error(hasOldInstall ? `Run ${installCommand} once to finish the move from cross-debate. Your settings are kept.` : `Install first: ${installCommand}`);
   }
   const result = spawnSync(process.execPath, [cli, ...argv], { stdio: 'inherit' });

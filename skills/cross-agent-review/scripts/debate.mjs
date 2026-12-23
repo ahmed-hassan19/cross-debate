@@ -10,6 +10,9 @@ Usage:
   debate.mjs code <command> ...       review a local candidate commit, approve pushes (code --help)
   debate.mjs review <pr|--local> ...  two-model debate review of a GitHub PR or working tree (review --help)
   debate.mjs native submit ...        hand back the answer of a reviewer you started (native --help)
+  debate.mjs settings                 change reviewers and options on one screen, in your own terminal
+  debate.mjs on|off [--cwd <dir>]     turn automatic reviews on or off for a repository (scope enable|disable)
+  debate.mjs check                    check the installation (setup doctor)
   debate.mjs setup [reviewers|hooks|doctor] configure reviewers and host hooks, check the install (setup --help)
   debate.mjs scope enable|disable|status [--cwd <dir>] [--json]
   debate.mjs scope git-gate enable|disable [--cwd <dir>] [--json]   lift or restore the commit/push gate; reviews stay on
@@ -76,6 +79,10 @@ export async function main(argv) {
     case 'native': return runCli((await import('./lib/reviewers/native.mjs')).main, rest);
     case 'hook': process.exitCode = (await import('./hooks.mjs')).main(rest); return;
     case 'setup': return runCli((await import('./setup.mjs')).main, rest);
+    case 'settings': return runCli((await import('./settings.mjs')).main, rest);
+    case 'on': return runCli(shared, ['scope', 'enable', ...rest]);
+    case 'off': return runCli(shared, ['scope', 'disable', ...rest]);
+    case 'check': return runCli((await import('./setup.mjs')).main, ['doctor', ...rest]);
     case 'scope': case 'stats': return runCli(shared, argv);
     case '--help': case '-h': process.stdout.write(HELP); return;
     case '--version': case '-v': console.log(`cross-agent-review ${skillVersion()}`); return;

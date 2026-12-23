@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { parse } from '@rainbowatcher/toml-edit-js';
 import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-agent-review.mjs';
 import { proposeDefaultConfig } from '../skills/cross-agent-review/scripts/setup.mjs';
@@ -11,6 +11,7 @@ import { shellQuote, resetOpencodeMajor } from '../skills/cross-agent-review/scr
 
 const originalEnv = { ...process.env };
 const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+const [scriptTool, sttyTool, catTool] = ['script', 'stty', 'cat'].map(tool => spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim());
 const nativeCfg = {
   version: 'cross-agent-review.config.v1',
   lead: { cli: 'claude' },
@@ -488,4 +489,45 @@ test('a setup whose reviewers are all started by the agent installs without any 
   assert.match(notes['Ready to install'], /Lead reviewer: +native \/ cursor \/ composer/);
   assert.match(notes['Ready to install'], /GitHub PR reviews will not run: review-main, review-debate/);
   assert.deepEqual(json(config).lead, lead);
+});
+
+/** Run a command in a real terminal with the system's `script`, sending the next keys each time its output shows a cue. */
+function inTerminal(command, steps) {
+  // Through cat, because Node's own pipes are sockets, which the macOS version refuses as its input.
+  const inside = shellQuote(command);
+  const pipeline = `${catTool} | ${scriptTool} ${process.platform === 'darwin' ? `-q /dev/null /bin/sh -c ${inside}` : `-qec ${inside} /dev/null`}`;
+  return new Promise((resolve, reject) => {
+    const child = spawn('/bin/sh', ['-c', pipeline], { detached: true, cwd: home, env: { ...process.env, TERM: 'xterm' } });
+    let output = '', from = 0;
+    const timer = setTimeout(() => { process.kill(-child.pid, 'SIGKILL'); reject(new Error(`no answer to ${JSON.stringify(steps[0])}:\n${output}`)); }, 20_000);
+    child.stdout.on('data', data => {
+      output += data;
+      while (steps.length && output.indexOf(steps[0][0], from) >= 0) {
+        from = output.length;
+        child.stdin.write(steps.shift()[1]);
+      }
+      if (/exit \d/.test(output)) child.stdin.end();
+    });
+    child.on('error', reject);
+    child.on('close', () => { clearTimeout(timer); resolve(output); });
+  });
+}
+
+test('the settings screen opens in a terminal, saves, and gives the terminal back', { skip: !scriptTool && 'needs the script command' }, async () => {
+  write(config, JSON.stringify(nativeCfg));
+  const entry = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
+  const [down, right, footer] = ['\x1b[B', '\x1b[C', 'q quit'];
+  const output = await inTerminal(`"${process.execPath}" "${entry}" settings; echo "exit $?"; ${sttyTool} -a`, [
+    [footer, down], [footer, '\r'], ['Lead model (Enter keeps', 'opus\n'], [footer, down], [footer, right + right], [footer, 's'],
+  ]);
+  assert.match(output, /Saved to .*config\.json\r?\nexit 0/);
+  assert.deepEqual(json(config).lead, { cli: 'claude', model: 'opus', effort: 'medium' });
+  assert.deepEqual(json(config).lanes, nativeCfg.lanes);
+  const modes = output.slice(output.indexOf('exit 0'));
+  for (const mode of ['icanon', 'echo', 'isig']) assert.match(modes, new RegExp(`(?<![-\\w])${mode}\\b`), `${mode} must be back on`);
+  // Ctrl-C arrives as a key while the screen is open, and must not leave the terminal silent either.
+  const cancelled = await inTerminal(`"${process.execPath}" "${entry}" settings; echo "exit $?"; ${sttyTool} -a`, [[footer, right], [footer, '\x03']]);
+  assert.match(cancelled, /No settings changed\.\r?\nexit 0/);
+  assert.match(cancelled.slice(cancelled.indexOf('exit 0')), /(?<![-\w])echo\b/);
+  assert.equal(json(config).lead.cli, 'claude');
 });

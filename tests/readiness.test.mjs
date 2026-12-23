@@ -74,7 +74,8 @@ test('selected-host doctor checks only its effective plan lane and hook definiti
   assert.match(result.stdout, /hooks claude:/);
   assert.doesNotMatch(result.stdout, /hooks (codex|cursor|opencode):|lane plan-main-codex:|seat codex:/);
   assert.match(result.stdout, /sign-in: unverified/);
-  assert.equal(doctor().status, 1, 'all-host mode still checks the missing Codex reviewer');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  assert.equal(doctor().status, 1, 'without --agent, every agent on this computer is checked, so Codex and its missing reviewer count');
   const invalid = doctor('--agent', 'unknown');
   assert.equal(invalid.status, 2);
   assert.match(invalid.stdout, /--agent must be/);
