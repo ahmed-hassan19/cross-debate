@@ -1,6 +1,6 @@
 {
   "name": "cross-debate",
-  "version": "0.9.1",
+  "version": "1.0.0",
   "description": "Renamed to cross-agent-review. This package passes every command on to it.",
   "type": "module",
   "license": "MIT",
@@ -19,6 +19,6 @@
     "node": ">=22"
   },
   "dependencies": {
-    "cross-agent-review": "^0.9.1"
+    "cross-agent-review": "^1.0.0"
   }
 }
