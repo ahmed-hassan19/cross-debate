@@ -159,7 +159,7 @@ blocking problem is fixed. The `review-main` reviewer does it, or the backup tha
 ```
 
 Reviews of GitHub pull requests and `review --local` always end with this third review when there is something to settle,
-because no agent rules on their findings. Versions before 1.1 reject a config file that contains `codeReviewJudge`.
+because no agent rules on their findings. Versions before 1.0 reject a config file that contains `codeReviewJudge`.
 
 Claude's native permission allowlist matches literal paths; `setup hooks --agent claude` prints entries for both
 the invoked catalog path and its resolved path. Workflow details live in [operations](../skills/cross-agent-review/references/operations.md).
