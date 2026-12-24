@@ -1,4 +1,4 @@
-<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. Get your ducks in a row before you ship. Claude Code, Codex and OpenCode check each other’s plans and code.">
+<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. Get your ducks in a row before you ship. AI coding agents check each other’s plans and code. Three rubber ducks show one review: the red Codex duck reviews and says a retry can charge twice, the yellow OpenCode duck challenges that and says it’s true and has no test, and the green Claude Code duck decides: it checks orders.py:142 and fixes it.">
 
 <p align="center">Works with <b>Claude Code</b>, <b>Codex</b> and <b>OpenCode</b> in the terminal, and with Claude Code in <a href="docs/setup.md#apps-t3-code-orca-and-others">T3 Code</a>. Cursor, Antigravity and Orca are experimental.</p>
 
@@ -79,19 +79,33 @@ Include a regression test.
 
 [Setup and removal](docs/setup.md) · [Choosing reviewers](docs/configuration.md) · [Hooks and recovery](skills/cross-agent-review/references/operations.md) · [Contribute](https://github.com/ahmed-hassan19/cross-agent-review/blob/main/CONTRIBUTING.md) · [MIT](LICENSE)
 
-<details>
-<summary>Credits and licenses</summary>
+## Credits and licenses
+
+Cross-Agent Review is under the [MIT license](LICENSE) and builds on other people’s work.
+
+Code and ideas:
 
 - **Ahmed Nagdy** ([@amElnagdy](https://github.com/amElnagdy)) for
   [delegate-skills](https://github.com/amElnagdy/delegate-skills) (whose read-only runner design and lane model this skill adapts) and
-  [review-skills](https://github.com/amElnagdy/review-skills) (the debate-review backend this skill adapts).
+  [review-skills](https://github.com/amElnagdy/review-skills) (the debate-review backend this skill adapts). Both are MIT.
 - **Matt Pocock** ([@mattpocock](https://github.com/mattpocock)) for
   [grill-me](https://github.com/mattpocock/skills), which inspired the plan review's decision interview.
 - **Dietrich Gebert** ([@DietrichGebert](https://github.com/DietrichGebert)) for
   [ponytail](https://github.com/DietrichGebert/ponytail), which inspired the pre-review complexity self-check.
 - **Vercel Labs** for the [skills CLI](https://github.com/vercel-labs/skills), which informed the installer flow.
+- **rainbowatcher** ([@rainbowatcher](https://github.com/rainbowatcher)) for
+  [toml-edit-js](https://github.com/rainbowatcher/toml-edit-js) (MIT), which the installer uses to edit Codex's settings file.
 
 Adapted code, with upstream commit references and license texts, is listed in
 [third-party notices](skills/cross-agent-review/THIRD_PARTY_NOTICES.md).
 
-</details>
+Artwork:
+
+- The lettering is [Titan One](https://fonts.google.com/specimen/Titan+One) by Rodrigo Fuenzalida and
+  [Nunito](https://fonts.google.com/specimen/Nunito) by Vernon Adams and the Nunito project authors, both under the
+  [SIL Open Font License 1.1](https://openfontlicense.org).
+- The Codex and Claude Code logos come from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT), and the OpenCode logo
+  from [its brand page](https://opencode.ai/brand). [Visual assets](docs/branding.md) has the details.
+
+Claude Code, Codex, OpenCode and the other products named here belong to their owners. Their names and logos only show which
+agents this project works with. It is an independent project that none of those companies makes or endorses.
