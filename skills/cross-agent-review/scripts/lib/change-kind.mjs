@@ -5,7 +5,7 @@ const AGENT_INSTRUCTION_BASENAMES = new Set(['claude.md', 'claude.local.md', 'ag
 /** Hidden folders configure tools: .github, .claude, .opencode. */
 const HIDDEN_FOLDER = /(?:^|\/)\.[^/]+\//;
 /** Docs that name agents, skills or prompts may be read by an agent, which makes them behaviour. */
-const FOR_AGENTS = /(?:^|[/._ -])(?:agents?|skills?|claude|codex|gemini|prompts?)(?=[/._ -]|$)/i;
+const FOR_AGENTS = /(?:^|[/._ -])(?:agents?|skills?|claude|codex|cursor|copilot|gemini|opencode|llms?|prompts?)(?=[/._ -]|$)/i;
 /** SVG is left out because it can contain scripts. */
 const DOC = /(?:^|\/)(?:readme|changelog|contributing|code_of_conduct|security|support)(?:\.[\w-]+)?\.(?:md|rst)$|(?:^|\/)docs?\/.*\.(?:md|rst|adoc|png|jpe?g|gif|webp)$/i;
 const TEST = /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)(?:test_[^/]+|[^/]+_test|conftest)\.\w+$|_spec\.(?:rb|lua|exs|[cm]?[jt]sx?)$|\.(?:test|spec)\.\w+$/i;

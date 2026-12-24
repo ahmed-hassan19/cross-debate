@@ -12,7 +12,7 @@ test('docs are READMEs, changelogs and prose or pictures in a docs folder', () =
 });
 
 test('text that agents follow is never docs', () => {
-  for (const path of ['AGENTS.md', 'docs/CLAUDE.md', 'tests/AGENTS.md', 'docs/agents/style.md', '.cursor/rules/a.md', 'skills/deploy/README.md', 'docs/prompts/review.md', 'docs/ｐrompts/review.md', 'docs/writing-skills.md', '.opencode/commands/README.md', '.opencode/commands/docs/release.md']) assert.equal(kind(path), 'code', path);
+  for (const path of ['AGENTS.md', 'docs/CLAUDE.md', 'tests/AGENTS.md', 'docs/agents/style.md', '.cursor/rules/a.md', 'skills/deploy/README.md', 'docs/prompts/review.md', 'docs/ｐrompts/review.md', 'docs/writing-skills.md', 'docs/cursor-rules.md', 'docs/llms.md', '.opencode/commands/README.md', '.opencode/commands/docs/release.md']) assert.equal(kind(path), 'code', path);
 });
 
 test('tests are recognised by folder or by name', () => {

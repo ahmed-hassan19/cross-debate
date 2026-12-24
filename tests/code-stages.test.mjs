@@ -114,6 +114,16 @@ const BLOCKER = { ...NOTE, severity: 'blocking' };
 const disputed = finding => payloads(finding, 'refute');
 const dispositions = doc => doc.findings.map(f => [f.id, f.status, f.severity]);
 
+test('the agent is told when the second reviewer lowered a blocking finding', (t) => {
+  const s = setup(t);
+  const lowered = payloads(BLOCKER, 'downgrade');
+  lowered.debate.verdicts[0].severity = 'non-blocking';
+  s.rules({ payloads: lowered });
+  const [finding] = s.review().doc.findings;
+  assert.equal(finding.severity, 'non-blocking');
+  assert.equal(finding.debateNote, `Lowered from blocking by the second reviewer: ${lowered.debate.verdicts[0].reason}`);
+});
+
 test('the judge runs only when it is on and the reviewers really disagree', (t) => {
   const both = ['main:lead', 'debate:rival'];
   const lowered = payloads(BLOCKER, 'downgrade');

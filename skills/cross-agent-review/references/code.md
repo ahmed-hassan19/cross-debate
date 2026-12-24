@@ -121,6 +121,8 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
 
 6. Validate every main/debate finding against the candidate, regardless of final agreed/contested/withdrawn status.
    For a `contested` one, check both the claim and the objection yourself. Never discard it only because a reviewer objected.
+   When `debateNote` says a finding was lowered from blocking, check that the lower severity is right. If it is not,
+   treat the finding as a blocker: fix it, and list it under `missed` so that the fix gets another round.
    Fix confirmed blockers with the smallest complete change. Leave non-blocking findings recorded as advisories
    unless the user asks for the fix. Do not add speculative capabilities or abstractions for future requirements.
    Preserve safeguards needed for current contracts and supported failure scenarios.

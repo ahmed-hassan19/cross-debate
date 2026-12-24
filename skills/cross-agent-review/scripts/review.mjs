@@ -584,8 +584,12 @@ export function synthesizeFinal(head, findings, debate, { priorBlockerIds } = {}
     findings: [
       ...findings.findings.map(f => {
         const v = verdictsById.get(f.id);
-        const isLowered = v?.verdict === 'downgrade' && v.severity === 'non-blocking';
-        return disposition(f, { status: v?.verdict === 'refute' ? 'contested' : 'agreed', severity: isLowered ? 'non-blocking' : f.severity, note: v?.reason });
+        const isLowered = f.severity === 'blocking' && v?.verdict === 'downgrade' && v.severity === 'non-blocking';
+        return disposition(f, {
+          status: v?.verdict === 'refute' ? 'contested' : 'agreed',
+          severity: isLowered ? 'non-blocking' : f.severity,
+          note: isLowered ? ['Lowered from blocking by the second reviewer', v.reason].filter(Boolean).join(': ') : v?.reason,
+        });
       }),
       ...debate.new_findings.map(f => disposition(f, { note: 'Raised by the second reviewer; the first reviewer did not check it.' })),
     ],

@@ -128,7 +128,7 @@ test('canSkipFinal restricts non-empty unanimous shortcut to local non-blocking 
 test('without a judge, a lowered severity applies and every disagreement stays visible to the agent', () => {
   const head = 'c'.repeat(40);
   const finding = id => ({ id, axis: 'correctness', severity: 'blocking', confidence: 0.9, file: 'app.js', line_start: 1, line_end: 1, claim: `claim ${id}`, evidence: 'app.js:1', recommendation: 'fix' });
-  const main = { schema: 'debate-review.findings.v1', head, verdict: 'needs-attention', summary: 'Four.', findings: ['F1', 'F2', 'F3', 'F4'].map(finding) };
+  const main = { schema: 'debate-review.findings.v1', head, verdict: 'needs-attention', summary: 'Six.', findings: [...['F1', 'F2', 'F3', 'F4', 'F5'].map(finding), { ...finding('F6'), severity: 'non-blocking' }] };
   const debate = {
     schema: 'debate-review.debate.v1', head, new_findings: [finding('D1')],
     verdicts: [
@@ -136,15 +136,20 @@ test('without a judge, a lowered severity applies and every disagreement stays v
       { id: 'F2', verdict: 'refute', reason: 'guarded at app.js:9' },
       { id: 'F3', verdict: 'downgrade', severity: 'non-blocking', reason: 'rare' },
       { id: 'F4', verdict: 'downgrade', reason: 'confidence only' },
+      { id: 'F5', verdict: 'downgrade', severity: 'non-blocking' },
+      { id: 'F6', verdict: 'downgrade', severity: 'non-blocking', reason: 'never blocking' },
     ],
   };
   validateDebate(debate, main);
   const { doc } = synthesizeFinal(head, main, debate);
   assert.deepEqual(doc.findings.map(f => [f.id, f.status, f.severity]), [
-    ['F1', 'agreed', 'blocking'], ['F2', 'contested', 'blocking'], ['F3', 'agreed', 'non-blocking'], ['F4', 'agreed', 'blocking'], ['D1', 'agreed', 'blocking'],
+    ['F1', 'agreed', 'blocking'], ['F2', 'contested', 'blocking'], ['F3', 'agreed', 'non-blocking'], ['F4', 'agreed', 'blocking'],
+    ['F5', 'agreed', 'non-blocking'], ['F6', 'agreed', 'non-blocking'], ['D1', 'agreed', 'blocking'],
   ]);
-  assert.equal(doc.findings[1].debate_note, 'guarded at app.js:9');
-  assert.match(doc.findings[4].debate_note, /first reviewer did not check it/);
+  assert.deepEqual(doc.findings.map(f => f.debate_note), [
+    'traced', 'guarded at app.js:9', 'Lowered from blocking by the second reviewer: rare', 'confidence only', 'Lowered from blocking by the second reviewer',
+    'never blocking', 'Raised by the second reviewer; the first reviewer did not check it.',
+  ]);
   assert.throws(() => validateDebate({ ...debate, verdicts: debate.verdicts.map(v => (v.id === 'F3' ? { ...v, severity: 'minor' } : v)) }, main), /severity must be blocking\|non-blocking/);
 });
 
