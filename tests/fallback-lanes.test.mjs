@@ -796,7 +796,7 @@ test('code + review failover: main fails over to fallback #1, final starts on wi
   const head1 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
   const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
 
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'] } });
+  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'] }, options: { codeReviewJudge: true } });
   const logFile = path.join(SCRATCH, 'code-failover-calls.jsonl');
   const counterFile = path.join(SCRATCH, 'code-failover-counts.json');
   const scenarioFile = path.join(SCRATCH, 'code-failover-scenario.json');
@@ -818,7 +818,7 @@ test('code + review failover: main fails over to fallback #1, final starts on wi
         { status: 'completed', finalMessage: finalAgreed(head1), servedModel: 'fallback-claude-served' },
       ],
       'claude:primary-claude': {
-        status: 'completed', finalMessage: debateDispute(head1), servedModel: 'primary-claude-served',
+        status: 'completed', finalMessage: debateDispute(head1).replace('downgrade', 'refute'), servedModel: 'primary-claude-served',
       },
     },
   }));

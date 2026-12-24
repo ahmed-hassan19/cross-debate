@@ -10,8 +10,8 @@ npx --yes cross-agent-review settings
 ```
 
 One screen shows both reviewers, their models and effort, the backup used when a reviewer hits its usage limit, whether
-reviewers may check facts online, and whether the current project is reviewed. Choose with the up and down arrows, change
-with left and right, press Enter to type a model name, and save with `s`. Settings the screen does not offer, such as
+reviewers may check facts online, whether a [judge](configuration.md#judge-for-code-disputes) settles code disputes, and
+whether the current project is reviewed. Choose with the up and down arrows, change with left and right, press Enter to type a model name, and save with `s`. Settings the screen does not offer, such as
 separate reviewers per agent, stay as they are in `~/.config/cross-agent-review/config.json`; the screen says where they
 apply. In a terminal that cannot show it, the same command asks questions instead.
 
@@ -43,8 +43,12 @@ presents it, and local commits before your agent finishes. In Cursor (experiment
 ask for it: `Use cross-agent-review to review this plan.`
 
 Both reviewers read a plan at the same time, without seeing each other's findings. For code, the Challenger checks the
-Lead's findings and looks for missed problems, then the Lead settles disagreements. Your agent verifies every claim either
-way, including ones a reviewer withdrew. If the right fix depends on a product decision, it can ask you first.
+Lead's findings and looks for missed problems. Your agent verifies every claim either way and settles what the reviewers
+disagree on, unless you turn on a [judge](configuration.md#judge-for-code-disputes) to rule on that first. If the right fix
+depends on a product decision, it can ask you first.
+
+A change that only touches docs or tests gets one reviewer in its first round. If your agent then only edits docs after a
+review without blocking problems, there is no other round.
 
 A plan's score is the lower of the two reviewers' scores. Its review ends when:
 

@@ -128,6 +128,7 @@ test('a plan review finishes through native submit; the receipt says the agent c
 });
 
 test('every code review stage finishes through native submit, in a snapshot inside the project, also with a diff too large to inline', () => {
+  writeCrossDebateConfig(XDG, { ...NATIVE_ON, options: { ...NATIVE_ON.options, codeReviewJudge: true } });
   const repo = makeRepo('code-flow');
   const runId = beginCode(repo);
   ok(['code', 'review', '--run', runId, '--native'], { env: { DEBATE_INLINE_INPUT_BYTES: '0' } });

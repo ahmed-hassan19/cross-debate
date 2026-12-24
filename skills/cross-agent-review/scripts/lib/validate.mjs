@@ -108,6 +108,7 @@ export function validateDebate(doc, findings, role = 'debate', { priorBlockerIds
     if (!known.has(v.id)) throw problem(role, `verdict[${i}] answers unknown finding ${v.id}`);
     if (answered.has(v.id)) throw problem(role, `finding ${v.id} has more than one verdict`);
     if (!VERDICTS.has(v.verdict)) throw problem(role, `verdict for ${v.id} must be confirm|refute|downgrade`);
+    if (v.severity != null && !SEVERITIES.has(v.severity)) throw problem(role, `verdict for ${v.id} severity must be blocking|non-blocking`);
     answered.add(v.id);
   });
   for (const id of known) {

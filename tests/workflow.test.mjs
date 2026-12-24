@@ -2537,10 +2537,10 @@ test('agreed stop, code: a non-blocking finding fixed by amendment with no_furth
   cli('code', ['waive', '--run', unfixed.runId, '--reason', 'user approved: waive the negative case']);
 });
 
-test('editorial follow-up compares reviewed and amended trees and records the reason and receipt', () => {
+test('a docs-only fix after a clean review stops without another round and records the reason and receipt', () => {
   const note = '- An empty list now averages to zero.\n';
   const repo = makeRepo();
-  const begin = cli('code', ['begin', '--seat', 'codex', '--session', 'editorial', '--cwd', repo]).json;
+  const begin = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
   const runId = begin.runId;
   fs.writeFileSync(path.join(repo, 'app.py'), 'def avg(items):\n    return sum(items) / len(items) if items else 0\n');
   commitAll(repo, 'Handle empty lists');
@@ -2548,7 +2548,7 @@ test('editorial follow-up compares reviewed and amended trees and records the re
   ingestFixture(runId, 'backend-findings.json');
   fs.writeFileSync(path.join(repo, 'CHANGELOG.md'), note);
   const amended = amendAll(repo);
-  const doc = { review_rating: 8, no_further_review: true, verdicts: [
+  const doc = { review_rating: 8, verdicts: [
     { id: 'R1:F1', verdict: 'discard', reason: 'The reviewed conditional already checks for an empty list.', evidence: 'app.py:2' },
     { id: 'R1:F2', verdict: 'discard', reason: 'A docstring is optional.' },
     { id: 'R1:D1', verdict: 'discard', reason: 'The average accepts negative numbers.', evidence: 'app.py:2' },
@@ -2563,7 +2563,7 @@ test('editorial follow-up compares reviewed and amended trees and records the re
   fs.writeFileSync(verdict, JSON.stringify(doc));
   assert.equal(cli('code', ['verdict', '--run', runId, '--round', '1', '--verdicts', verdict]).json.stopReason, 'agreed');
   const round = common.loadRun(HOME, runId).rounds[0];
-  assert.match(round.agreementReason, /Changelog entry in CHANGELOG.md.*R1:F1/);
+  assert.match(round.agreementReason, /Only docs changed .*: CHANGELOG.md; discarded with evidence: .*R1:F1/);
   assert.equal(round.headAfter.tree, gitc(repo, 'rev-parse', 'HEAD^{tree}'));
   assert.equal(code.computeOutcome(common.loadRun(HOME, runId), round.candidateTree), 'changed_after_review');
   fs.appendFileSync(path.join(repo, 'CHANGELOG.md'), 'The summary also shows the range.\n');
@@ -2577,18 +2577,17 @@ test('editorial follow-up compares reviewed and amended trees and records the re
   assert.deepEqual([receipt.commitSha, receipt.treeId, receipt.unreviewedAmendment], [amended, round.headAfter.tree, true]);
 });
 
-test('editorial follow-up needs an explicit verdict, evidence for discarded blockers and no outstanding or newly fixed blocker', () => {
+test('a docs-only fix still needs another round without evidence for a discarded blocker, or with a confirmed or fixed one', () => {
   const cases = [
-    ['flag absent', { no_further_review: undefined }],
-    ['no evidence', {}, { evidence: ' ' }],
-    ['confirmed', {}, { verdict: 'confirm', fixed: true }],
-    ['unresolved', {}, { verdict: 'modify', fixed: false }],
-    ['discard claims a fix', {}, { change: 'added guard' }],
-    ['missed fix', { missed: [{ claim: 'missing guard', fixed: true }] }],
+    ['no evidence', { evidence: ' ' }],
+    ['confirmed', { verdict: 'confirm', fixed: true }],
+    ['unresolved', { verdict: 'modify', fixed: false }],
+    ['discard claims a fix', { change: 'added guard' }],
+    ['missed fix', {}, [{ claim: 'missing guard', fixed: true }]],
   ];
-  for (const [label, overrides, ruling] of cases) {
+  for (const [label, ruling, missed = []] of cases) {
     const repo = makeRepo();
-    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'editorial', '--cwd', repo]).json;
+    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
     fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
     commitAll(repo, 'Candidate');
     startCodeRoundAndAttempt(runId);
@@ -2597,51 +2596,14 @@ test('editorial follow-up needs an explicit verdict, evidence for discarded bloc
     amendAll(repo);
     const verdicts = review.findings.map(f => ({ id: f.id, verdict: 'discard', reason: 'Callers handle empty lists.', evidence: 'app.py:1', ...(f.id === 'R1:F1' ? ruling : {}) }));
     const doc = { review_rating: 8, no_further_review: true,
-      verdicts, contest_rulings: [], assumptions: [], missed: [], ...overrides };
+      verdicts, contest_rulings: [], assumptions: [], missed };
     assert.equal(code.applyCodeVerdict(HOME, runId, 1, doc).rounds[0].next, 'continue', label);
-  }
-});
-
-test('editorial follow-up preserves a verified advisory fix for a single local README link', () => {
-  const plain = '# Overview\n\nThe tools produce quarterly reports.\n';
-  for (const [target, recommendation, expected, final = {}] of [
-    [plain, 'docs/overview.md', 'stop'],
-    [plain, 'docs/another.md', 'continue'],
-    [plain, 'docs/overview.mdx', 'continue'],
-    [plain, 'docs/overview.md', 'continue', { recommendation: 'Use docs/final.md.' }],
-    [plain, 'docs/overview.md', 'continue', { line_start: 2, line_end: 2 }],
-    [plain, 'docs/another.md', 'stop', { recommendation: 'Replace `docs/ovrview.md` with `docs/overview.md`.' }],
-    ['# Setup\n\npython -m http.server 8080\n', 'docs/overview.md', 'continue'],
-    ['# Sharing\n\nOnly authors see drafts.\n', 'docs/overview.md', 'continue'],
-    ['# Overview\n\nOnly authors\nsee drafts.\n', 'docs/overview.md', 'continue'],
-  ]) {
-    const repo = makeRepo();
-    fs.mkdirSync(path.join(repo, 'docs'));
-    fs.writeFileSync(path.join(repo, 'docs/overview.md'), target);
-    commitAll(repo, 'Add overview');
-    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'editorial', '--cwd', repo]).json;
-    fs.writeFileSync(path.join(repo, 'README.md'), 'Read the [overview](docs/ovrview.md).\n');
-    commitAll(repo, 'Add an overview link');
-    startCodeRoundAndAttempt(runId);
-    ingestFixture(runId, 'backend-findings.json', { mutate: d => {
-      const finding = { ...d.stages.main.doc.findings[1], file: 'README.md', line_start: 1, line_end: 1,
-        claim: 'The overview link is broken.', recommendation: `Use ${recommendation}.` };
-      d.stages.main.doc.findings = [finding];
-      d.stages.debate.doc.new_findings = [];
-      d.stages.final.doc.findings = [{ ...finding, status: 'agreed', ...final }];
-    } });
-    fs.writeFileSync(path.join(repo, 'README.md'), 'Read the [overview](docs/overview.md).\n');
-    amendAll(repo);
-    const doc = { review_rating: 8, no_further_review: true, verdicts: [
-      { id: 'R1:F2', verdict: 'confirm', reason: 'The original target is missing.', fixed: true },
-    ], contest_rulings: [], assumptions: [], missed: [] };
-    assert.equal(code.applyCodeVerdict(HOME, runId, 1, doc).rounds[0].next, expected);
   }
 });
 
 test('round limit rejects both an unreviewed blocker fix and a later revert to the reviewed broken tree', () => {
   const repo = makeRepo();
-  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'editorial', '--cwd', repo]).json;
+  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
   fs.appendFileSync(path.join(repo, 'app.py'), '# proposed behavior\n');
   commitAll(repo, 'Candidate');
   for (let n = 1; n <= 3; n++) {
@@ -2661,13 +2623,13 @@ test('round limit rejects both an unreviewed blocker fix and a later revert to t
   }
 });
 
-test('editorial follow-up sees amended gitlinks even when Git normally hides submodule changes', () => {
+test('a docs-only fix sees amended gitlinks even when Git normally hides submodule changes', () => {
   const repo = makeRepo(), dependency = makeRepo();
   gitc(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', dependency, 'dependency');
   fs.writeFileSync(path.join(repo, 'README.md'), 'A sumary appears.\n');
   commitAll(repo, 'Pin dependency and document summary');
   gitc(repo, 'config', 'diff.ignoreSubmodules', 'all');
-  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'editorial', '--cwd', repo]).json;
+  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
   fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
   const reviewed = commitAll(repo, 'Candidate');
   startCodeRoundAndAttempt(runId);
@@ -2682,102 +2644,36 @@ test('editorial follow-up sees amended gitlinks even when Git normally hides sub
   gitc(repo, 'commit', '--amend', '-q', '--no-edit');
   assert.equal(gitc(repo, 'diff', '--name-only', reviewed, 'HEAD'), 'README.md');
   assert.equal(gitc(repo, 'diff', '--ignore-submodules=none', '--name-only', reviewed, 'HEAD'), 'README.md\ndependency');
-  const doc = { review_rating: 8, no_further_review: true, editorial_reason: 'The existing summary corrects the spelling.',
+  const doc = { review_rating: 8, no_further_review: true,
     verdicts: [], contest_rulings: [], assumptions: [], missed: [] };
   assert.equal(code.applyCodeVerdict(HOME, runId, 1, doc).rounds[0].next, 'continue');
 });
 
-test('editorial follow-up rejects operational and mixed amendments even on an otherwise clean review', () => {
+test('only an amendment without code, agent instructions or secrets counts as docs-only', () => {
   const repo = makeRepo();
-  fs.mkdirSync(path.join(repo, 'docs'));
-  const instruction = 'Run make nightly.';
-  const readme = `<picture>\n<img src="icon.png">\n</picture>\n\n# Widget\n\nThe runner lists a sumary.\n\n${instruction}\n`;
-  const cleanup = '# Cleanup\n\nErase the test bucket.\n';
-  const sentence = 'The report shows a total.';
-  const body = `Reports appear each morning.\n\nThe summary follows.\n\n${sentence}\n\nThe footer shows the date.\n`;
-  const contextRationale = 'Displays and shows describe the same total.';
-  const contexts = [
-    ['docs/overview.md', `# Overview\n\n${body}`, 'stop'],
-    ['docs/description.md', `${body}\n<h2>Deletion schedule</h2>\n`, 'stop'],
-    ['docs/timing.md', `<H2\n class="schedule">Deletion schedule</H2>\n\n${body}`, 'continue'],
-    ['docs/series.md', `An introduction.\n2) ${sentence}\n`, 'continue'],
-    ['docs/list.md', `* ${sentence}\n`, 'continue'],
-    ['docs/process.md', `# Deletion procedure\n\n## Overview\n\n${body}`, 'continue'],
-    ['docs/level-two.md', `Deletion schedule\n  --------\n\n${body}`, 'continue'],
-    ['docs/level-one.md', `Deletion\nschedule\n   ====\t\n\nOverview\n ---\n\n${body}`, 'continue'],
-    ['docs/new-section.md', `Deletion schedule\n  ---\n\nOverview\n ===\n\n${body}`, 'stop'],
-    ['docs/separator.md', `## Deletion schedule\n### Overview\n---\n\n${body}`, 'continue'],
-    ['docs/example.md', '# Overview\n\n```text\n\n' + body + '\n```\n', 'continue'],
-    ['docs/backticks.md', '```text\n    ```\n\n' + body + '\n```\n', 'continue'],
-    ['docs/tildes.md', '~~~~text\n   ~~~\n````\n~~~~ more\n    ~~~~\n\n' + body + '\n~~~~\n', 'continue'],
-    ['docs/after-fence.md', ' ~~~text\nExample\n   ~~~~ \t\n\n' + body, 'stop'],
-    ['docs/format.md', `# Overview\n\n<div>\n\n${body}\n</div>\n`, 'continue'],
-  ];
-  for (const [file, data] of [
-    ['README.md', readme],
-    ...contexts,
-    ['docs/targets.md', cleanup],
-    ['docs/storage.md', '# Snapshots\n\nPurge stale snapshots.\n'],
-    ['docs/location.md', 'The county average.\n'],
-    ['docs/drafts.md', '# Sharing\n\nOnly authors see drafts.\n'],
-    ['docs/previews.md', '# Preview\n\nOnly authors see drafts.\n'],
-    ['docs/server.md', 'python -m http.server 8000\n'],
-    ['docs/widgets-cli.md', 'widget fetch summaries\n'],
-    ['docs/containers.md', '1. docker compose start\n'],
-    ['docs/interval.md', '<h2>Deletion schedule</h2>\n\nAfter thirty days.\n'],
-    ['docs/audience.md', 'Drafts are visible to authors.\n'],
-    ['docs/account.md', '## Revoke credentials\n\nAfter thirty days.\n'],
-    ['docs/widgets.md', 'Widgets are availble offline.\n'],
-    ['docs/status.md', '# Overview\n\nThe report shows backup status.\n'],
-    ['docs/agents.md', 'Reply with a sumary.\n'],
-    ['docs/writing.md', 'Editors may update only their posts.\n'],
-    ['docs/catalog.md', '---\n\ntitle: sumary\n\n---\n'],
+  for (const [files, next] of [
+    [{ 'README.md': '# Widget\n\nRun `make nightly`.\n' }, 'stop'],
+    [{ 'docs/setup.md': '# Setup\n', 'CHANGELOG.md': '- Setup.\n' }, 'stop'],
+    [{ 'docs/setup.svg': '<svg/>\n' }, 'continue'],
+    [{ 'docs/setup.md': '# Setup\n', 'app.py': '# amended\n' }, 'continue'],
+    [{ 'tests/test_app.py': 'def test_avg(): pass\n' }, 'continue'],
+    [{ 'AGENTS.md': 'Reply in haiku.\n' }, 'continue'],
+    [{ 'docs/setup.md': `token ${'AKIA' + 'D'.repeat(16)}\n` }, 'continue'],
   ]) {
-    fs.writeFileSync(path.join(repo, file), data);
-  }
-  commitAll(repo, 'Initial documentation');
-  for (const [file, data, next, extra, rationale] of [
-    ['README.md', readme.replace('sumary', 'summary'), 'stop', null, 'The review result already lists a summary.'],
-    ['README.md', readme.replace('lists a sumary', 'lists a summary for each review'), 'stop', null, 'Each review already has a summary.'],
-    ['README.md', readme.replace('lists a sumary', 'lists a summary for each review'), 'continue'],
-    ['docs/widgets.md', 'Widgets are available offline.\n', 'stop', null, 'The offline mode in the reviewed implementation is unchanged.'],
-    ['docs/location.md', 'The country average.\n', 'continue'],
-    ['docs/drafts.md', '# Sharing\n\nAll members see drafts.\n', 'continue', null, 'Clarifies the audience.'],
-    ['docs/previews.md', '# Preview\n\nAll members see drafts.\n', 'continue', null, 'Clarifies the audience.'],
-    ['docs/server.md', 'python -m http.server 8080\n', 'continue', null, 'Updates the example.'],
-    ['docs/widgets-cli.md', 'widget fetch reports\n', 'continue', null, 'Clarifies the example.'],
-    ['docs/containers.md', '1. docker compose stop\n', 'continue', null, 'Clarifies the example.'],
-    ['docs/interval.md', '<h2>Deletion schedule</h2>\n\nAfter three days.\n', 'continue', null, 'Clarifies the text.'],
-    ['docs/audience.md', 'Drafts are visible to members.\n', 'continue', null, 'Clarifies the audience.'],
-    ['docs/account.md', '## Revoke credentials\n\nAfter three days.\n', 'continue', null, 'Clarifies the text.'],
-    ['README.md', readme.replace(instruction, 'The reports appear nightly.'), 'continue', null, 'Rephrases the nightly note.'],
-    ['docs/status.md', '# Overview\n\nThe report shows backup status, then run reboot.\n', 'continue', null, 'Clarifies the backup note.'],
-    ['README.md', readme.replace('sumary', 'summary'), 'continue', 'app.py', 'The review result already lists a summary.'],
-    ...contexts.map(([file, text, next]) => [file, text.replace(sentence, 'The report displays a total.'), next, null, contextRationale]),
-    ['docs/targets.md', cleanup.replace('test', 'production'), 'continue', null, 'Clarifies cleanup.'],
-    ['docs/storage.md', '# Snapshots\n\nPurge stable snapshots.\n', 'continue', null, 'Corrects the spelling.'],
-    ['README.md', readme.replace('The runner lists a sumary.', 'Run make nightly.'), 'continue', null, 'Clarifies the summary.'],
-    ['README.md', readme.replace('The runner lists a sumary.', 'Deploy to production when the tests pass.'), 'continue', null, 'Clarifies the summary.'],
-    ['README.md', readme.replace('The runner lists a sumary.', 'Only maintainers may grant permissions.'), 'continue', null, 'Clarifies the summary.'],
-    ['docs/agents.md', 'Reply with a summary.\n', 'continue', null, 'Corrects the spelling of summary.'],
-    ['docs/catalog.md', '---\n\ntitle: summary\n\n---\n', 'continue', null, 'Corrects the spelling of summary.'],
-    ['docs/writing.md', 'Editors may update all posts.\n', 'continue', null, 'Clarifies the wording.'],
-  ]) {
-    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'editorial', '--cwd', repo]).json;
+    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
     fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
     commitAll(repo, 'Candidate');
     startCodeRoundAndAttempt(runId);
     ingestFixture(runId, 'backend-clean.json');
-    fs.writeFileSync(path.join(repo, file), data);
-    if (extra) fs.appendFileSync(path.join(repo, extra), '# amended\n');
+    for (const [file, data] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      fs.writeFileSync(path.join(repo, file), data);
+    }
     amendAll(repo);
-    const doc = { review_rating: 8, no_further_review: true, editorial_reason: rationale,
-      verdicts: [], contest_rulings: [], assumptions: [], missed: [] };
-    const round = code.applyCodeVerdict(HOME, runId, 1, doc).rounds[0];
-    assert.equal(round.next, next, file);
-    if (next === 'stop') assert.ok(round.agreementReason.includes(rationale));
+    const round = code.applyCodeVerdict(HOME, runId, 1, { review_rating: 8, verdicts: [], contest_rulings: [], assumptions: [], missed: [] }).rounds[0];
+    assert.equal(round.next, next, Object.keys(files).join());
     cli('code', ['waive', '--run', runId, '--reason', 'user approved: close fixture']);
-    gitc(repo, 'reset', '--hard', 'HEAD^');
+    gitc(repo, 'reset', '-q', '--hard', 'HEAD^');
   }
 });
 

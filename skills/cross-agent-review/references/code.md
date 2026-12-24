@@ -114,7 +114,13 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Each explicitly authorized resume grants one attempt, not another automatic retry; the three-round cap stays.
    Do not retry deterministic preflight errors as model failures.
 
+   Which reviewers run: both, except that one reviewer checks the first round of a change that only touches docs or tests
+   (a run warning says so; disclose it). A third one, the judge, runs only if the user turned it on
+   (`options.codeReviewJudge`) and the two disagree. Without it a rejected finding arrives as `contested`, with the
+   objection in `debateReason`. You settle it in step 6.
+
 6. Validate every main/debate finding against the candidate, regardless of final agreed/contested/withdrawn status.
+   For a `contested` one, check both the claim and the objection yourself. Never discard it only because a reviewer objected.
    Fix confirmed blockers with the smallest complete change. Leave non-blocking findings recorded as advisories
    unless the user asks for the fix. Do not add speculative capabilities or abstractions for future requirements.
    Preserve safeguards needed for current contracts and supported failure scenarios.
@@ -145,16 +151,11 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Continue iff a correction requires re-review and round < 3; repeat step 4 with the same run.
    Set `no_further_review` to true when the only changes address non-blocking findings and the verdict records
    those fixes. Amendments that mix Markdown and code still need review, including advisory fixes.
-   For an editorial follow-up, inspect `git diff --ignore-submodules=none <reviewed-tree> <amended-tree>` and set the same
-   flag only if the wording describes already-reviewed behavior. The verdict records which files qualified.
-   A plain changelog entry can qualify with the flag alone. For a spelling correction or wording clarification,
-   add an `editorial_reason` explaining how you verified that the meaning stays the same. Cite evidence for each discarded blocker.
-   Changes to commands, deployment or deletion procedures, permissions, and agent instructions need another round,
-   as do confirmed or modified blockers and fixes for missed issues. Use another round if the meaning is unclear.
-   The runner checks both versions of the changed prose in the root README, changelog or Markdown under `docs/`.
-   A single broken README link can also qualify when a fixed advisory on that line names the correct target.
-   Only the destination may change. The target must already exist as a plain-prose Markdown file under `docs/`.
-   Other link changes and unrecognized edits continue to another review round.
+   An amendment that only touches docs stops by itself when no blocker was confirmed or modified and each discarded
+   blocker cites evidence. Docs are READMEs, changelogs, and prose or pictures in a `docs/` folder. SVG files, agent
+   instructions (`AGENTS.md`, skills, prompts) and anything in a hidden folder are not docs and need another round, as
+   do fixes for confirmed or modified blockers and for missed issues.
+   Nobody reviews those docs again, so check commands, deletion steps and permissions in them yourself.
    Finish passes the exact agreed tree and discloses `unreviewedAmendment` in the report, receipt and push request.
    At round three, amended content is changed_after_review; do not claim it passed.
 

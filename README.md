@@ -53,7 +53,7 @@ it’s done.
 npx cross-agent-review settings
 ```
 
-<img src="docs/assets/settings.svg" width="720" alt="The settings screen in the terminal. Lead: Claude Code. Challenger: Codex. Each has a model and effort. Below: backup at usage limit, check facts online, and reviews on or off for this project.">
+<img src="docs/assets/settings.svg" width="720" alt="The settings screen in the terminal. Lead: Claude Code. Challenger: Codex. Each has a model and effort. Below: backup at usage limit, check facts online, judge code disputes, and reviews on or off for this project.">
 
 One CLI is enough to start. Reviewers from different model families catch more.
 

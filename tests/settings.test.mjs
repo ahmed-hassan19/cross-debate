@@ -151,6 +151,17 @@ test('rows that do not apply are not shown, and starting reviewers in an app com
   assert.ok(!ids(open(pair, { project: { path: '/x', enabled: true }, proposal: true })).includes('project'), 'the installer does not ask about a project');
 });
 
+test('the judge is off until it is turned on or has its own reviewer', () => {
+  const judge = state => settingsRows(state).find(row => row.id === 'judge').value;
+  assert.equal(judge(open()), false);
+  const turnedOn = on(open(), 'judge', 'right');
+  assert.equal(turnedOn.config.options.codeReviewJudge, true);
+  assert.match(turnedOn.message, /disagree/);
+  const named = { ...pair, lanes: { 'review-final': { cli: 'codex' } } };
+  assert.equal(judge(open(named)), true);
+  assert.equal(on(open(named), 'judge', 'right').config.options.codeReviewJudge, false);
+});
+
 test('keys that the screen does not use never swallow the ones after them', () => {
   const prompt = pathToFileURL(path.resolve('skills/cross-agent-review/scripts/lib/prompt.mjs'));
   const read = `import { readKey } from '${prompt}'; const keys = []; do keys.push(readKey()); while (keys.at(-1) !== 'cancel'); console.log(JSON.stringify(keys));`;

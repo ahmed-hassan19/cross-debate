@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { canSkipFinal, synthesizeUnanimousFinal } from '../skills/cross-agent-review/scripts/review.mjs';
+import { canSkipFinal, needsJudge, synthesizeFinal } from '../skills/cross-agent-review/scripts/review.mjs';
 import { renderInline, renderBody } from '../skills/cross-agent-review/scripts/lib/render.mjs';
+import { validateDebate } from '../skills/cross-agent-review/scripts/lib/validate.mjs';
 import { joinBackendFindings, codeDoc } from '../skills/cross-agent-review/scripts/code.mjs';
 import { renderHistory, reviewDoc } from '../skills/cross-agent-review/scripts/plan.mjs';
 import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
@@ -67,13 +68,15 @@ test('canSkipFinal restricts non-empty unanimous shortcut to local non-blocking 
   const withSuggestion = { ...advisory, findings: [{ ...advisory.findings[0], suggestion: 'export const x = 2;' }, advisory.findings[1]] };
   assert.equal(canSkipFinal(withSuggestion, confirmAll, { local: true }), false);
 
-  // Candidate reviews drop the patch -> skips, unless anything else needs stage 3.
-  const unseen = { local: true, suggestionsShown: false };
-  assert.equal(canSkipFinal(withSuggestion, confirmAll, unseen), true);
-  assert.equal(canSkipFinal(withSuggestion, confirmAll, { ...unseen, local: false }), false);
-  assert.equal(canSkipFinal({ ...withSuggestion, findings: [{ ...withSuggestion.findings[0], severity: 'blocking' }, advisory.findings[1]] }, confirmAll, unseen), false);
-  assert.equal(canSkipFinal(withSuggestion, { ...confirmAll, verdicts: [{ id: 'F1', verdict: 'downgrade', reason: 'patch is wrong' }, confirmAll.verdicts[1]] }, unseen), false);
-  assert.equal(canSkipFinal(withSuggestion, { ...confirmAll, new_findings: [{ id: 'D1' }] }, unseen), false);
+  // The agent rules on a candidate review, so stage 3 runs only as a judge the user turned on, for a real disagreement.
+  const downgraded = { ...confirmAll, verdicts: [{ id: 'F1', verdict: 'downgrade', severity: 'non-blocking', reason: 'rare' }, confirmAll.verdicts[1]] };
+  const rejected = { ...confirmAll, verdicts: [{ id: 'F1', verdict: 'refute', reason: 'guarded' }, confirmAll.verdicts[1]] };
+  const added = { ...confirmAll, new_findings: [{ id: 'D1' }] };
+  for (const [debate, disagrees] of [[confirmAll, false], [downgraded, false], [rejected, true], [added, true]]) {
+    assert.equal(needsJudge(withBlocker, debate), disagrees);
+    assert.equal(canSkipFinal(withBlocker, debate, { local: true, candidate: { judge: true } }), !disagrees);
+    assert.equal(canSkipFinal(withBlocker, debate, { local: true, candidate: { judge: false } }), true);
+  }
 
   // Any dispute or D* finding -> never skips.
   assert.equal(canSkipFinal(advisory, { ...confirmAll, verdicts: [{ id: 'F1', verdict: 'downgrade', reason: 'minor' }, confirmAll.verdicts[1]] }, { local: true }), false);
@@ -81,7 +84,7 @@ test('canSkipFinal restricts non-empty unanimous shortcut to local non-blocking 
   assert.equal(canSkipFinal(advisory, { ...confirmAll, new_findings: [{ id: 'D1' }] }, { local: true }), false);
 
   // Synthesis produces valid final.v1, joins cleanly in code.mjs, and aggregates in history-report.
-  const { doc } = synthesizeUnanimousFinal(head, advisory, confirmAll);
+  const { doc } = synthesizeFinal(head, advisory, confirmAll);
   assert.equal(doc.schema, 'debate-review.final.v1');
   assert.equal(doc.findings.length, 2);
   assert.equal(doc.findings[0].status, 'agreed');
@@ -120,6 +123,29 @@ test('canSkipFinal restricts non-empty unanimous shortcut to local non-blocking 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('without a judge, a lowered severity applies and every disagreement stays visible to the agent', () => {
+  const head = 'c'.repeat(40);
+  const finding = id => ({ id, axis: 'correctness', severity: 'blocking', confidence: 0.9, file: 'app.js', line_start: 1, line_end: 1, claim: `claim ${id}`, evidence: 'app.js:1', recommendation: 'fix' });
+  const main = { schema: 'debate-review.findings.v1', head, verdict: 'needs-attention', summary: 'Four.', findings: ['F1', 'F2', 'F3', 'F4'].map(finding) };
+  const debate = {
+    schema: 'debate-review.debate.v1', head, new_findings: [finding('D1')],
+    verdicts: [
+      { id: 'F1', verdict: 'confirm', reason: 'traced' },
+      { id: 'F2', verdict: 'refute', reason: 'guarded at app.js:9' },
+      { id: 'F3', verdict: 'downgrade', severity: 'non-blocking', reason: 'rare' },
+      { id: 'F4', verdict: 'downgrade', reason: 'confidence only' },
+    ],
+  };
+  validateDebate(debate, main);
+  const { doc } = synthesizeFinal(head, main, debate);
+  assert.deepEqual(doc.findings.map(f => [f.id, f.status, f.severity]), [
+    ['F1', 'agreed', 'blocking'], ['F2', 'contested', 'blocking'], ['F3', 'agreed', 'non-blocking'], ['F4', 'agreed', 'blocking'], ['D1', 'agreed', 'blocking'],
+  ]);
+  assert.equal(doc.findings[1].debate_note, 'guarded at app.js:9');
+  assert.match(doc.findings[4].debate_note, /first reviewer did not check it/);
+  assert.throws(() => validateDebate({ ...debate, verdicts: debate.verdicts.map(v => (v.id === 'F3' ? { ...v, severity: 'minor' } : v)) }, main), /severity must be blocking\|non-blocking/);
 });
 
 test('review --local skips stage 3 for local advisory unanimous confirm, but runs stage 3 for blocking or suggestion findings', () => {
@@ -516,7 +542,7 @@ test('codeDoc and reviewDoc attach earlyStopHint only when awaiting_verdict, und
   assert.ok(typeof cOk.earlyStopHint === 'string');
   assert.match(cOk.earlyStopHint, /no_further_review/);
   assert.match(cOk.earlyStopHint, /agent instruction/i);
-  assert.match(cOk.earlyStopHint, /no mixed code and Markdown/i);
+  assert.match(cOk.earlyStopHint, /only touches docs stops by itself/i);
   assert.match(cOk.earlyStopHint, /missed findings declaring a change/i);
 
   // Code doc with a blocking finding -> no hint

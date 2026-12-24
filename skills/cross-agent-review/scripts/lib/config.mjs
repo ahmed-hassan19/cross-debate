@@ -40,7 +40,7 @@ const TOP_LEVEL_KEYS = new Set([
   'options',
 ]);
 
-const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup', 'nativeReviewers']);
+const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup', 'nativeReviewers', 'codeReviewJudge']);
 
 function configPath(name) {
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
@@ -266,6 +266,7 @@ export function materializeConfig(doc) {
     ...(doc?.options?.incrementalCodeReview !== undefined ? { incrementalCodeReview: doc.options.incrementalCodeReview } : {}),
     ...(doc?.options?.webLookup !== undefined ? { webLookup: doc.options.webLookup } : {}),
     ...(doc?.options?.nativeReviewers !== undefined ? { nativeReviewers: doc.options.nativeReviewers } : {}),
+    ...(doc?.options?.codeReviewJudge !== undefined ? { codeReviewJudge: doc.options.codeReviewJudge } : {}),
   };
 
   return { lanes: { ...lanes }, settings };

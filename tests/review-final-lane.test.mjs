@@ -129,7 +129,7 @@ function payloadsWithBlocker(head = '0'.repeat(40)) {
     debate: {
       schema: 'debate-review.debate.v1',
       head,
-      verdicts: [{ id: 'F1', verdict: 'confirm', reason: 'agreed' }],
+      verdicts: [{ id: 'F1', verdict: 'refute', reason: 'b is never zero' }],
       new_findings: [],
     },
     final: {
