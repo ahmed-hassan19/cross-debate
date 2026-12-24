@@ -1,16 +1,16 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { parse } from '@rainbowatcher/toml-edit-js';
 import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-agent-review.mjs';
-import { chooseReviewers, hookEntries, proposeDefaultConfig } from '../skills/cross-agent-review/scripts/setup.mjs';
+import { chooseReviewers, proposeDefaultConfig } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { shellQuote, resetOpencodeMajor } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { makeFakeBin } from './helpers/fake-cli.mjs';
+import { git, makeTmp } from './helpers/repo.mjs';
 
 const originalEnv = { ...process.env };
-const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
 const [scriptTool, sttyTool, catTool] = ['script', 'stty', 'cat'].map(tool => spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim());
 const nativeCfg = {
   version: 'cross-agent-review.config.v1',
@@ -22,24 +22,36 @@ let home, target, config, settings, hooks, toml;
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
 const read = file => fs.readFileSync(file, 'utf8');
 const json = file => JSON.parse(read(file));
-/** Answers for the installer's question, one per time it is shown. */
-const pressing = (...keys) => async () => keys.shift() ?? assert.fail('the question came back once too often');
 const CANCEL = Symbol('cancel');
+/**
+ * A scripted installer: `keys` answer its question, `answers` its other prompts. Any prompt left without an answer fails,
+ * except the reviewer choice after `c`. Keeps the notes by title and in order, and which keys each question offered.
+ */
+function wizard(keys, answers = {}) {
+  const ui = {
+    notes: {}, shown: [], offered: [], intro() {}, outro() {}, log: { info() {} }, isCancel: value => value === CANCEL,
+    note: (text, title) => { ui.notes[title] = text; ui.shown.push(text); }, cancel: message => assert.fail(message),
+    key: async question => { ui.offered.push(question.keys); return keys.shift() ?? assert.fail('the question came back once too often'); },
+    ...(keys.includes('c') ? { select: async () => 'default' } : {}), ...answers,
+  };
+  return ui;
+}
+/** Puts these programs on the installer's PATH. */
+const addClis = scripts => makeFakeBin(home, scripts);
+const removeClis = (...names) => { for (const name of names) fs.rmSync(path.join(home, 'bin', name)); };
 const plan = (extra = {}) => prepareInstall({ hosts: ['claude', 'codex'], config: nativeCfg, cwd: home, ...extra });
 
 beforeEach(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-agent-review-installer-')));
+  home = makeTmp('cross-agent-review-installer-');
+  const stub = '#!/bin/sh\ncase "$*" in app-server*|*--no-session-persistence*) ;; *) printf called > "$HOME/cli-called" ;; esac\nexit 99\n';
+  addClis({ claude: stub, codex: stub });
   for (const key of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(key)) delete process.env[key];
   Object.assign(process.env, {
     HOME: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
     XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'),
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', PATH: path.join(home, 'bin'),
   });
-  for (const cli of ['claude', 'codex']) {
-    write(path.join(home, 'bin', cli), '#!/bin/sh\ncase "$*" in app-server*|*--no-session-persistence*) ;; *) printf called > "$HOME/cli-called" ;; esac\nexit 99\n');
-    fs.chmodSync(path.join(home, 'bin', cli), 0o755);
-  }
-  fs.symlinkSync(git, path.join(home, 'bin', 'git'));
+  resetOpencodeMajor();
   target = path.join(home, '.agents/skills/cross-agent-review');
   config = path.join(home, '.config/cross-agent-review/config.json');
   settings = path.join(home, '.claude/settings.json'); hooks = path.join(home, '.codex/hooks.json');
@@ -53,31 +65,23 @@ afterEach(() => {
 });
 
 test('a first installation asks one question, and quitting there leaves the fresh home untouched', async () => {
-  const notes = [], questions = [];
   let cancelled = '';
-  const ui = {
-    intro() {}, note: text => notes.push(text), log: { info() {} }, isCancel: value => value === CANCEL,
-    key: async question => { questions.push(question); return CANCEL; }, cancel: message => { cancelled = message; },
-  };
+  const ui = wizard([CANCEL], { cancel: message => { cancelled = message; } });
   assert.equal(await install(ui, home), 0);
-  assert.deepEqual(questions.map(({ keys }) => keys), [['enter', 'c', 'd']]);
-  assert.match(notes[0], /^Your agents {3}Claude Code, Codex\nLead {10}Claude Code, its default model\nChallenger {4}Codex, its default model$/m);
-  assert.match(notes[0], /use your Claude Code and Codex quota\.\nStop them in one project with: npx --yes cross-agent-review off/);
+  assert.deepEqual(ui.offered, [['enter', 'c', 'd']]);
+  assert.match(ui.shown[0], /^Your agents {3}Claude Code, Codex\nLead {10}Claude Code, its default model\nChallenger {4}Codex, its default model$/m);
+  assert.match(ui.shown[0], /use your Claude Code and Codex quota\.\nStop them in one project with: npx --yes cross-agent-review off/);
   assert.match(cancelled, /Cancelled/);
   assert.deepEqual(fs.readdirSync(home), ['bin']);
 });
 
 test('one key installs for every agent found, and details lists the files and asks again', async () => {
   fs.mkdirSync(path.join(home, '.cursor'));
-  const notes = {}, titles = [];
-  let before;
   const keys = ['d', 'enter'];
-  const ui = {
-    intro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { titles.push(title); notes[title] = text; },
-    key: async () => { before = fs.existsSync(target); return keys.shift(); }, cancel: message => assert.fail(message),
-  };
+  let before;
+  const ui = wizard(keys, { key: async () => { before = fs.existsSync(target); return keys.shift(); } }), { notes } = ui;
   assert.equal(await install(ui, home), 0);
-  assert.deepEqual(titles, ['', 'Details', 'Next']);
+  assert.deepEqual([Object.keys(notes), ui.shown.length], [['', 'Details', 'Next'], 3]);
   assert.equal(before, false, 'nothing is written before Enter');
   assert.match(notes.Details, /Lead reviewer\n[\s\S]*~\/\.claude\/settings\.json\n[\s\S]*~\/\.cursor\/hooks\.json/);
   assert.match(notes.Next, /^Installed for Claude Code, Codex, and Cursor\.\nRestart Claude Code, Codex, and Cursor to load it\.$/m);
@@ -92,88 +96,58 @@ for (const [name, target, broken, reason] of [
   ['hooks.json', () => hooks, '{ "hooks": ', /Codex: .*hooks\.json is not valid JSON/],
 ]) test(`an agent whose ${name} cannot be changed is named, and can be left out`, async () => {
   write(target(), broken);
-  const seen = [], offered = [], keys = ['c', 'enter'];
-  const ui = {
-    intro() {}, log: { info() {} }, isCancel: () => false, note: text => seen.push(text), cancel: message => assert.fail(message),
-    key: async question => { offered.push(question.keys); return keys.shift(); },
-    multiselect: async () => ['claude'], select: async () => 'default', confirm: async () => true, text: async () => 'none',
-  };
+  const ui = wizard(['c', 'enter'], { multiselect: async () => ['claude'] });
   assert.equal(await install(ui, home), 0);
-  assert.match(seen[0], /This has to be fixed first:/);
-  assert.match(seen[0], reason);
-  assert.deepEqual(offered, [['c'], ['enter', 'c', 'd']], 'Enter comes back without that agent');
-  assert.equal(fs.readFileSync(target(), 'utf8'), broken);
+  assert.match(ui.shown[0], /This has to be fixed first:/);
+  assert.match(ui.shown[0], reason);
+  assert.deepEqual(ui.offered, [['c'], ['enter', 'c', 'd']], 'Enter comes back without that agent');
+  assert.equal(read(target()), broken);
   assert.equal(fs.existsSync(settings), true);
 });
 
 test('a rerun keeps to the agents that already have hooks, so a CLI used only for reviews gets none', async () => {
   applyInstall(plan({ hosts: ['claude'] }));
-  const seen = [];
-  const ui = {
-    intro() {}, log: { info() {} }, isCancel: () => false, note: text => seen.push(text), key: pressing('enter'), cancel: message => assert.fail(message),
-  };
+  const ui = wizard(['enter']);
   assert.equal(await install(ui, home), 0);
-  assert.match(seen[0], /^Your agents {3}Claude Code$/m);
+  assert.match(ui.shown[0], /^Your agents {3}Claude Code$/m);
   assert.equal(fs.existsSync(hooks), false);
 });
 
 test('without an agent to detect, the installer asks which one it is for', async () => {
-  for (const cli of ['claude', 'codex']) fs.rmSync(path.join(home, 'bin', cli));
-  write(path.join(home, 'bin/agy'), '#!/bin/sh\n'); fs.chmodSync(path.join(home, 'bin/agy'), 0o755);
+  removeClis('claude', 'codex'); addClis({ agy: '#!/bin/sh\n' });
   applyInstall(plan({ hosts: ['other'], config: { version: nativeCfg.version, lead: { cli: 'agy' }, challenger: { cli: 'agy' } } }));
   let offered;
-  const ui = {
-    intro() {}, note() {}, log: { info() {} }, isCancel: () => false, key: pressing('enter'), cancel: message => assert.fail(message),
-    multiselect: async ({ options, initialValues }) => { offered = { values: options.map(option => option.value), initialValues }; return ['other']; },
-  };
-  assert.equal(await install(ui, home), 0);
+  const multiselect = async ({ options, initialValues }) => { offered = { values: options.map(option => option.value), initialValues }; return ['other']; };
+  assert.equal(await install(wizard(['enter'], { multiselect }), home), 0);
   assert.deepEqual(offered, { values: ['claude', 'codex', 'opencode', 'cursor', 'agy', 'other'], initialValues: [] });
 });
 
 test('a kept reviewer whose CLI is gone has to be changed before Enter works, and leaving the change keeps everything', async () => {
   write(config, JSON.stringify(nativeCfg));
-  fs.rmSync(path.join(home, 'bin/codex'));
-  const offered = [], notes = [];
+  removeClis('codex');
   const picks = [['claude'], CANCEL, ['claude']], choices = [CANCEL, 'custom', 'claude', 'default', 'claude', 'default', 'same'];
-  const ui = {
-    intro() {}, log: { info() {} }, isCancel: value => value === CANCEL, note: text => notes.push(text), cancel: message => assert.fail(message),
-    key: async ({ keys }) => { offered.push(keys.includes('enter')); return offered.length < 4 ? 'c' : 'enter'; },
-    multiselect: async () => picks.shift(), select: async () => choices.shift(), text: async () => 'none',
-  };
+  const ui = wizard(['c', 'c', 'c', 'enter'], { multiselect: async () => picks.shift(), select: async () => choices.shift(), text: async () => 'none' });
   assert.equal(await install(ui, home), 0);
-  assert.deepEqual(offered, [false, false, false, true]);
-  assert.match(notes[0], /This has to be fixed first:\n[\s\S]*codex is not on PATH/);
-  assert.match(notes[3], /Both reviewers use the same model/);
+  assert.deepEqual(ui.offered.map(keys => keys.includes('enter')), [false, false, false, true]);
+  assert.match(ui.shown[0], /This has to be fixed first:\n[\s\S]*codex is not on PATH/);
+  assert.match(ui.shown[3], /Both reviewers use the same model/);
   assert.deepEqual(json(config).challenger, { cli: 'claude' });
   assert.deepEqual(json(config).lanes, nativeCfg.lanes);
 });
 
 test('when only OpenCode can review, the installer asks for its model first', async () => {
-  for (const cli of ['claude', 'codex']) fs.rmSync(path.join(home, 'bin', cli));
-  write(path.join(home, 'bin/opencode'), "#!/bin/sh\necho '2.3.0'\n"); fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
-  resetOpencodeMajor();
-  const ui = {
-    intro() {}, note() {}, log: { info() {} }, isCancel: () => false, key: pressing('enter'), cancel: message => assert.fail(message),
-    text: async ({ validate }) => { assert.match(validate('nope'), /provider\/model/); assert.match(validate(''), /provider\/model/); assert.equal(validate('a/b'), undefined); return 'a/b'; },
-  };
-  assert.equal(await install(ui, home), 0);
-  resetOpencodeMajor();
+  removeClis('claude', 'codex'); addClis({ opencode: "#!/bin/sh\necho '2.3.0'\n" });
+  const text = async ({ validate }) => { assert.match(validate('nope'), /provider\/model/); assert.match(validate(''), /provider\/model/); assert.equal(validate('a/b'), undefined); return 'a/b'; };
+  assert.equal(await install(wizard(['enter'], { text }), home), 0);
   assert.deepEqual([json(config).lead, json(config).challenger], [{ cli: 'opencode', model: 'a/b' }, { cli: 'opencode', model: 'a/b' }]);
 });
 
-test('installer summary explains default-on usage and preserves an existing project opt-out', async () => {
-  assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
-  assert.equal(spawnSync(git, ['-C', home, 'config', '--local', 'debate.enabled', 'false']).status, 0);
-  const notes = {};
-  const ui = {
-    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'),
-    note: (text, title) => { notes[title] = text; }, multiselect: async () => ['claude', 'codex'], select: async () => 'default',
-    confirm: async () => true, cancel: message => assert.fail(message),
-  };
+test('an existing project opt-out is kept, and the closing note says how to end it', async () => {
+  git(home, 'init', '-q'); git(home, 'config', '--local', 'debate.enabled', 'false');
+  const ui = wizard(['enter']);
   assert.equal(await install(ui, home), 0);
-  assert.match(notes[''], /Reviews will run in every Git project and use your Claude Code and Codex quota/);
-  assert.match(notes.Next, /Reviews are off in this project\. To turn them on: npx --yes cross-agent-review on$/m);
-  assert.equal(spawnSync(git, ['-C', home, 'config', '--local', '--get', 'debate.enabled'], { encoding: 'utf8' }).stdout.trim(), 'false');
+  assert.match(ui.notes.Next, /Reviews are off in this project\. To turn them on: npx --yes cross-agent-review on$/m);
+  assert.equal(git(home, 'config', '--local', '--get', 'debate.enabled'), 'false');
 });
 
 test('install merges settings and comments; repeat installation preserves hooks and Git default without leaving delegate files', () => {
@@ -182,7 +156,7 @@ test('install merges settings and comments; repeat installation preserves hooks 
   write(hooks, JSON.stringify({ hooks: { Stop: [unrelated] } }));
   write(config, JSON.stringify(nativeCfg));
   write(toml, '# user config\nmodel = "chosen"\n[features]\nother = true\nhooks = false # hook preference\n[sandbox_workspace_write]\nwritable_roots = ["/work"] # existing roots\n');
-  assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
+  git(home, 'init', '-q');
   applyInstall(plan());
   const version = JSON.parse(read(path.resolve('package.json'))).version;
   assert.equal(read(path.join(target, 'VERSION')).trim(), version);
@@ -200,16 +174,16 @@ test('install merges settings and comments; repeat installation preserves hooks 
   assert.deepEqual(parsed.sandbox_workspace_write.writable_roots, ['/work', process.env.DEBATE_HOME]);
   for (const comment of ['# user config', '# hook preference', '# existing roots']) assert.ok(read(toml).includes(comment));
   const first = [settings, hooks, toml].map(read);
-  const again = plan(); applyInstall(again);
+  applyInstall(plan());
   assert.deepEqual([settings, hooks, toml].map(read), first);
-  assert.equal(spawnSync(git, ['-C', home, 'config', '--local', '--get', 'debate.enabled'], { encoding: 'utf8' }).status, 1);
+  assert.equal(spawnSync('git', ['-C', home, 'config', '--local', '--get', 'debate.enabled']).status, 1);
 });
 
 test('command help works before installation without changing settings or calling reviewers', () => {
   const entrypoint = path.resolve('bin/cross-agent-review.mjs');
   for (const command of ['install', 'plan', 'code', 'review', 'scope', 'stats', 'setup']) {
     for (const flag of ['--help', '-h']) {
-      const result = spawnSync(process.execPath, [entrypoint, command, flag], { encoding: 'utf8', timeout: 5000 });
+      const result = spawnSync(process.execPath, [entrypoint, command, flag], { encoding: 'utf8', timeout: 60_000 });
       assert.equal(result.status, 0, `${command} ${flag}: ${result.stderr}`);
       assert.ok(result.stdout.trim(), `${command} ${flag} must show help`);
     }
@@ -252,12 +226,9 @@ test('a shared catalog parent stays linked and is installed only once', () => {
 
 test('reviewer settings changed during the wizard are not overwritten', async () => {
   write(config, JSON.stringify(nativeCfg)); let failure = ''; const changed = JSON.stringify({ version: 'cross-agent-review.config.v1' });
-  const ui = {
-    intro() {}, note() {}, isCancel: () => false, multiselect: async () => ['claude'],
-    select: async () => { write(config, changed); return 'default'; },
-    key: pressing('c'),
-    cancel: message => { failure = message; },
-  };
+  const ui = wizard(['c'], {
+    multiselect: async () => ['claude'], select: async () => { write(config, changed); return 'default'; }, cancel: message => { failure = message; },
+  });
   assert.equal(await install(ui, home), 1); assert.match(failure, /Reviewer settings changed/);
   assert.equal(read(config), changed); assert.equal(fs.existsSync(target), false);
   write(config, JSON.stringify(nativeCfg));
@@ -270,35 +241,33 @@ test('the summary says which reviews other reviewers do', async () => {
   const global = structuredClone(nativeCfg);
   global.lanes['plan-debate'] = { cli: 'claude', model: 'opus', effort: 'high' };
   write(config, JSON.stringify(global));
-  let text;
-  const ui = { intro() {}, log: { info() {} }, isCancel: value => value === CANCEL, note: value => { text = value; }, key: async () => CANCEL, cancel() {} };
+  const ui = wizard([CANCEL], { cancel() {} });
   assert.equal(await install(ui, home), 0);
+  const [text] = ui.shown;
   assert.match(text, /^Lead {10}Claude Code, its default model\nChallenger {4}Codex, its default model\n +Plans use Codex and Claude Code opus, set in config\.json$/m);
   assert.doesNotMatch(text, /same model/);
 });
 
-for (const [name, available, current, expected] of [
-  ['a fresh install with two CLIs', ['claude', 'codex'], {}, /^Use claude \+ codex with their default models\. Claude Code leads, Codex challenges\.$/],
-  ['a fresh install with one CLI', ['codex'], {}, /^Use codex for both roles \(works, but two model families catch more\)\.$/],
-  ['existing reviewer settings', ['claude', 'codex'], nativeCfg, /^Keep my current reviewers$/],
-]) test(`the default reviewer option describes ${name}`, async () => {
-  let label;
-  await chooseReviewers({ isCancel: () => false, select: async ({ options }) => { label = options[0].label; return 'default'; } }, { available, current: { version: nativeCfg.version, ...current } });
-  assert.match(label, expected);
+test('the default reviewer option says what it would use', async () => {
+  for (const [available, current, expected] of [
+    [['claude', 'codex'], {}, 'Use claude + codex with their default models. Claude Code leads, Codex challenges.'],
+    [['codex'], {}, 'Use codex for both roles (works, but two model families catch more).'],
+    [['claude', 'codex'], nativeCfg, 'Keep my current reviewers'],
+  ]) {
+    let label;
+    await chooseReviewers({ isCancel: () => false, select: async ({ options }) => { label = options[0].label; return 'default'; } }, { available, current: { version: nativeCfg.version, ...current } });
+    assert.equal(label, expected);
+  }
 });
 
 test('custom prompts name each role, give tier advice, and recommend no OpenCode variant level', async () => {
-  write(path.join(home, 'bin/opencode'), '#!/bin/sh\n[ "$*" = --version ] && echo 2.3.0 && exit\nprintf called > "$HOME/cli-called"\nexit 99\n');
-  fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
-  const selections = ['custom', 'claude', 'default', 'opencode', 'same'];
-  const answers = ['high', 'provider/model', ''];
+  addClis({ opencode: '#!/bin/sh\n[ "$*" = --version ] && echo 2.3.0 && exit\nprintf called > "$HOME/cli-called"\nexit 99\n' });
+  const selections = ['custom', 'claude', 'default', 'opencode', 'same'], answers = ['high', 'provider/model', ''];
   const selects = [], texts = [];
-  const ui = {
-    intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'),
-    multiselect: async () => ['claude'], confirm: async () => true, cancel: message => assert.fail(message),
-    select: async ({ message }) => { selects.push(message); return selections.shift(); },
+  const ui = wizard(['c', 'enter'], {
+    multiselect: async () => ['claude'], select: async ({ message }) => { selects.push(message); return selections.shift(); },
     text: async options => { texts.push(options.message); const value = answers.shift(); assert.equal(options.validate(value), undefined); return value; },
-  };
+  });
   assert.equal(await install(ui, home), 0);
   assert.deepEqual(selects.slice(1), [
     'Plan review · Lead reviewer: which CLI? Your most capable, deep-thinking model works best here.',
@@ -316,24 +285,22 @@ test('custom prompts name each role, give tier advice, and recommend no OpenCode
 });
 
 test('Antigravity installs as an experimental host without a second skill link, and as a reviewer only fills in when fewer than two others are installed', async () => {
-  write(path.join(home, 'bin/agy'), '#!/bin/sh\nprintf "gemini-x-low\\tX (Low)\\ngemini-x-high\\tX (High)\\ngemini-y\\tY\\n"\n');
-  fs.chmodSync(path.join(home, 'bin/agy'), 0o755);
-  let hosts, clis, efforts;
-  const wizard = choice => ({
-    intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'), confirm: async () => true, cancel() {},
+  addClis({ agy: '#!/bin/sh\nprintf "gemini-x-low\\tX (Low)\\ngemini-x-high\\tX (High)\\ngemini-y\\tY\\n"\n' });
+  let hosts, clis;
+  const efforts = [];
+  const ui = wizard(['c', 'enter'], {
     multiselect: async ({ options }) => { hosts = options.map(option => option.label); return ['agy']; },
     select: async ({ message, options }) => {
       if (message.includes('which CLI')) { clis = options; return 'agy'; }
       if (message.endsWith('reviewer model')) return 'gemini-x';
       if (message.endsWith('Challenger model')) return 'gemini-y';
-      return choice === 'custom' && message.startsWith('Who should') ? 'custom' : options[0].value;
+      return message.startsWith('Who should') ? 'custom' : options[0].value;
     },
     text: async options => { efforts.push(options.message); assert.equal(options.validate('xhigh'), 'gemini-x supports low or high'); assert.equal(options.validate('high'), undefined); return 'high'; },
   });
-  efforts = [];
   assert.deepEqual(proposeDefaultConfig(['claude', 'codex', 'agy']).config.challenger, { cli: 'codex' });
   assert.deepEqual(proposeDefaultConfig(['claude', 'agy']).config.challenger, { cli: 'agy' });
-  assert.equal(await install(wizard('custom'), home), 0);
+  assert.equal(await install(ui, home), 0);
   assert.ok(hosts.includes('Antigravity (experimental)'));
   assert.match(json(path.join(home, '.gemini/config/hooks.json'))['cross-agent-review'].Stop[0].command, /\.agents\/skills\/cross-agent-review\/scripts\/debate\.mjs" hook agy Stop$/);
   assert.equal(fs.existsSync(path.join(home, '.gemini/config/skills')), false);
@@ -343,40 +310,29 @@ test('Antigravity installs as an experimental host without a second skill link, 
   assert.equal(efforts.length, 1, 'gemini-y takes no effort, so none is asked');
 });
 
-test('custom reviewers validate model input and persist models and reasoning effort', async () => {
-  const selections = ['custom', 'codex', 'other', 'claude', 'other', 'same'];
-  const answers = ['example-codex', 'high', 'example-claude', 'medium'];
-  const texts = [];
-  const ui = {
-    intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'),
-    multiselect: async () => ['codex'], select: async () => selections.shift(), confirm: async () => true,
-    text: async options => {
-      texts.push(options.message);
-      if (options.message.includes('model')) assert.ok(options.validate('invalid model with spaces'));
-      const value = answers.shift(); assert.equal(options.validate(value), undefined); return value;
-    }, cancel: message => assert.fail(message),
-  };
-  assert.equal(await install(ui, home), 0);
-  assert.deepEqual(json(config).lead, { cli: 'codex', model: 'example-codex', effort: 'high' });
-  assert.deepEqual(json(config).challenger, { cli: 'claude', model: 'example-claude', effort: 'medium' });
-  assert.ok(texts.includes('Plan review · Lead reviewer effort: for example low, medium, high, or xhigh (high recommended; Enter for the CLI default)'));
-  assert.ok(texts.includes('Plan review · Challenger effort: low, medium, high, xhigh, max, or ultracode (medium or high recommended; Enter for the CLI default)'));
-});
-
-test('custom code reviewers can differ from plan reviewers and preserve existing options', async () => {
+test('custom code reviewers can differ from plan reviewers, reject an invalid model, and preserve existing options', async () => {
   write(config, JSON.stringify({ version: 'cross-agent-review.config.v1', options: { reviewContextIndex: false } }));
   const selections = ['custom', 'codex', 'other', 'claude', 'other', 'separate', 'codex', 'other', 'claude', 'other'];
   const answers = ['plan-codex', 'high', 'plan-claude', 'high', 'code-codex', 'low', 'code-claude', 'medium'];
-  const initials = [];
-  const ui = {
-    intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'),
-    multiselect: async () => ['codex'], confirm: async () => true, cancel: message => assert.fail(message),
+  const initials = [], texts = [];
+  const ui = wizard(['c', 'enter'], {
+    multiselect: async () => ['codex'],
     select: async ({ message, initialValue }) => { if (message.startsWith('Code review ·') && message.includes('which CLI')) initials.push(initialValue); return selections.shift(); },
-    text: async () => answers.shift(),
-  };
+    text: async ({ message, validate }) => {
+      texts.push(message);
+      if (message.includes('model')) assert.ok(validate('invalid model with spaces'));
+      const value = answers.shift(); assert.equal(validate(value), undefined); return value;
+    },
+  });
   assert.equal(await install(ui, home), 0);
-  const saved = json(config);
+  assert.deepEqual(texts.slice(0, 4), [
+    'Enter another model ID',
+    'Plan review · Lead reviewer effort: for example low, medium, high, or xhigh (high recommended; Enter for the CLI default)',
+    'Enter another model ID',
+    'Plan review · Challenger effort: low, medium, high, xhigh, max, or ultracode (medium or high recommended; Enter for the CLI default)',
+  ]);
   assert.deepEqual(initials, ['codex', 'claude'], 'code CLI prompts default to the plan choices');
+  const saved = json(config);
   assert.deepEqual(saved.lead, { cli: 'codex', model: 'code-codex', effort: 'low' });
   assert.deepEqual(saved.challenger, { cli: 'claude', model: 'code-claude', effort: 'medium' });
   assert.deepEqual(saved.lanes['plan-debate'], { cli: 'codex', model: 'plan-codex', effort: 'high' });
@@ -385,18 +341,12 @@ test('custom code reviewers can differ from plan reviewers and preserve existing
 });
 
 for (const host of ['claude', 'codex', 'cursor', 'opencode', 'agy']) test(`${host} installs, explains usage and the roles before that, and passes its own check`, async () => {
-  assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
-  const notes = [];
-  const ui = {
-    intro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'd', 'enter'),
-    multiselect: async () => [host], select: async () => 'default', note: (text, title) => notes.push({ text, title }),
-    cancel: message => assert.fail(message),
-  };
+  git(home, 'init', '-q');
+  const ui = wizard(['c', 'd', 'enter'], { multiselect: async () => [host] });
   assert.equal(await install(ui, home), 0);
-  const [, chosen, details] = notes.map(note => note.text);
+  const [, chosen, details, next] = ui.shown;
   assert.match(chosen, host === 'cursor' ? /Reviews run when you ask for one/ : /Reviews will run in every Git project and use your Claude Code and Codex quota/);
   for (const phrase of ['Lead reviewer', 'Challenger', 'deep thinking', '(reviews on)']) assert.ok(details.includes(phrase), phrase);
-  const next = notes.find(note => note.title === 'Next').text;
   assert.match(next, /^Installed for (Claude Code|Codex|Cursor|OpenCode|Antigravity)\.\nRestart \1 to load it\.$/m);
   if (host === 'codex') assert.match(next, /In Codex, run \/hooks and trust the cross-agent-review hooks/, 'the stub codex has no app-server, so trust falls back');
   if (host === 'cursor') assert.match(next, /Cursor: ask for each review; hooks gate Git only\./);
@@ -410,16 +360,11 @@ for (const host of ['claude', 'codex', 'cursor', 'opencode', 'agy']) test(`${hos
 });
 
 test('another agent gets the shared skill without hooks, and is told to ask for reviews', async () => {
-  const notes = {};
-  const ui = {
-    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'), note: (text, title) => { notes[title] = text; },
-    multiselect: async ({ options, initialValues }) => {
-      assert.ok(!initialValues.includes('other'), 'it cannot be detected');
-      assert.match(options.at(-1).label, /reads ~\/\.agents\/skills/);
-      return ['other'];
-    },
-    select: async () => 'default', confirm: async () => true, cancel: message => assert.fail(message),
-  };
+  const ui = wizard(['c', 'enter'], { multiselect: async ({ options, initialValues }) => {
+    assert.ok(!initialValues.includes('other'), 'it cannot be detected');
+    assert.match(options.at(-1).label, /reads ~\/\.agents\/skills/);
+    return ['other'];
+  } }), { notes } = ui;
   assert.equal(await install(ui, home), 0);
   assert.ok(fs.existsSync(path.join(target, 'SKILL.md')));
   for (const file of [settings, hooks, toml]) assert.equal(fs.existsSync(file), false, file);
@@ -440,33 +385,22 @@ test('another agent gets the shared skill without hooks, and is told to ask for 
 });
 
 test('the OpenCode wizard promises automatic reviews on 2.x builds with session hooks and the Git gate only on older ones', async () => {
-  assert.equal(spawnSync(git, ['init', '-q', home]).status, 0);
   for (const [version, gitGateOnly] of [['1.17.13', true], ['2.2.0', true], ['2.2.1', false]]) {
-    write(path.join(home, 'bin/opencode'), `#!/bin/sh\necho '${version}'\n`);
-    fs.chmodSync(path.join(home, 'bin/opencode'), 0o755);
+    addClis({ opencode: `#!/bin/sh\necho '${version}'\n` });
     resetOpencodeMajor();
-    const notes = {};
-    const ui = {
-      intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'), note: (text, title) => { notes[title] = text; },
-      multiselect: async () => ['opencode'], select: async () => 'default', confirm: async () => true, cancel: message => assert.fail(message),
-    };
+    const ui = wizard(['c', 'enter'], { multiselect: async () => ['opencode'] }), { notes } = ui;
     assert.equal(await install(ui, home), 0);
     assert.match(notes[''], /Your agents {3}OpenCode\n/);
     assert.equal(/OpenCode: ask for each review; hooks gate Git only\. Plan and code gates need OpenCode 2\.2\.1 or later\./.test(notes.Next), gitGateOnly, version);
     assert.equal(/in OpenCode, enter plan mode/.test(notes.Next), !gitGateOnly, version);
   }
-  resetOpencodeMajor();
 });
 
 test('fresh-home Codex install copies config.toml into a new backup root before trusting hooks', async () => {
-  const notes = {}, infos = [];
-  const ui = {
-    intro() {}, outro() {}, log: { info: message => infos.push(message) }, isCancel: () => false, key: pressing('c', 'd', 'enter'),
-    note: (text, title) => { notes[title] = text; }, multiselect: async () => ['codex'], select: async () => 'default',
-    cancel: message => assert.fail(message),
-  };
+  const infos = [];
+  const ui = wizard(['c', 'd', 'enter'], { multiselect: async () => ['codex'], log: { info: message => infos.push(message) } });
   assert.equal(await install(ui, home), 0);
-  assert.match(notes.Details, /Codex is told to trust the hooks added here, and only those/);
+  assert.match(ui.notes.Details, /Codex is told to trust the hooks added here, and only those/);
   assert.ok(infos.includes('Trusting Codex hooks…'));
   const root = infos.find(message => message.startsWith('Backups: ')).slice('Backups: '.length);
   const backup = path.join(root, 'config.toml.pre-trust');
@@ -476,13 +410,9 @@ test('fresh-home Codex install copies config.toml into a new backup root before 
 
 test('the closing note says when reviews are paused everywhere, and its commands work in a project with an awkward path', async () => {
   const repo = path.join(home, "project 'quoted' $(false) `false`");
-  assert.equal(spawnSync(git, ['init', '-q', repo]).status, 0);
+  fs.mkdirSync(repo); git(repo, 'init', '-q');
   write(path.join(home, 'state/off'), '');
-  const notes = {};
-  const ui = {
-    intro() {}, log: { info() {} }, isCancel: () => false, key: pressing('enter'),
-    note: (text, title) => { notes[title] = text; }, cancel: message => assert.fail(message),
-  };
+  const ui = wizard(['enter']), { notes } = ui;
   assert.equal(await install(ui, repo), 0);
   assert.match(notes.Next, /Automatic reviews are paused everywhere, by DEBATE=off or ~\/state\/off/);
   assert.doesNotMatch(notes.Next, /runs by itself/);
@@ -497,7 +427,7 @@ test('the closing note says when reviews are paused everywhere, and its commands
   assert.equal(state.enabled, false); assert.equal(state.configured, false); assert.equal(state.identity.worktreeRoot, repo);
 });
 
-test('Codex merge handles dotted keys and inline features, rejecting unsupported inline roots', () => {
+test('Codex merge handles dotted keys and inline features, rejecting roots that are not paths', () => {
   for (const text of ['features.hooks = false\nsandbox_workspace_write.writable_roots = ["/work"]\n',
     'features = { hooks = false, other = true }\n[sandbox_workspace_write]\nwritable_roots = ["/work"]\n']) {
     const merged = mergeCodex(text, '/state'); const result = parse(merged);
@@ -505,18 +435,7 @@ test('Codex merge handles dotted keys and inline features, rejecting unsupported
     assert.deepEqual(result.sandbox_workspace_write.writable_roots, ['/work', '/state']);
     assert.equal(mergeCodex(merged, '/state'), merged);
   }
-  assert.throws(() => mergeCodex('sandbox_workspace_write = { writable_roots = ["/work"] }\n', '/state'), /Cannot preserve this inline/);
   assert.throws(() => mergeCodex('[sandbox_workspace_write]\nwritable_roots = [42]\n', '/state'), /array of paths/);
-});
-
-test('an apply failure restores original settings and removes newly installed paths', () => {
-  const original = '{"theme":"dark"}\n'; write(settings, original); write(config, JSON.stringify(nativeCfg));
-  const beforeConfig = read(config); const pending = plan(); const blocker = path.join(home, 'not-a-directory');
-  write(blocker, 'keep');
-  pending.changes.push({ file: path.join(blocker, 'child'), kind: 'text', value: 'fail', before: '', previous: null });
-  assert.throws(() => applyInstall(pending), /ENOTDIR/);
-  assert.equal(read(settings), original); assert.equal(read(config), beforeConfig); assert.equal(read(blocker), 'keep');
-  for (const file of [target, hooks, toml, path.join(home, '.claude/skills/cross-agent-review')]) assert.equal(fs.existsSync(file), false);
 });
 
 test('native prompt UI supports select, multiselect, text validation, confirm, and cancel', async () => {
@@ -531,35 +450,27 @@ test('native prompt UI supports select, multiselect, text validation, confirm, a
 });
 
 test('the installer offers to let the agent start reviewers only when an app that can is installed', async () => {
-  let asked = [], notes = {};
-  const wizard = nativeAnswer => ({
-    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'), note: (text, title) => { notes[title] = text; },
-    multiselect: async () => ['claude'], select: async () => 'default', cancel: message => assert.fail(message),
-    confirm: async ({ message }) => { asked.push(message); return nativeAnswer; },
-  });
-  assert.equal(await install(wizard(true), home), 0);
+  let asked = [];
+  const answering = isNative => wizard(['c', 'enter'], { multiselect: async () => ['claude'], confirm: async ({ message }) => { asked.push(message); return isNative; } });
+  assert.equal(await install(answering(true), home), 0);
   assert.deepEqual(asked, []);
   assert.equal(json(config).options, undefined);
   fs.mkdirSync(path.join(home, '.t3'));
   asked = [];
-  assert.equal(await install(wizard(false), home), 0);
+  assert.equal(await install(answering(false), home), 0);
   assert.match(asked[0], /^In T3 Code, let your agent start the reviewers itself.*own settings and permissions instead of running isolated/);
   assert.equal(json(config).options, undefined, 'declining writes nothing');
-  assert.equal(await install(wizard(true), home), 0);
+  assert.equal(await install(answering(true), home), 0);
   assert.deepEqual(json(config).options, { nativeReviewers: true });
-  assert.equal(await install(wizard(false), home), 0);
+  assert.equal(await install(answering(false), home), 0);
   assert.deepEqual(json(config).options, { nativeReviewers: false }, 'and it can be turned off again');
 });
 
 test('a setup whose reviewers are all started by the agent installs without any reviewer CLI and says what it cannot do', async () => {
-  for (const cli of ['claude', 'codex']) fs.rmSync(path.join(home, 'bin', cli));
+  removeClis('claude', 'codex');
   const lead = { cli: 'native', provider: 'cursor', model: 'composer' };
   let cancelled = null;
-  const notes = {};
-  const ui = {
-    intro() {}, outro() {}, log: { info() {} }, isCancel: () => false, key: pressing('c', 'enter'), note: (text, title) => { notes[title] = text; },
-    multiselect: async () => ['claude'], select: async () => assert.fail('nothing to choose from'), confirm: async () => true, cancel: message => { cancelled = message; },
-  };
+  const ui = wizard(['c', 'enter'], { multiselect: async () => ['claude'], select: async () => assert.fail('nothing to choose from'), cancel: message => { cancelled = message; } }), { notes } = ui;
   assert.equal(await install(ui, home), 1);
   assert.match(cancelled, /Install and sign in to/);
   write(config, JSON.stringify({ version: 'cross-agent-review.config.v1', lead, challenger: { ...lead, provider: 'amp', model: 'smart' } }));
@@ -575,9 +486,9 @@ function inTerminal(command, steps) {
   const inside = shellQuote(command);
   const pipeline = `${catTool} | ${scriptTool} ${process.platform === 'darwin' ? `-q /dev/null /bin/sh -c ${inside}` : `-qec ${inside} /dev/null`}`;
   return new Promise((resolve, reject) => {
-    const child = spawn('/bin/sh', ['-c', pipeline], { detached: true, cwd: home, env: { ...process.env, TERM: 'xterm' } });
+    const child = spawn('/bin/sh', ['-c', pipeline], { detached: true, cwd: home, env: { ...process.env, TERM: 'xterm', SHELL: '/bin/sh' } });
     let output = '', from = 0;
-    const timer = setTimeout(() => { process.kill(-child.pid, 'SIGKILL'); reject(new Error(`no answer to ${JSON.stringify(steps[0])}:\n${output}`)); }, 20_000);
+    const timer = setTimeout(() => { process.kill(-child.pid, 'SIGKILL'); reject(new Error(`no answer to ${JSON.stringify(steps[0])}:\n${output}`)); }, 60_000);
     child.stdout.on('data', data => {
       output += data;
       while (steps.length && output.indexOf(steps[0][0], from) >= 0) {

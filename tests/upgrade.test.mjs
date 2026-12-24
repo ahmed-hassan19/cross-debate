@@ -2,16 +2,16 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { install, prepareInstall, applyInstall } from '../bin/cross-agent-review.mjs';
 import { hookEntries, mergeHooks, opencodePlugin } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { repositoryScope } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { readConfigFile } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { makeFakeBin } from './helpers/fake-cli.mjs';
+import { git, makeTmp } from './helpers/repo.mjs';
 
 const originalEnv = { ...process.env };
-const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
 const HOSTS = ['claude', 'codex', 'cursor', 'opencode', 'agy'];
 const oldConfig = {
   version: 'cross-debate.config.v1',
@@ -67,14 +67,13 @@ function installOld(hosts = HOSTS) {
 const stillOld = () => Object.values(hookFile).filter(file => exists(at(file)) && read(at(file)).includes('skills/cross-debate/'));
 
 beforeEach(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-agent-review-upgrade-')));
+  home = makeTmp('cross-agent-review-upgrade-');
+  makeFakeBin(home, { claude: '#!/bin/sh\nexit 99\n', codex: '#!/bin/sh\nexit 99\n' });
   for (const key of Object.keys(process.env)) if (/^(GIT_|DEBATE|DELEGATE_|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(key)) delete process.env[key];
   Object.assign(process.env, {
     HOME: home, CODEX_HOME: at('.codex'), CLAUDE_CONFIG_DIR: at('.claude'), XDG_CONFIG_HOME: at('.config'), DEBATE_HOME: at('state'),
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', PATH: at('bin'),
   });
-  for (const cli of ['claude', 'codex']) { write(at('bin', cli), '#!/bin/sh\nexit 99\n'); fs.chmodSync(at('bin', cli), 0o755); }
-  fs.symlinkSync(git, at('bin/git'));
   oldSkill = at('.agents/skills/cross-debate'); newSkill = at('.agents/skills/cross-agent-review');
   legacyConfig = at('.config/cross-debate/config.json'); config = at('.config/cross-agent-review/config.json');
 });
@@ -92,8 +91,7 @@ test('an upgrade moves every host, keeps settings and opt-outs, and leaves nothi
   write(at(hookFile.agy), JSON.stringify({ 'other-tool': { Stop: [{ type: 'command', command: 'other-tool' }] } }));
   installOld();
   const project = at('project');
-  assert.equal(spawnSync(git, ['init', '-q', project]).status, 0);
-  assert.equal(spawnSync(git, ['-C', project, 'config', '--local', 'debate.enabled', 'false']).status, 0);
+  fs.mkdirSync(project); git(project, 'init', '-q'); git(project, 'config', '--local', 'debate.enabled', 'false');
   const oldSettings = read(legacyConfig);
   assert.equal(stillOld().length, HOSTS.length, 'the starting point runs the old folder everywhere');
 
@@ -134,6 +132,7 @@ test('a failed upgrade puts the old installation back', () => {
   upgrade.changes.push({ file: at('blocker/child'), kind: 'text', value: 'fail', before: '', previous: null });
   assert.throws(() => applyInstall(upgrade), /ENOTDIR/);
   assert.deepEqual(tree(), { ...before, [at('blocker')]: 'keep' });
+  assert.equal(exists(newSkill), false);
 });
 
 test('hosts left out of the upgrade lose their old hooks and links, so none calls a missing folder', () => {
@@ -195,15 +194,21 @@ test('the upgrade waits for a running review, and ignores finished, dead and ver
   assert.deepEqual(tree(), before);
 });
 
-test('the installer names what it removes, which agents to restart, and where the settings went', async () => {
-  installOld(['claude', 'cursor']);
-  const notes = {}, keys = ['c', 'd', 'enter'];
-  let offered;
+/** Runs the installer with these keys, and returns the notes, questions and preselected agents it showed. */
+async function upgradeWith({ keys = ['enter'], hosts } = {}) {
+  const shown = { notes: {}, questions: [], offered: null };
   const ui = {
-    intro() {}, log: { info() {} }, isCancel: () => false, note: (text, title) => { notes[title] = text; }, key: async () => keys.shift(),
-    multiselect: async ({ initialValues }) => { offered = initialValues; return ['claude']; }, select: async () => 'default', cancel: message => assert.fail(message),
+    intro() {}, log: { info() {}, warn() {} }, isCancel: value => value === 'cancel', note: (text, title) => { shown.notes[title] = text; },
+    key: async question => { shown.questions.push(question); return keys.shift(); }, cancel() {},
+    multiselect: async ({ initialValues }) => { shown.offered = initialValues; return hosts ?? initialValues; }, select: async () => 'default', confirm: async () => false,
   };
   assert.equal(await install(ui, home), 0);
+  return shown;
+}
+
+test('the installer names what it removes, which agents to restart, and where the settings went', async () => {
+  installOld(['claude', 'cursor']);
+  const { notes, offered } = await upgradeWith({ keys: ['c', 'd', 'enter'], hosts: ['claude'] });
   assert.deepEqual(offered, ['claude', 'cursor'], 'an upgrade starts from the agents that had it');
   assert.match(notes[''], /This moves cross-debate to its new name\. Your reviewers, other settings and review history are kept\./);
   assert.match(notes.Details, /~\/\.agents\/skills\/cross-debate \(remove, from cross-debate\)/);
@@ -212,24 +217,10 @@ test('the installer names what it removes, which agents to restart, and where th
   assert.deepEqual(json(config).lanes, oldConfig.lanes);
 });
 
-/** Runs the installer with these keys, and returns the notes and questions it showed. */
-async function upgradeWith({ keys = ['enter'], hosts } = {}) {
-  const notes = {}, questions = [];
-  let cancelled = null;
-  const ui = {
-    intro() {}, log: { info() {}, warn() {} }, isCancel: value => value === 'cancel', note: (text, title) => { notes[title] = text; },
-    key: async question => { questions.push(question); return keys.shift(); }, cancel: message => { cancelled = message; },
-    multiselect: async ({ initialValues }) => hosts ?? initialValues, select: async () => 'default', confirm: async () => false,
-  };
-  assert.equal(await install(ui, home), 0);
-  return { notes, questions, cancelled };
-}
-
 test('Enter offers to keep the current reviewers, and keeps every reviewer setting', async () => {
   installOld(['claude']);
-  const { notes, questions } = await upgradeWith();
+  const { questions } = await upgradeWith();
   assert.equal(questions[0].message, 'Install?  Enter keep my current reviewers · c change · d details · q quit');
-  assert.match(notes[''], /new name\. Your reviewers, other settings and review history are kept\./);
   assert.deepEqual({ ...json(config), version: null }, { ...oldConfig, version: null });
 
   const again = await upgradeWith({ keys: ['cancel'] });

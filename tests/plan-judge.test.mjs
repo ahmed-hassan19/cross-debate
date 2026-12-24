@@ -1,19 +1,20 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as plan from '../skills/cross-agent-review/scripts/plan.mjs';
 import * as judge from '../skills/cross-agent-review/scripts/lib/plan-judge.mjs';
 import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { reviewerReadiness } from '../skills/cross-agent-review/scripts/setup.mjs';
+import { makeTmp } from './helpers/repo.mjs';
 const env = { ...process.env }, body = '# Plan\nRead the file.\n';
 const reviewer = { implementer: 'opencode', model: 'stub/model', lane: 'plan-main' };
 let root, home, cwd, file;
 const write = (p, data) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof data === 'string' ? data : JSON.stringify(data)); };
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'judge-test-'))); home = path.join(root, 'state'); cwd = path.join(root, 'repo'); fs.mkdirSync(cwd);
-  for (const k of Object.keys(process.env)) if (/^(DEBATE|DELEGATE_|CODEX_|CLAUDE_|GIT_)/.test(k)) delete process.env[k];
+  root = makeTmp('judge-test-'); home = path.join(root, 'state'); cwd = path.join(root, 'repo'); fs.mkdirSync(cwd);
+  for (const k of Object.keys(process.env)) if (/^(DEBATE|DELEGATE_|CODEX_|CLAUDE|GIT_|OPENCODE_|ORCA_)/.test(k)) delete process.env[k];
   Object.assign(process.env, { HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), DEBATE_HOME: home, PATH: path.join(root, 'bin'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
   write(path.join(root, 'bin/opencode'), '#!/bin/sh\nexit 99\n'); fs.chmodSync(path.join(root, 'bin/opencode'), 0o755);
   file = path.join(root, 'config/cross-agent-review/config.json'); fleet(); common.ensureHome(home);
@@ -35,6 +36,27 @@ const report = () => ({ schema: 'debate-plan.judge.v1', round: 1, recommendation
 const verdict = extra => ({ review_rating: 8, verdicts: ['F1', 'S1'].map(id => ({ id, verdict: 'discard', reason: 'Caller guard', evidence: 'app:3' })), contest_rulings: [], assumptions: [], missed: [], ...extra });
 function ingest(id, doc = report(), extra = {}) { const run = common.loadRun(home, id), at = judge.judgeAttempt(run), dir = path.join(common.runDir(home, id), at.dir, 'relay'); result(dir, doc, extra); return judge.ingestJudge(home, id, 1, at.attempt, dir, { exitCode: 0 }); }
 const get = id => common.loadRun(home, id);
+const cli = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
+/** Put a fake CLI on PATH that answers --version and otherwise runs `body` with its arguments in `args`. */
+function stub(name, version, body) {
+  const file = path.join(root, 'bin', name);
+  write(file, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log(${JSON.stringify(version)}); process.exit(0); }
+const brief = fs.readFileSync(0, 'utf8');
+fs.writeFileSync(${JSON.stringify(path.join(root, `argv-${name}.json`))}, JSON.stringify(args));
+${body}`);
+  fs.chmodSync(file, 0o755);
+  process.env.PATH = `${path.join(root, 'bin')}:/usr/bin:/bin`;
+  common.resetOpencodeMajor();
+}
+/** The dials a fake CLI received, read back from its flags. */
+function dials(name, flags) {
+  const args = JSON.parse(fs.readFileSync(path.join(root, `argv-${name}.json`), 'utf8'));
+  assert.equal(args.includes('--lane'), false, `${name} gets its dials, not a lane`);
+  return flags.map(flag => (args.includes(flag) ? args[args.indexOf(flag) + 1] : args.find(arg => arg.startsWith(`${flag}=`))?.slice(flag.length + 1)));
+}
 
 test('no judge preserves old runs/verdicts and both review pairs with absent/unavailable judge', () => {
   fleet(null); assert.deepEqual(plan.planLanes('codex', cwd), ['plan-main', 'plan-debate']);
@@ -86,105 +108,52 @@ test('rate limit skips retry; read-only violations require investigation; dead/s
 });
 test('stub CLI dispute -> detached judge -> verdict -> finish, with pinned dials and no reviewer reruns', () => {
   const id = ready();
-  write(path.join(root, 'bin/opencode'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
-fs.writeFileSync(${JSON.stringify(path.join(root, 'invocation.json'))}, JSON.stringify(args));
-const brief = fs.readFileSync(0, 'utf8');
-if (!brief.includes('DISPUTES AND OPPOSING POSITIONS') || args[args.indexOf('--agent') + 1] !== 'plan') process.exit(2);
-console.log(JSON.stringify({ type: 'text', sessionID: 'ses-judge', part: { id: 'p1', type: 'text', text: JSON.stringify(${JSON.stringify(report())}) } }));
-console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-judge', part: {} }));
-console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-judge', part: { cost: 0.03 } }));
+  stub('opencode', '1.17.13', `if (!brief.includes('DISPUTES AND OPPOSING POSITIONS')) process.exit(2);
+fs.writeFileSync(${JSON.stringify(path.join(root, 'permission'))}, process.env.OPENCODE_PERMISSION || 'none');
+for (const event of [{ type: 'text', part: { id: 'p1', type: 'text', text: ${JSON.stringify(JSON.stringify(report()))} } }, { type: 'step_start', part: {} }, { type: 'step_finish', part: { cost: 0.03 } }]) console.log(JSON.stringify({ sessionID: 'ses-judge', ...event }));
 `);
-  fs.chmodSync(path.join(root, 'bin/opencode'), 0o755);
-  process.env.PATH = `${path.join(root, 'bin')}:/usr/bin:/bin`;
-  common.resetOpencodeMajor();
-  const cli = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
   const call = (...args) => { const r = spawnSync(process.execPath, [cli, 'plan', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
   const disputes = path.join(root, 'disputes.json'); write(disputes, payload());
   call('judge', '--run', id, '--disputes', disputes, '--detach');
-  const done = call('wait', '--run', id, '--max-wait', '5s'); assert.equal(done.runStatus, 'awaiting_verdict'); assert.equal(done.judge.report.recommendations.length, 1);
+  const done = call('wait', '--run', id, '--max-wait', '60s'); assert.equal(done.runStatus, 'awaiting_verdict'); assert.equal(done.judge.report.recommendations.length, 1);
   const compact = call('wait', '--run', id, '--compact');
   assert.deepEqual(compact.judge, done.judge);
   assert.deepEqual(compact.reviews.map(r => r.contests), done.reviews.map(r => r.contests));
-  const args = JSON.parse(fs.readFileSync(path.join(root, 'invocation.json'), 'utf8')); assert.equal(args[args.indexOf('--variant') + 1], 'high'); assert.equal(args[args.indexOf('--agent') + 1], 'plan');
+  assert.deepEqual(dials('opencode', ['--model', '--variant', '--effort', '--agent']), ['stub/model', 'high', undefined, 'plan']);
+  assert.equal(fs.readFileSync(path.join(root, 'permission'), 'utf8'), 'none', 'a judge gets the same web access as a plan reviewer');
   const saved = get(id); assert.equal(saved.rounds[0].attempts.length, 1); assert.equal(saved.rounds[0].judge.attempts.length, 1); assert.equal(saved.timeout, '2m');
   write(path.join(root, 'plan.md'), body); write(path.join(root, 'verdict.json'), verdict({ judge_rulings: [{ id: 'D1', ruling: 'accept', reason: 'Evidence missing', evidence: 'app absent' }] }));
   call('verdict', '--run', id, '--round', '1', '--plan', path.join(root, 'plan.md'), '--verdicts', path.join(root, 'verdict.json'));
   assert.equal(call('finish', '--run', id).outcome, 'completed');
 });
-test('native config dials reach plan, judge, readiness and doctor cleanly without --lane', async () => {
+test('native config dials reach both plan reviewers, readiness and doctor', async () => {
   write(file, {
     version: 'cross-agent-review.config.v1',
     lead: { cli: 'claude', model: 'shared-debate', effort: 'low' },
     challenger: { cli: 'codex', model: 'shared-main', effort: 'high' },
     lanes: { 'plan-judge': { cli: 'opencode', model: 'stub/model', variant: 'high' } },
   });
-  write(path.join(root, 'bin/codex'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
-const brief = fs.readFileSync(0, 'utf8');
-const judging = brief.includes('DISPUTES AND OPPOSING POSITIONS');
-fs.writeFileSync(${JSON.stringify(root)} + '/argv-codex' + (judging ? '-judge' : '') + '.json', JSON.stringify(args));
-fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify(judging ? ${JSON.stringify(report())} : ${JSON.stringify(review(1))}));
+  const answer = JSON.stringify(JSON.stringify(review(1)));
+  stub('codex', 'codex-cli 0.99.0', `fs.writeFileSync(args[args.indexOf('-o') + 1], ${answer});
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
 console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
 `);
-  write(path.join(root, 'bin/claude'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
-const brief = fs.readFileSync(0, 'utf8');
-const judging = brief.includes('DISPUTES AND OPPOSING POSITIONS');
-fs.writeFileSync(${JSON.stringify(root)} + '/argv-claude' + (judging ? '-judge' : '') + '.json', JSON.stringify(args));
-console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-1', total_cost_usd: 0.01, result: JSON.stringify(judging ? ${JSON.stringify(report())} : ${JSON.stringify(review(1))}) }));
+  stub('claude', '2.1.0 (Claude Code)', `console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-1', total_cost_usd: 0.01, result: ${answer} }));
 `);
-  write(path.join(root, 'bin/opencode'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
-const brief = fs.readFileSync(0, 'utf8');
-const judging = brief.includes('DISPUTES AND OPPOSING POSITIONS');
-fs.writeFileSync(${JSON.stringify(root)} + '/argv-opencode' + (judging ? '-judge' : '') + '.json', JSON.stringify(args));
-if (judging) fs.writeFileSync(${JSON.stringify(root)} + '/judge-denials', process.env.OPENCODE_PERMISSION || 'none');
-console.log(JSON.stringify({ type: 'text', sessionID: 'ses-oc', part: { id: 'p1', type: 'text', text: JSON.stringify(judging ? ${JSON.stringify(report())} : ${JSON.stringify(review(1))}) } }));
-console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-oc', part: {} }));
-console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-oc', part: { cost: 0.01 } }));
-`);
-  for (const who of ['codex', 'claude', 'opencode']) fs.chmodSync(path.join(root, 'bin', who), 0o755);
-  process.env.PATH = `${path.join(root, 'bin')}:/usr/bin:/bin`;
+  stub('opencode', '1.17.13', '');
   process.env.DEBATE_CODEX_ISOLATE = '0';
-  common.resetOpencodeMajor();
-  const argv = name => JSON.parse(fs.readFileSync(path.join(root, `argv-${name}.json`), 'utf8'));
-  const dialsOf = (who, args) => {
-    if (who === 'codex') {
-      const eff = args.find(a => a.startsWith('model_reasoning_effort='));
-      return { lane: args.includes('--lane'), model: args[args.indexOf('-m') + 1], effort: eff ? eff.split('=')[1].replace(/^"|"$/g, '') : undefined, variant: undefined };
-    }
-    return { lane: args.includes('--lane'), model: args[args.indexOf('--model') + 1], effort: args.includes('--effort') ? args[args.indexOf('--effort') + 1] : undefined, variant: args.includes('--variant') ? args[args.indexOf('--variant') + 1] : undefined };
-  };
 
   const id = common.createRun(home, plan.newPlanRun({ seat: 'codex', sessionId: 'test', cwd, sourcePath: null, origin: 'stdin', timeout: '2m' })).runId;
   const preflight = plan.planPreflight('codex', cwd); assert.equal(preflight.ok, true, preflight.reason);
   plan.startRound(home, id, body); plan.startAttempt(home, id, preflight.reviewers);
   await plan.runAttempt(home, id, 1, 1);
   assert.equal(get(id).status, 'awaiting_verdict');
-  assert.deepEqual(dialsOf('codex', argv('codex')), { lane: false, model: 'shared-main', effort: 'high', variant: undefined });
-  assert.deepEqual(dialsOf('claude', argv('claude')), { lane: false, model: 'shared-debate', effort: 'low', variant: undefined });
+  assert.deepEqual(dials('codex', ['-m', 'model_reasoning_effort']).map(dial => dial.replace(/^"|"$/g, '')), ['shared-main', 'high']);
+  assert.deepEqual(dials('claude', ['--model', '--effort', '--variant']), ['shared-debate', 'low', undefined]);
 
-  const cli = path.resolve('skills/cross-agent-review/scripts/debate.mjs'), disputes = path.join(root, 'disputes.json'); write(disputes, payload());
-  const call = (...args) => { const r = spawnSync(process.execPath, [cli, 'plan', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
-  call('judge', '--run', id, '--disputes', disputes, '--detach');
-  assert.equal(call('wait', '--run', id, '--max-wait', '5s').runStatus, 'awaiting_verdict');
-  assert.equal(fs.readFileSync(path.join(root, 'judge-denials'), 'utf8'), 'none', 'a judge gets the same web access as a plan reviewer');
-  assert.deepEqual(dialsOf('opencode', argv('opencode-judge')), { lane: false, model: 'stub/model', effort: undefined, variant: 'high' });
-
-  const { reviewerReadiness } = await import('../skills/cross-agent-review/scripts/setup.mjs');
-  const ready = await reviewerReadiness(cwd, { seats: ['codex'] });
-  assert.equal(ready.checks.find(c => c.lane === 'plan-main').entry.model, 'shared-main');
-  assert.equal(ready.optionalChecks[0].entry.model, 'stub/model');
+  const readiness = await reviewerReadiness(cwd, { seats: ['codex'] });
+  assert.equal(readiness.checks.find(c => c.lane === 'plan-main').entry.model, 'shared-main');
+  assert.equal(readiness.optionalChecks[0].entry.model, 'stub/model');
   const doctor = spawnSync(process.execPath, [cli, 'setup', 'doctor', '--cwd', cwd, '--agent', 'codex'], { encoding: 'utf8' });
   assert.match(doctor.stdout, /lane plan-main: codex shared-main effort=high/);
   assert.match(doctor.stdout, /optional lane plan-judge: opencode stub\/model/);

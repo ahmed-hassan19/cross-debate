@@ -2,15 +2,15 @@
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { commitAll, git, makeRepo as createRepo, makeTmp } from './helpers/repo.mjs';
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'cross-agent-review', 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
-const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-native-')));
+const SCRATCH = makeTmp('debate-native-');
 const XDG = path.join(SCRATCH, 'xdg');
 const HOME = path.join(SCRATCH, 'debate-home');
 for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(name)) delete process.env[name];
@@ -34,13 +34,13 @@ process.env.PATH = `${BIN}:/usr/bin:/bin`;
 const common = await import(path.join(SCRIPTS, 'lib', 'common.mjs'));
 const native = await import(path.join(SCRIPTS, 'lib', 'reviewers', 'native.mjs'));
 const { handleHook } = await import(path.join(SCRIPTS, 'hooks.mjs'));
+common.ensureHome(HOME);
 after(() => fs.rmSync(SCRATCH, { recursive: true, force: true }));
 
 const LANES = { lead: { cli: 'claude', model: 'opus' }, challenger: { cli: 'codex' } };
 const NATIVE_ON = { ...LANES, options: { nativeReviewers: true } };
 beforeEach(() => { writeCrossDebateConfig(XDG, NATIVE_ON); fs.rmSync(CODEX_LOG, { force: true }); });
 
-const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
 const run = (args, { input = '', env = {} } = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: SCRATCH, input, encoding: 'utf8', env: { ...process.env, ...env } });
 const ok = (args, options) => { const r = run(args, options); assert.equal(r.status, 0, `${args.join(' ')}\n${r.stdout}${r.stderr}`); return JSON.parse(r.stdout); };
 const refused = (args, pattern, options) => { const r = run(args, options); assert.notEqual(r.status, 0, r.stdout); assert.match(r.stdout + r.stderr, pattern); };
@@ -51,14 +51,8 @@ const answer = (request, doc, options = {}) => ok(submit(request, options), { in
 const wait = (kind, id, max = '20s') => run([kind, 'wait', '--run', id, '--max-wait', max, '--compact']);
 const waitDoc = (kind, id, max) => { const r = wait(kind, id, max); assert.ok(r.stdout, r.stderr); return JSON.parse(r.stdout); };
 
-function makeRepo(name, branch = 'main') {
-  const dir = path.join(SCRATCH, name);
-  git(SCRATCH, 'init', '-q', '-b', branch, dir);
-  for (const [key, value] of [['user.email', 't@example.com'], ['user.name', 'T'], ['commit.gpgsign', 'false']]) git(dir, 'config', key, value);
-  commit(dir, 'app.js', 'export const value = 1;\n');
-  return dir;
-}
-function commit(dir, file, text) { fs.writeFileSync(path.join(dir, file), text); git(dir, 'add', '-A'); git(dir, 'commit', '-q', '-m', `feat: ${file}`); return git(dir, 'rev-parse', 'HEAD'); }
+const makeRepo = name => createRepo(path.join(SCRATCH, name), { 'app.js': 'export const value = 1;\n' });
+function commit(dir, file, text) { fs.writeFileSync(path.join(dir, file), text); return commitAll(dir, `feat: ${file}`); }
 
 const PLAN = '# Plan\n\nChange the value in app.js to 2.\n';
 const planReview = (round = 1) => ({
@@ -94,6 +88,12 @@ function answerAll(kind, id, docs, onRequest = () => {}) {
     for (const request of doc.nativeRequests.filter(r => r.new)) { seen.push(request); onRequest(request); answer(request, docs[request.role] ?? docs); }
   }
   assert.fail('the review never finished');
+}
+/** Discard every finding of the reviewed round, as an orchestrator that disagrees would. */
+function discardAll(runId, { findings }) {
+  const file = path.join(SCRATCH, `${runId}-verdicts.json`);
+  fs.writeFileSync(file, JSON.stringify({ review_rating: 8, verdicts: findings.map(({ id }) => ({ id, verdict: 'discard', reason: 'Trivial', evidence: 'app.js:1' })), contest_rulings: [], assumptions: [], missed: [] }));
+  ok(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', file]);
 }
 const areas = repo => [...fs.readdirSync(repo), ...(fs.statSync(path.join(repo, '.git')).isDirectory() ? fs.readdirSync(path.join(repo, '.git')) : [])].filter(name => name.startsWith('.debate-native-'));
 
@@ -146,9 +146,7 @@ test('every code review stage finishes through native submit, in a snapshot insi
   assert.deepEqual(reviewed.agents.map(a => a.transport), ['native', 'native', 'native']);
   assert.deepEqual(areas(repo), []);
   assert.equal(git(repo, 'status', '--porcelain'), '');
-  const verdicts = path.join(SCRATCH, 'code-flow-verdicts.json');
-  fs.writeFileSync(verdicts, JSON.stringify({ review_rating: 8, verdicts: reviewed.findings.map(({ id }) => ({ id, verdict: 'discard', reason: 'Trivial', evidence: 'app.js:1' })), contest_rulings: [], assumptions: [], missed: [] }));
-  ok(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', verdicts]);
+  discardAll(runId, reviewed);
   const finished = ok(['code', 'finish', '--run', runId]);
   assert.deepEqual([finished.outcome, finished.transport], ['passed', 'native'], JSON.stringify(finished));
   const { receipts: [receipt] } = common.loadLedger(HOME, common.repoIdentity(repo).repoKey);
@@ -231,9 +229,7 @@ test('a waived candidate and a later push of its commit still say that a native 
   const runId = beginCode(repo, 's-waived');
   ok(['code', 'review', '--run', runId, '--native']);
   const { doc } = answerAll('code', runId, codeDocs);
-  const verdicts = path.join(SCRATCH, 'waived-verdicts.json');
-  fs.writeFileSync(verdicts, JSON.stringify({ review_rating: 8, verdicts: doc.findings.map(({ id }) => ({ id, verdict: 'discard', reason: 'Trivial', evidence: 'app.js:1' })), contest_rulings: [], assumptions: [], missed: [] }));
-  ok(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', verdicts]);
+  discardAll(runId, doc);
   const waive = id => ok(['code', 'waive', '--run', id, '--reason', 'user approved: skip the rest']);
   assert.equal(waive(runId).transport, 'native');
   assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).receipts[0].transport, 'native');
@@ -328,7 +324,7 @@ test('only the config turns native mode on: --native is refused without it, and 
   assert.deepEqual(native.nativeReviewers({}, [{ implementer: 'native' }], { settings: {}, env: {} }), { all: false });
   writeCrossDebateConfig(XDG, LANES);
   const repo = makeRepo('option-off');
-  const runs = () => (fs.existsSync(path.join(HOME, 'runs')) ? fs.readdirSync(path.join(HOME, 'runs')).length : 0);
+  const runs = () => fs.readdirSync(path.join(HOME, 'runs')).length;
   const before = runs();
   refused(startPlan(repo).args, /nativeReviewers.*: true under options in .*config\.json; only the user turns it on/);
   assert.equal(runs(), before, 'nothing was created');

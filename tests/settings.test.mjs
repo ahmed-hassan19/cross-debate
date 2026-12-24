@@ -1,7 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +8,8 @@ import { createState, enterText, laneNotes, render, settingsRows, update } from 
 import { openSettings, saveSettings } from '../skills/cross-agent-review/scripts/settings.mjs';
 import { canReadKeys } from '../skills/cross-agent-review/scripts/lib/prompt.mjs';
 import { repositoryScope } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { makeFakeBin } from './helpers/fake-cli.mjs';
+import { git, makeTmp } from './helpers/repo.mjs';
 
 const originalEnv = { ...process.env };
 const version = 'cross-agent-review.config.v1';
@@ -23,9 +24,10 @@ const text = state => render(state, { color: false }).lines.join('\n');
 let home, config;
 
 beforeEach(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-agent-review-settings-')));
+  home = makeTmp('cross-agent-review-settings-');
+  const bin = makeFakeBin(home);
   for (const key of Object.keys(process.env)) if (/^(GIT_|DEBATE|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(key)) delete process.env[key];
-  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
+  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DEBATE_HOME: path.join(home, 'state'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', PATH: bin });
   config = path.join(home, '.config/cross-agent-review/config.json');
 });
 afterEach(() => {
@@ -36,7 +38,7 @@ afterEach(() => {
 const writeConfig = (document, file = config) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(document)); };
 const project = () => {
   const dir = path.join(home, 'shop');
-  assert.equal(spawnSync('git', ['init', '-q', dir]).status, 0);
+  fs.mkdirSync(dir); git(dir, 'init', '-q');
   return dir;
 };
 
@@ -82,11 +84,20 @@ test('typed values are checked before they are used', () => {
   assert.deepEqual(enterText(on(right, 'challenger.model', 'enter'), '').config, right.config, 'an empty line keeps the value');
 });
 
-test('an Antigravity model drops an effort it does not have', () => {
-  const state = open({ ...pair, lead: { cli: 'agy', model: 'gemini-a', effort: 'high' } }, { clis: ['agy'], catalogs: { agy: ['gemini-a-low', 'gemini-a-high', 'gemini-b-low', 'gemini-c'] } });
-  assert.deepEqual(settingsRows(state).find(row => row.id === 'lead.effort').options, ['default', 'low', 'high']);
-  assert.deepEqual(enterText(on(state, 'lead.model', 'enter'), 'gemini-b').config.lead, { cli: 'agy', model: 'gemini-b' });
-  assert.deepEqual(enterText(on(state, 'lead.model', 'enter'), 'gemini-a-low').config.lead, { cli: 'agy', model: 'gemini-a-low' }, 'the name already sets one');
+test('an Antigravity reviewer only gets an effort that its model lists', () => {
+  const lead = { cli: 'agy', model: 'gemini-a', effort: 'high' };
+  const state = open({ ...pair, lead }, { clis: ['agy', 'codex'], catalogs: { agy: ['gemini-a-low', 'gemini-a-high', 'gemini-b-low', 'gemini-c'] } });
+  const efforts = current => settingsRows(current).find(row => row.id === 'lead.effort').options;
+  const withModel = model => enterText(on(state, 'lead.model', 'enter'), model);
+  assert.deepEqual(efforts(state), ['default', 'low', 'high']);
+  assert.deepEqual(efforts(withModel('gemini-b')), ['default', 'low']);
+  assert.deepEqual(withModel('gemini-b').config.lead, { cli: 'agy', model: 'gemini-b' }, 'a new model drops the effort it does not have');
+  assert.deepEqual(withModel('gemini-a-low').config.lead, { cli: 'agy', model: 'gemini-a-low' }, 'the name already sets one');
+  const typed = enterText(on(withModel('gemini-b'), 'lead.effort', 'enter'), 'high');
+  assert.equal(typed.config.lead.effort, undefined);
+  assert.match(typed.message, /gemini-b supports low/);
+  assert.match(enterText(on(withModel('gemini-c'), 'lead.effort', 'enter'), 'high').message, /gemini-c has no effort setting/);
+  assert.equal(enterText(on(withModel('gemini-b'), 'lead.effort', 'enter'), 'low').config.lead.effort, 'low');
 });
 
 test('the backup follows the other reviewer, and goes away when it cannot help', () => {
@@ -108,19 +119,6 @@ test('a backup that follows the other reviewer survives passing through a pair t
   assert.deepEqual(press(away, 'right').config.fallbackByCli, { opencode: [{ cli: 'codex' }], codex: [{ cli: 'opencode' }] }, 'a later pair gets it again');
   const off = on(open(saved), 'backup', 'right');
   assert.equal(on(off, 'lead.cli', 'right', 'left').config.fallbackByCli, undefined, 'a backup turned off by hand stays off');
-});
-
-test('an Antigravity reviewer cannot get an effort its model does not list', () => {
-  const lead = { cli: 'agy', model: 'gemini-a', effort: 'high' };
-  const state = open({ ...pair, lead }, { clis: ['agy', 'codex'], catalogs: { agy: ['gemini-a-low', 'gemini-a-high', 'gemini-b-low', 'gemini-c'] } });
-  const efforts = current => settingsRows(current).find(row => row.id === 'lead.effort');
-  const withModel = model => enterText(on(state, 'lead.model', 'enter'), model);
-  assert.deepEqual(efforts(withModel('gemini-b')).options, ['default', 'low']);
-  const typed = enterText(on(withModel('gemini-b'), 'lead.effort', 'enter'), 'high');
-  assert.equal(typed.config.lead.effort, undefined);
-  assert.match(typed.message, /gemini-b supports low/);
-  assert.match(enterText(on(withModel('gemini-c'), 'lead.effort', 'enter'), 'high').message, /gemini-c has no effort setting/);
-  assert.equal(enterText(on(withModel('gemini-b'), 'lead.effort', 'enter'), 'low').config.lead.effort, 'low');
 });
 
 test('settings the screen does not offer are kept and explained', () => {
@@ -169,8 +167,9 @@ test('keys that the screen does not use never swallow the ones after them', () =
   assert.deepEqual(keys('\x1b[A\x1bOB\rq\x03'), ['up', 'down', 'enter', 'q', 'cancel']);
   // F1 on most terminals, Home, F5, F1 on the Linux console, a modified arrow, Escape.
   for (const ignored of ['\x1bOP', '\x1bOH', '\x1b[15~', '\x1b[[A', '\x1b[1;5C', '\x1b']) assert.equal(keys(`${ignored}s\x03s`).filter(key => key !== 'A').join(), 's,cancel', JSON.stringify(ignored));
-  assert.equal(keys('\x1b[\x03s').at(-1), 'cancel', 'Ctrl-C ends a sequence that never finished');
-  assert.ok(!keys('\x1b[\x03s').includes('s'));
+  const unfinished = keys('\x1b[\x03s');
+  assert.equal(unfinished.at(-1), 'cancel', 'Ctrl-C ends a sequence that never finished');
+  assert.ok(!unfinished.includes('s'));
 });
 
 test('a long project path or message still fits an 80 column terminal', () => {
@@ -263,11 +262,8 @@ test('on, off and check are short for the longer commands', () => {
 });
 
 test('doctor looks at the agents this computer has, and at the reviewers even when it has none', () => {
-  const git = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
-  fs.mkdirSync(path.join(home, 'bin'));
-  fs.symlinkSync(git, path.join(home, 'bin/git'));
   writeConfig({ ...pair, lead: { cli: 'claude' } });
-  const run = () => spawnSync(process.execPath, [cli, 'check'], { encoding: 'utf8', cwd: home, env: { ...process.env, PATH: path.join(home, 'bin') } });
+  const run = () => spawnSync(process.execPath, [cli, 'check'], { encoding: 'utf8', cwd: home });
   const none = run();
   assert.equal(none.status, 1);
   assert.match(none.stdout, /! hooks: none installed: found no Claude Code, Codex, OpenCode, Cursor, or Antigravity/);

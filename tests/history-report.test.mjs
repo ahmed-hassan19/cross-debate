@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readHistory, aggregateHistory, renderMarkdown } from '../scripts/history-report.mjs';
 import { computeStats, statsRowFromRun } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { makeTmp } from './helpers/repo.mjs';
 
 const finding = (id = 'F1') => ({ id, severity: 'blocking', status: 'agreed', claim: 'PRIVATE_SENTINEL' });
 const verdict = (id = 'F1', decision = 'confirm') => ({ id, verdict: decision, fixed: true });
@@ -18,7 +18,7 @@ const standalone = () => ({ schema: 'debate-review.run.v1', local: false, starte
   finishedAt: '2026-01-01T00:01:00Z', stages: { main: { seconds: 20, doc: { schema: 'debate-review.findings.v1', findings: [finding()] } },
     debate: { seconds: 30, doc: { schema: 'debate-review.debate.v1', new_findings: [] } }, final: { seconds: 10, doc: { schema: 'debate-review.final.v1', findings: [finding()] } } } });
 function fixture(t) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-history-')));
+  const root = makeTmp('debate-history-');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const options = { home: path.join(root, 'home'), archives: [path.join(root, 'a'), path.join(root, 'b')], reviewCache: path.join(root, 'cache') };
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); };
@@ -92,26 +92,20 @@ test('plan ratings compare first and last rated rounds and render as rates', t =
   assert.match(markdown, /\| Accepted findings marked fixed \| not recorded \| 0 of 0 \(n\/a\) \|/);
 });
 
-test('a window leaves out later reviews from every source', t => {
+test('a window leaves out later reviews from every source, and keeps one whose start was not recorded', t => {
   const { options, write, raw } = fixture(t);
   const later = { createdAt: '2026-02-01T00:00:00Z' };
   raw(options.home, run('kept')); raw(options.home, run('later', later));
   write(path.join(options.home, 'stats.jsonl'), [run('kept-stats'), run('later-stats', later)].map(r => JSON.stringify(statsRowFromRun(r))).join('\n'));
   write(path.join(options.reviewCache, 'owner__repo/1/abcdef012345/run.json'), standalone());
   write(path.join(options.reviewCache, 'owner__repo/2/abcdef012345/run.json'), { ...standalone(), startedAt: later.createdAt });
+  raw(options.home, run('undated', { createdAt: undefined, startedAt: undefined }));
   const all = aggregateHistory(readHistory(options));
-  assert.deepEqual([all.workflows.code.runs, all.statsOnly.runs, all.standalone.records, all.dataset.until], [2, 2, 2, null]);
+  assert.deepEqual([all.workflows.code.runs, all.statsOnly.runs, all.standalone.records, all.dataset.until], [3, 2, 2, null]);
   const report = aggregateHistory(readHistory({ ...options, until: '2026-02-01T00:00:00.000Z' }));
-  assert.deepEqual([report.workflows.code.runs, report.statsOnly.runs, report.standalone.records, report.coverage.startedAfterWindow], [1, 1, 1, 3]);
+  assert.deepEqual([report.workflows.code.runs, report.statsOnly.runs, report.standalone.records, report.coverage.startedAfterWindow], [2, 1, 1, 3]);
   assert.equal(report.coverage.selected.standalone, 1);
   assert.match(renderMarkdown(report), /Reviews that started at or after 2026-02-01T00:00:00\.000Z are left out: 3\./);
-});
-
-test('a window keeps a review whose start was not recorded', t => {
-  const { options, raw } = fixture(t);
-  raw(options.home, run('undated', { createdAt: undefined, startedAt: undefined }));
-  const report = aggregateHistory(readHistory({ ...options, until: '2026-02-01T00:00:00.000Z' }));
-  assert.deepEqual([report.workflows.code.runs, report.coverage.startedAfterWindow], [1, 0]);
 });
 
 test('a problem both plan reviewers raised counts once when the second copy is listed', t => {

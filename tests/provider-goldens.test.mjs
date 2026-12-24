@@ -1,41 +1,31 @@
-// Provider launch, env, isolation, tripwire, and result.json golden contract tests.
-// Written before replacing the bundled relays so every native reviewer proves behavioral parity.
-import { test, after } from 'node:test';
+// Provider launch, env, isolation, tripwire, and result.json golden contract tests: every reviewer CLI, through the relay
+// and through dispatch(), without model calls.
+import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { runRelay, runRelayAsync, resetOpencodeMajor, usageFromRelayDir } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { isolationArgs, resetOpencodeMajor, runRelay, usageFromRelayDir } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { dispatch } from '../skills/cross-agent-review/scripts/lib/reviewers/index.mjs';
 import { agyWorkspaceLaunchers } from '../skills/cross-agent-review/scripts/lib/reviewers/agy.mjs';
 import { failureDetails, isRateLimitedFailoverEligible } from '../skills/cross-agent-review/scripts/lib/recovery.mjs';
+import { writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { git, makeRepo, makeTmp } from './helpers/repo.mjs';
 
-const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-goldens-')));
+const scratch = makeTmp('debate-goldens-');
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-const originalEnv = { ...process.env };
-after(() => {
-  for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
-  Object.assign(process.env, originalEnv);
-  resetOpencodeMajor();
-});
-
-for (const key of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete process.env[key];
+for (const name of Object.keys(process.env)) if (/^(DEBATE|DELEGATE_|CODEX_|CLAUDE|GIT_|OPENCODE_|ANTIGRAVITY_|ORCA_)/.test(name)) delete process.env[name];
+const bin = path.join(scratch, 'bin');
 Object.assign(process.env, {
   HOME: path.join(scratch, 'home'),
   XDG_CONFIG_HOME: path.join(scratch, 'xdg'),
   DEBATE_HOME: path.join(scratch, 'state'),
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_SYSTEM: '/dev/null',
+  PATH: `${bin}:/usr/bin:/bin`,
 });
-
-const bin = path.join(scratch, 'bin');
-fs.mkdirSync(bin, { recursive: true });
-fs.mkdirSync(process.env.HOME, { recursive: true });
-fs.mkdirSync(process.env.DEBATE_HOME, { recursive: true });
+for (const dir of [bin, process.env.HOME, process.env.DEBATE_HOME]) fs.mkdirSync(dir);
 fs.symlinkSync(process.execPath, path.join(bin, 'node'));
-process.env.PATH = `${bin}:/usr/bin:/bin`;
 
 // Fake Claude CLI capturing argv, env, stdin, and settings file; supports simulating dirty-file mutation & error results.
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
@@ -125,9 +115,8 @@ fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({
     OPENCODE_PERMISSION: process.env.OPENCODE_PERMISSION ?? null,
   },
 }));
-console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses-oc-1', part: {} }));
-console.log(JSON.stringify({ type: 'text', sessionID: 'ses-oc-1', part: { id: 'p1', type: 'text', text: '{"ok":true}' } }));
-console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-oc-1', part: { cost: 0.05, tokens: { input: 300, output: 20, reasoning: 10, cache: { read: 100, write: 0 } } } }));
+const steps = [{ type: 'step_start', part: {} }, { type: 'step_finish', part: { cost: 0.05, tokens: { input: 300, output: 20, reasoning: 10, cache: { read: 100, write: 0 } } } }];
+for (const event of [...JSON.parse(process.env.FAKE_STEPS || JSON.stringify(steps)), { type: 'text', part: { id: 'p1', type: 'text', text: '{"ok":true}' } }]) console.log(JSON.stringify({ sessionID: 'ses-oc-1', ...event }));
 `, { mode: 0o755 });
 
 // Fake Antigravity CLI: replays a trimmed real stream, or prints FAKE_AGY_RESULT as its result event.
@@ -150,234 +139,139 @@ if (process.env.FAKE_AGY_RESULT) {
 process.stdout.write(fs.readFileSync(${JSON.stringify(new URL('fixtures/agy-stream.jsonl', import.meta.url).pathname)}, 'utf8'));
 `, { mode: 0o755 });
 
-function makeRepo(name) {
-  const repo = path.join(scratch, name);
-  fs.mkdirSync(repo, { recursive: true });
-  const git = (args) => {
-    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
-    assert.equal(r.status, 0, r.stderr);
-  };
-  git(['init', '-q', '-b', 'main']);
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const x = 1;\n');
-  git(['add', '.']);
-  git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init']);
-  return repo;
+const keptPlugin = path.join(scratch, 'kept-provider.js');
+fs.writeFileSync(keptPlugin, 'export default { id: "prov" };\n');
+const configure = (doc = {}) => writeCrossDebateConfig(process.env.XDG_CONFIG_HOME, doc);
+beforeEach(() => configure({ opencodeKeepPlugins: [keptPlugin] }));
+
+/** Set environment variables for the length of `body`. */
+async function withEnv(vars, body) {
+  Object.assign(process.env, vars);
+  try { return await body(); } finally { for (const name of Object.keys(vars)) delete process.env[name]; }
 }
 
-test('Claude golden: plan keeps CLAUDE.md while dispatch suppresses it; plan mode, tools, MCP deny, and resume match', async () => {
-  const repo = makeRepo('claude-repo');
-  const capturePlan = path.join(scratch, 'cap-claude-plan.json');
-  const captureDispatch = path.join(scratch, 'cap-claude-dispatch.json');
-  const outPlan = path.join(scratch, 'out-claude-plan');
-  fs.mkdirSync(outPlan, { recursive: true });
-  const briefPath = path.join(outPlan, 'brief.md');
-  fs.writeFileSync(briefPath, 'Review plan.');
-
-  // Plan path: runRelayAsync does NOT set CLAUDE_CODE_DISABLE_CLAUDE_MDS
-  process.env.CAPTURE_FILE = capturePlan;
-  process.env.CLAUDECODE = '1';
-  try {
-    const res = await runRelayAsync({
-      implementer: 'claude',
-      dials: { model: 'claude-fable-5-2', effort: 'high' },
-      briefPath,
-      cwd: repo,
-      outDir: outPlan,
-      timeout: '10s',
-      extraArgs: ['--session', 'ses-prior-1'],
-    });
-    assert.equal(res.exitCode, 0, res.stderrTail);
-  } finally {
-    delete process.env.CLAUDECODE;
+let launches = 0;
+/** Run one fake reviewer through the relay, or through dispatch() as a code review does, and return its result and what it received. */
+async function launch(implementer, { dispatched = false, cwd, dials = {}, ...options }) {
+  const dir = path.join(scratch, `launch-${launches += 1}`), brief = 'Review "this"\nplan.', timeout = '1m';
+  fs.mkdirSync(dir);
+  process.env.CAPTURE_FILE = path.join(dir, 'capture.json');
+  resetOpencodeMajor();
+  let outDir = path.join(dir, 'out');
+  if (dispatched) {
+    const { text } = await dispatch({ role: 'main', who: { implementer, dials }, brief, cwd, outDir, timeout, ...options });
+    assert.equal(text, '{"ok":true}');
+    outDir = path.join(outDir, 'main');
+  } else {
+    const briefPath = path.join(dir, 'brief.md');
+    fs.writeFileSync(briefPath, brief);
+    await runRelay({ implementer, dials, briefPath, cwd, outDir, timeout, ...options });
   }
-  const capPlan = JSON.parse(fs.readFileSync(capturePlan, 'utf8'));
-  const resultPlan = JSON.parse(fs.readFileSync(path.join(outPlan, 'result.json'), 'utf8'));
-  assert.equal(capPlan.env.DEBATE_CHILD, '1');
-  assert.equal(capPlan.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL, '1');
-  assert.equal(capPlan.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, null, 'plan path must keep CLAUDE.md');
-  assert.equal(capPlan.env.CLAUDECODE, null, 'CLAUDECODE must be stripped');
-  assert.equal(capPlan.settings.disableClaudeAiConnectors, true);
-  assert.ok(capPlan.argv.includes('--permission-mode') && capPlan.argv[capPlan.argv.indexOf('--permission-mode') + 1] === 'plan');
-  assert.equal(capPlan.argv[capPlan.argv.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch', 'a caller that does not say gets search only');
-  assert.ok(capPlan.argv.includes('--strict-mcp-config'));
-  assert.equal(capPlan.argv[capPlan.argv.indexOf('--disallowedTools') + 1], 'mcp__*');
-  assert.ok(capPlan.argv.includes('--disable-slash-commands'));
-  assert.equal(capPlan.argv[capPlan.argv.indexOf('--resume') + 1], 'ses-prior-1');
-  assert.equal(capPlan.argv[capPlan.argv.indexOf('--model') + 1], 'claude-fable-5-2');
-  assert.equal(capPlan.argv[capPlan.argv.indexOf('--effort') + 1], 'high');
-  assert.equal(resultPlan.status, 'completed');
-  assert.equal(resultPlan.sessionId, 'ses-claude-1');
-  assert.equal(resultPlan.totalCostUsd, 0.123);
-  assert.equal(resultPlan.readOnlyViolation, false);
+  const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+  return { outDir, result: read(path.join(outDir, 'result.json')), capture: read(process.env.CAPTURE_FILE) };
+}
+const flag = (argv, name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : null);
+/** Classify a failed relay result as the recovery policy does. */
+function classify(result) {
+  const details = failureDetails(result, 'relay', result.error, 'main');
+  return { failureClass: details.failureClass, eligible: isRateLimitedFailoverEligible({ result, failure: 'relay', failureDetails: details }) };
+}
 
-  // Dispatch (code/PR) path: MUST set CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
-  process.env.CAPTURE_FILE = captureDispatch;
-  const outDispatch = path.join(scratch, 'out-claude-dispatch');
-  const disp = await dispatch({ role: 'main', who: { implementer: 'claude', dials: { model: 'claude-fable-5-2' } }, brief: 'Review code.', cwd: repo, outDir: outDispatch, timeout: '10s' });
-  assert.equal(disp.text, '{"ok":true}');
-  const capDisp = JSON.parse(fs.readFileSync(captureDispatch, 'utf8'));
-  assert.equal(capDisp.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, '1', 'code/PR dispatch must disable CLAUDE.md');
-  assert.equal(capDisp.env.DEBATE_CHILD, '1');
+test('Claude golden: plan keeps CLAUDE.md while dispatch suppresses it; plan mode, MCP deny, and resume match', async () => {
+  const cwd = makeRepo(path.join(scratch, 'claude-repo'));
+  const own = await withEnv({ CLAUDECODE: '1' }, () => launch('claude', { cwd, dials: { model: 'claude-fable-5-2', effort: 'high' }, extraArgs: ['--session', 'ses-prior-1'] }));
+  assert.deepEqual(own.capture.env, { DEBATE_CHILD: '1', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: null, CLAUDECODE: null }, 'the plan path keeps CLAUDE.md, and CLAUDECODE is stripped');
+  assert.equal(own.capture.settings.disableClaudeAiConnectors, true);
+  for (const [name, value] of Object.entries({ '--permission-mode': 'plan', '--tools': 'Read,Glob,Grep,WebSearch', '--disallowedTools': 'mcp__*', '--resume': 'ses-prior-1', '--model': 'claude-fable-5-2', '--effort': 'high' })) assert.equal(flag(own.capture.argv, name), value, name);
+  for (const name of ['--strict-mcp-config', '--disable-slash-commands']) assert.ok(own.capture.argv.includes(name), name);
+  const { status, sessionId, totalCostUsd, readOnlyViolation } = own.result;
+  assert.deepEqual({ status, sessionId, totalCostUsd, readOnlyViolation }, { status: 'completed', sessionId: 'ses-claude-1', totalCostUsd: 0.123, readOnlyViolation: false });
+
+  const { env } = (await launch('claude', { cwd, dispatched: true })).capture;
+  assert.equal(env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, '1', 'code/PR dispatch must disable CLAUDE.md');
+  assert.equal(env.DEBATE_CHILD, '1');
 });
 
-test('Claude golden: dirty-worktree fingerprinting detects mutation of an already-dirty file and classifies error results', async () => {
-  const repo = makeRepo('claude-dirty-repo');
-  const dirtyFile = path.join(repo, 'app.js');
+test('Claude golden: changing a file that was already dirty is a read-only violation, and an error result keeps its rate limit', async () => {
+  const cwd = makeRepo(path.join(scratch, 'claude-dirty-repo')), dirtyFile = path.join(cwd, 'app.js');
   fs.writeFileSync(dirtyFile, 'export const x = 2; // already dirty\n');
-  const outDir = path.join(scratch, 'out-claude-dirty');
-  fs.mkdirSync(outDir, { recursive: true });
-  const briefPath = path.join(outDir, 'brief.md');
-  fs.writeFileSync(briefPath, 'Review.');
-  process.env.CAPTURE_FILE = path.join(scratch, 'cap-claude-dirty.json');
-  process.env.MUTATE_FILE = dirtyFile;
-  try {
-    const r = await runRelay({ implementer: 'claude', dials: {}, briefPath, cwd: repo, outDir, timeout: '10s' });
-    assert.equal(r.result.readOnlyViolation, true, 'mutating an already-dirty file must trip readOnlyViolation');
-  } finally {
-    delete process.env.MUTATE_FILE;
-  }
+  const mutated = await withEnv({ MUTATE_FILE: dirtyFile }, () => launch('claude', { cwd }));
+  assert.equal(mutated.result.readOnlyViolation, true);
 
-  // Error result classification contract with recovery.mjs
-  const errDir = path.join(scratch, 'out-claude-err');
-  fs.mkdirSync(errDir, { recursive: true });
-  const errBrief = path.join(errDir, 'brief.md');
-  fs.writeFileSync(errBrief, 'Review.');
-  process.env.CLAUDE_ERROR_RESULT = '1';
-  try {
-    const r = await runRelay({ implementer: 'claude', dials: {}, briefPath: errBrief, cwd: repo, outDir: errDir, timeout: '10s' });
-    assert.equal(r.result.status, 'failed');
-    assert.match(r.result.error, /^claude returned an error result\b/);
-    const details = failureDetails(r.result, 'relay', r.result.error, 'main');
-    assert.equal(details.failureClass, 'rate_limited');
-    assert.equal(isRateLimitedFailoverEligible({ result: r.result, failure: 'relay', failureDetails: details }), true);
-  } finally {
-    delete process.env.CLAUDE_ERROR_RESULT;
+  const { result } = await withEnv({ CLAUDE_ERROR_RESULT: '1' }, () => launch('claude', { cwd }));
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /^claude returned an error result\b/);
+  assert.deepEqual(classify(result), { failureClass: 'rate_limited', eligible: true });
+});
+
+test('Codex golden: fresh, dispatched and resumed reviewers are isolated and read-only, and ignore the user config and project docs', async () => {
+  const repo = makeRepo(path.join(scratch, 'codex-repo')), outside = path.join(scratch, 'codex-nonrepo');
+  fs.mkdirSync(outside);
+  for (const [shape, options] of Object.entries({
+    fresh: { cwd: repo }, dispatched: { cwd: repo, dispatched: true }, resumed: { cwd: outside, extraArgs: ['--session', 'thr-codex-1', '--skip-git-repo-check'] },
+  })) {
+    const { capture: { argv, env }, result } = await launch('codex', { dials: { model: 'gpt-6.2-sol', effort: 'high' }, ...options });
+    assert.equal(env.DEBATE_CHILD, '1', shape);
+    assert.notEqual(env.HOME, process.env.HOME, `${shape}: Codex must run with an isolated HOME`);
+    assert.ok(argv.includes('--ignore-user-config'), shape);
+    assert.equal(flag(argv, '-s'), 'read-only', shape);
+    assert.equal(flag(argv, '-m'), 'gpt-6.2-sol', shape);
+    assert.equal(argv.filter(arg => arg === 'project_doc_max_bytes=0').length, 1, shape);
+    assert.equal(argv[argv.indexOf('project_doc_max_bytes=0') - 1], '-c', shape);
+    assert.equal(argv.includes('--skip-git-repo-check'), shape === 'resumed', shape);
+    for (const [name, value] of Object.entries({ status: 'completed', finalMessage: '{"ok":true}', threadId: 'thr-codex-1', noProjectDoc: true, ignoreUserConfig: true, ...(options.cwd === repo ? { touchedFiles: [] } : {}) })) assert.deepEqual(result[name], value, `${shape}: ${name}`);
+    if (shape !== 'resumed') continue;
+    const resumeAt = argv.indexOf('resume');
+    assert.equal(argv[resumeAt + 1], 'thr-codex-1');
+    assert.ok(argv.indexOf('-s') < resumeAt, '-s must come before resume');
+    argv.forEach((arg, i) => { if (arg === '-c') assert.ok(i > resumeAt, `every -c must come after resume (found at ${i})`); });
   }
 });
 
-test('Codex golden: fresh and resume argv order, isolation, ignore-user-config, and conditional skip-git-repo-check', async () => {
-  const repo = makeRepo('codex-repo');
-  const nonRepo = path.join(scratch, 'codex-nonrepo');
-  fs.mkdirSync(nonRepo, { recursive: true });
-
-  // Fresh in repo (no --skip-git-repo-check)
-  const outFresh = path.join(scratch, 'out-codex-fresh');
-  fs.mkdirSync(outFresh, { recursive: true });
-  const briefFresh = path.join(outFresh, 'brief.md');
-  fs.writeFileSync(briefFresh, 'Review repo.');
-  const capFreshFile = path.join(scratch, 'cap-codex-fresh.json');
-  process.env.CAPTURE_FILE = capFreshFile;
-  const rFresh = await runRelay({ implementer: 'codex', dials: { model: 'gpt-6.2-sol', effort: 'high' }, briefPath: briefFresh, cwd: repo, outDir: outFresh, timeout: '10s' });
-  assert.equal(rFresh.exitCode, 0, rFresh.stderrTail);
-  const capFresh = JSON.parse(fs.readFileSync(capFreshFile, 'utf8'));
-  assert.equal(capFresh.env.DEBATE_CHILD, '1');
-  assert.notEqual(capFresh.env.HOME, process.env.HOME, 'Codex must run with isolated fake HOME');
-  assert.ok(capFresh.argv.includes('--ignore-user-config'));
-  assert.equal(capFresh.argv[capFresh.argv.indexOf('-s') + 1], 'read-only');
-  assert.equal(capFresh.argv.includes('--skip-git-repo-check'), false);
-  assert.equal(rFresh.result.threadId, 'thr-codex-1');
-
-  // Resume with --skip-git-repo-check: -s MUST precede resume, all -c MUST follow resume
-  const outResume = path.join(scratch, 'out-codex-resume');
-  fs.mkdirSync(outResume, { recursive: true });
-  const briefResume = path.join(outResume, 'brief.md');
-  fs.writeFileSync(briefResume, 'Delta review.');
-  const capResumeFile = path.join(scratch, 'cap-codex-resume.json');
-  process.env.CAPTURE_FILE = capResumeFile;
-  const rRes = await runRelay({
-    implementer: 'codex',
-    dials: { model: 'gpt-6.2-sol', effort: 'medium' },
-    briefPath: briefResume,
-    cwd: nonRepo,
-    outDir: outResume,
-    timeout: '10s',
-    extraArgs: ['--session', 'thr-codex-1', '--skip-git-repo-check'],
-  });
-  assert.equal(rRes.exitCode, 0, rRes.stderrTail);
-  const capRes = JSON.parse(fs.readFileSync(capResumeFile, 'utf8'));
-  const resumeIdx = capRes.argv.indexOf('resume');
-  assert.ok(resumeIdx > 0);
-  assert.equal(capRes.argv[resumeIdx + 1], 'thr-codex-1');
-  const sIdx = capRes.argv.indexOf('-s');
-  assert.ok(sIdx > 0 && sIdx < resumeIdx, '-s must come before resume');
-  assert.equal(capRes.argv[sIdx + 1], 'read-only');
-  for (let i = 0; i < capRes.argv.length; i++) {
-    if (capRes.argv[i] === '-c') assert.ok(i > resumeIdx, `every -c must come after resume (found at ${i})`);
+test('OpenCode golden: 2.x runs isolated on a private server with only the kept plugins; 1.x takes --variant, and dispatch turns project config off', async () => {
+  const cwd = makeRepo(path.join(scratch, 'oc-repo')), model = 'cloudflare/@cf/meta/llama', head = git(cwd, 'rev-parse', 'HEAD');
+  for (const isolated of [true, false]) for (const dispatched of [false, true]) {
+    const inherited = isolated ? { OPENCODE_CONFIG: '/should/be/stripped.json', OPENCODE_CONFIG_CONTENT: '{"bad":true}' } : {};
+    const label = `${isolated ? '2.x' : '1.x'}${dispatched ? ' dispatched' : ''}`;
+    const { capture: { argv, env, plugins }, result } = await withEnv({ FAKE_OC_VERSION: isolated ? '2.2.5' : '1.17.13', ...inherited }, () => launch('opencode', { cwd, dispatched, dials: { model, variant: 'high' } }));
+    assert.equal(env.DEBATE_CHILD, '1', label);
+    assert.equal(env.PWD, cwd, label);
+    if (isolated) assert.deepEqual([env.OPENCODE_CONFIG, env.OPENCODE_CONFIG_CONTENT, env.OPENCODE_DISABLE_CLAUDE_CODE], [null, null, '1'], label);
+    if (isolated || dispatched) assert.equal(env.OPENCODE_DISABLE_PROJECT_CONFIG, '1', label);
+    assert.equal(flag(argv, '--model'), isolated ? `${model}#high` : model, label);
+    assert.equal(flag(argv, '--variant'), isolated ? null : 'high', label);
+    assert.equal(flag(argv, '--agent'), 'plan', label);
+    assert.equal(argv.includes('--standalone'), isolated, label);
+    assert.equal(argv.includes('--auto'), false, label);
+    assert.deepEqual(plugins, isolated ? ['kept-provider.js'] : null, label);
+    for (const [name, value] of Object.entries({ status: 'completed', finalMessage: '{"ok":true}', sessionId: 'ses-oc-1', cost: 0.05, isolated, keptPlugins: isolated ? [keptPlugin] : [] })) assert.deepEqual(result[name], value, `${label}: ${name}`);
+    assert.notEqual(result.readOnlyViolation, true, label);
+    assert.deepEqual([git(cwd, 'status', '--porcelain'), git(cwd, 'rev-parse', 'HEAD')], ['', head], label);
   }
-  assert.ok(capRes.argv.includes('--skip-git-repo-check'));
 });
 
-test('OpenCode golden: 2.x strips inherited OPENCODE_CONFIG*, sets PWD & OPENCODE_DISABLE_CLAUDE_CODE; 1.x uses --variant & dispatch disables project config', async () => {
-  const repo = makeRepo('oc-repo');
-  const kept = path.join(scratch, 'kept-provider.js');
-  fs.writeFileSync(kept, 'export default { id: "prov" };\n');
-  const cfgDir = path.join(process.env.XDG_CONFIG_HOME, 'cross-agent-review');
-  fs.mkdirSync(cfgDir, { recursive: true });
-  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ version: 'cross-agent-review.config.v1', opencodeKeepPlugins: [kept] }));
-
-  // 2.x isolated
-  const cap2File = path.join(scratch, 'cap-oc-2.json');
-  process.env.CAPTURE_FILE = cap2File;
-  process.env.FAKE_OC_VERSION = '2.2.5';
-  process.env.OPENCODE_CONFIG = '/should/be/stripped.json';
-  process.env.OPENCODE_CONFIG_CONTENT = '{"bad":true}';
-  resetOpencodeMajor();
-  try {
-    const out2 = path.join(scratch, 'out-oc-2');
-    fs.mkdirSync(out2, { recursive: true });
-    const brief2 = path.join(out2, 'brief.md');
-    fs.writeFileSync(brief2, 'Review.');
-    const r2 = await runRelay({ implementer: 'opencode', dials: { model: 'prov/mod', variant: 'high' }, briefPath: brief2, cwd: repo, outDir: out2, timeout: '10s' });
-    assert.equal(r2.exitCode, 0, r2.stderrTail);
-    const cap2 = JSON.parse(fs.readFileSync(cap2File, 'utf8'));
-    assert.equal(cap2.env.DEBATE_CHILD, '1');
-    assert.equal(cap2.env.PWD, repo);
-    assert.equal(cap2.env.OPENCODE_CONFIG, null);
-    assert.equal(cap2.env.OPENCODE_CONFIG_CONTENT, null);
-    assert.equal(cap2.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1');
-    assert.equal(cap2.env.OPENCODE_DISABLE_CLAUDE_CODE, '1');
-    assert.deepEqual(cap2.plugins, ['kept-provider.js']);
-    assert.ok(cap2.argv.includes('--standalone'));
-    assert.equal(cap2.argv[cap2.argv.indexOf('--model') + 1], 'prov/mod#high');
-    assert.equal(cap2.argv.includes('--auto'), false);
-    assert.equal(r2.result.sessionId, 'ses-oc-1');
-    assert.equal(r2.result.cost, 0.05);
-  } finally {
-    delete process.env.OPENCODE_CONFIG;
-    delete process.env.OPENCODE_CONFIG_CONTENT;
+test('only a confirmed OpenCode 1.x drops isolation; an unreadable version still asks the relay for it', async () => {
+  const isolated = ['--isolated', '--keep-plugin', keptPlugin];
+  for (const [version, args] of [['1.17.13', []], ['2.2.5', isolated], ['unreadable', isolated]]) {
+    await withEnv({ FAKE_OC_VERSION: version }, () => { resetOpencodeMajor(); assert.deepEqual(isolationArgs('opencode'), args, version); });
   }
+  assert.deepEqual(isolationArgs('codex'), []);
+});
 
-  // 1.x dispatch
-  const cap1File = path.join(scratch, 'cap-oc-1.json');
-  process.env.CAPTURE_FILE = cap1File;
-  process.env.FAKE_OC_VERSION = '1.17.13';
-  resetOpencodeMajor();
-  const out1 = path.join(scratch, 'out-oc-1');
-  const d1 = await dispatch({ role: 'main', who: { implementer: 'opencode', dials: { model: 'prov/mod', variant: 'low' } }, brief: 'Review.', cwd: repo, outDir: out1, timeout: '10s' });
-  assert.equal(d1.text, '{"ok":true}');
-  const cap1 = JSON.parse(fs.readFileSync(cap1File, 'utf8'));
-  assert.equal(cap1.env.PWD, repo);
-  assert.equal(cap1.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1', 'dispatch on 1.x must disable project config');
-  assert.equal(cap1.argv.includes('--standalone'), false);
-  assert.equal(cap1.argv[cap1.argv.indexOf('--model') + 1], 'prov/mod');
-  assert.equal(cap1.argv[cap1.argv.indexOf('--variant') + 1], 'low');
-  assert.equal(cap1.argv.includes('--auto'), false);
+test('OpenCode reports a summed cost only when every started step finished', async () => {
+  const cwd = makeRepo(path.join(scratch, 'cost-repo'));
+  const step = cost => [{ type: 'step_start', part: {} }, { type: 'step_finish', part: { cost } }];
+  // 2.x emits no step_finish for a run's final step, so a partial sum would undercount: report it unknown.
+  for (const [events, cost] of [[[...step(0.25), ...step(0.5)], 0.75], [[...step(0.25), { type: 'step_start', part: {} }], null]]) {
+    const { result } = await withEnv({ FAKE_STEPS: JSON.stringify(events) }, () => launch('opencode', { cwd, dials: { model: 'prov/mod' } }));
+    assert.equal(result.cost, cost);
+  }
 });
 
 test('web lookup: own work may open pages, other people\'s pull requests may only search, and the option turns both off', async () => {
-  const repo = makeRepo('web-repo');
-  const cfg = path.join(process.env.XDG_CONFIG_HOME, 'cross-agent-review', 'config.json');
-  fs.mkdirSync(path.dirname(cfg), { recursive: true });
-  let count = 0;
-  const launch = async (implementer, web, version) => {
-    process.env.CAPTURE_FILE = path.join(scratch, `cap-web-${count}.json`);
-    process.env.FAKE_OC_VERSION = version || '';
-    resetOpencodeMajor();
-    await dispatch({ role: 'main', who: { implementer, dials: implementer === 'opencode' ? { model: 'prov/mod' } : {} }, brief: 'Review.', cwd: repo, outDir: path.join(scratch, `out-web-${count++}`), timeout: '10s', web });
-    return JSON.parse(fs.readFileSync(process.env.CAPTURE_FILE, 'utf8'));
-  };
-  const flag = (argv, name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : null);
-  const codexSearch = argv => argv.find(arg => arg.startsWith('web_search=')) ?? null;
+  const cwd = makeRepo(path.join(scratch, 'web-repo'));
+  const received = async (implementer, web, env = {}) => (await withEnv(env, () => launch(implementer, { cwd, web, dispatched: true, dials: implementer === 'opencode' ? { model: 'prov/mod' } : {} }))).capture;
+  const codexSearch = ({ argv }) => argv.find(arg => arg.startsWith('web_search=')) ?? null;
   const denied = capture => capture.config?.permissions.map(rule => { assert.deepEqual([rule.resource, rule.effect], ['*', 'deny']); return rule.action; }) ?? null;
   for (const [enabled, web, claude, codex, opencode] of [
     [true, 'full', ['Read,Glob,Grep,WebSearch,WebFetch', 'WebSearch,WebFetch'], null, null],
@@ -385,45 +279,27 @@ test('web lookup: own work may open pages, other people\'s pull requests may onl
     [true, undefined, ['Read,Glob,Grep,WebSearch', 'WebSearch'], 'web_search=cached', ['edit', 'webfetch', 'shell']],
     [false, 'full', ['Read,Glob,Grep', null], 'web_search=disabled', ['edit', 'webfetch', 'websearch', 'shell']],
   ]) {
-    fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-agent-review.config.v1', options: { webLookup: enabled } }));
+    configure({ options: { webLookup: enabled } });
     const label = `${enabled} ${web}`;
-    const { argv } = await launch('claude', web);
+    const { argv } = await received('claude', web);
     assert.deepEqual([flag(argv, '--tools'), flag(argv, '--allowedTools')], claude, label);
-    assert.equal(codexSearch((await launch('codex', web)).argv), codex, label);
-    assert.deepEqual(denied(await launch('opencode', web, '2.2.5')), opencode, label);
-    process.env.OPENCODE_CONFIG_CONTENT = '{"model":"kept","agent":{"plan":{"permission":{"bash":"allow","*":"allow"}}}}';
-    process.env.OPENCODE_PERMISSION = '{"webfetch":"allow","read":{"*.env":"deny"}}';
-    const v1 = (await launch('opencode', web, '1.17.13')).env;
-    delete process.env.OPENCODE_CONFIG_CONTENT;
-    delete process.env.OPENCODE_PERMISSION;
+    assert.equal(codexSearch(await received('codex', web)), codex, label);
+    assert.deepEqual(denied(await received('opencode', web, { FAKE_OC_VERSION: '2.2.5' })), opencode, label);
+    const { env: v1 } = await received('opencode', web, { FAKE_OC_VERSION: '1.17.13',
+      OPENCODE_CONFIG_CONTENT: '{"model":"kept","agent":{"plan":{"permission":{"bash":"allow","*":"allow"}}}}', OPENCODE_PERMISSION: '{"webfetch":"allow","read":{"*.env":"deny"}}' });
     const rules = opencode && Object.fromEntries(['task', ...opencode].map(tool => [tool === 'shell' ? 'bash' : tool, 'deny']));
     assert.deepEqual(JSON.parse(v1.OPENCODE_PERMISSION), rules ? { read: { '*.env': 'deny' }, ...rules } : { webfetch: 'allow', read: { '*.env': 'deny' } }, `${label}: the user's own rules stay`);
     assert.equal(v1.OPENCODE_CONFIG_CONTENT, JSON.stringify({ model: 'kept', agent: { plan: { permission: rules ? { '*': 'allow', ...rules } : { bash: 'allow', '*': 'allow' } } } }), `${label}: denials come last`);
   }
-  fs.writeFileSync(cfg, JSON.stringify({ version: 'cross-agent-review.config.v1' }));
-  process.env.DEBATE_WEB_LOOKUP = '0';
-  try {
-    assert.equal(codexSearch((await launch('codex', 'full')).argv), 'web_search=disabled', 'the environment overrides the config');
-    const brief = JSON.parse((await relayAgy('web-off', repo, { web: 'full' })).capture.stdin).message.content;
-    assert.match(brief, /^Web lookup is turned off\. Do not use web search .*\n\nReview "this"\nplan\.$/, 'agy keeps its search tool, so its brief forbids it');
-  }
-  finally { delete process.env.DEBATE_WEB_LOOKUP; delete process.env.FAKE_OC_VERSION; resetOpencodeMajor(); }
+  configure();
+  assert.equal(codexSearch(await received('codex', 'full', { DEBATE_WEB_LOOKUP: '0' })), 'web_search=disabled', 'the environment overrides the config');
+  const agy = await withEnv({ DEBATE_WEB_LOOKUP: '0' }, () => launch('agy', { cwd, web: 'full' }));
+  assert.match(JSON.parse(agy.capture.stdin).message.content, /^Web lookup is turned off\. Do not use web search .*\n\nReview "this"\nplan\.$/, 'agy keeps its search tool, so its brief forbids it');
 });
 
-async function relayAgy(name, cwd, options = {}) {
-  const outDir = path.join(scratch, `out-agy-${name}`);
-  fs.mkdirSync(outDir, { recursive: true });
-  const briefPath = path.join(outDir, 'brief.md');
-  fs.writeFileSync(briefPath, 'Review "this"\nplan.');
-  process.env.CAPTURE_FILE = path.join(scratch, `cap-agy-${name}.json`);
-  const run = await runRelayAsync({ implementer: 'agy', dials: {}, briefPath, cwd, outDir, timeout: '10s', ...options });
-  return { run, outDir, capture: JSON.parse(fs.readFileSync(process.env.CAPTURE_FILE, 'utf8')) };
-}
-
 test('Antigravity golden: stream-json brief, deny rules, own config directory, and usage summed from this run\'s steps', async () => {
-  const { run, outDir, capture } = await relayAgy('fresh', makeRepo('agy-repo'), { dials: { model: 'gemini-4-carbon', effort: 'high' }, env: { ANTIGRAVITY_CONVERSATION_ID: 'host-session' } });
+  const { result, outDir, capture } = await launch('agy', { cwd: makeRepo(path.join(scratch, 'agy-repo')), dials: { model: 'gemini-4-carbon', effort: 'high' }, env: { ANTIGRAVITY_CONVERSATION_ID: 'host-session' } });
   assert.deepEqual(capture.hostSession, [], 'a reviewer launched from an Antigravity host must not join its session');
-  assert.equal(run.exitCode, 0, run.stderrTail);
   assert.deepEqual(capture.argv, [
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
     '--settings', path.join(outDir, 'profile.json'), `--gemini_dir=${path.join(process.env.DEBATE_HOME, 'agy-home')}`,
@@ -433,57 +309,50 @@ test('Antigravity golden: stream-json brief, deny rules, own config directory, a
   assert.equal(capture.child, '1', 'the reviewer must be exempt from cross-agent-review hooks');
   for (const tool of ['write_file', 'command', 'unsandboxed', 'read_url', 'execute_url', 'download_url', 'mcp']) assert.ok(capture.settings.permissions.deny.includes(`${tool}(*)`), tool);
   assert.deepEqual(capture.settings.permissions.allow, ['read_file(*)']);
-  assert.equal(run.result.status, 'completed');
-  assert.equal(run.result.readOnlyViolation, false);
-  assert.equal(run.result.finalMessage, '{"ok":true}\n');
+  assert.equal(result.status, 'completed');
+  assert.equal(result.readOnlyViolation, false);
+  assert.equal(result.finalMessage, '{"ok":true}\n');
   const usage = usageFromRelayDir('agy', outDir);
   assert.equal(usage.sessionId, '6d3b93fd-7a39-4799-a0bc-62cff690cec2');
   assert.deepEqual(usage.usage, { input: 2240 + 18338 + 2151 + 18531, cacheRead: 18338 + 18531, output: 45 + 144 }, 'the result event also counts earlier rounds');
 });
 
 test('Antigravity golden: a session resumes as a conversation in the same config directory', async () => {
-  const repo = makeRepo('agy-resume-repo');
-  const first = await relayAgy('round1', repo);
-  const second = await relayAgy('round2', repo, { extraArgs: ['--session', first.run.result.sessionId] });
-  assert.deepEqual(second.capture.argv.slice(-2), ['--conversation', first.run.result.sessionId]);
+  const cwd = makeRepo(path.join(scratch, 'agy-resume-repo'));
+  const first = await launch('agy', { cwd });
+  const second = await launch('agy', { cwd, extraArgs: ['--session', first.result.sessionId] });
+  assert.deepEqual(second.capture.argv.slice(-2), ['--conversation', first.result.sessionId]);
   const geminiDir = ({ capture }) => capture.argv.find(arg => arg.startsWith('--gemini_dir='));
   assert.equal(geminiDir(first), geminiDir(second));
-  assert.equal(second.run.result.resumed, true);
+  assert.equal(second.result.resumed, true);
 });
 
 test('Antigravity golden: only a quota error is eligible for failover, and an empty answer is a failure', async () => {
-  const repo = makeRepo('agy-error-repo');
-  const base = { conversation_id: '', status: 'ERROR', response: '' };
-  const classify = async (name, result) => {
-    process.env.FAKE_AGY_RESULT = JSON.stringify(result);
-    try {
-      const { run } = await relayAgy(name, repo);
-      assert.equal(run.result.status, 'failed', name);
-      const details = failureDetails(run.result, 'relay', run.result.error, 'main');
-      return { error: run.result.error, eligible: isRateLimitedFailoverEligible({ result: run.result, failure: 'relay', failureDetails: details }) };
-    } finally { delete process.env.FAKE_AGY_RESULT; }
-  };
-  assert.equal((await classify('quota-text', { ...base, error: 'quota exceeded for this model' })).eligible, true);
-  assert.equal((await classify('quota-object', { ...base, error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'try again later' } })).eligible, true);
-  const model = await classify('bad-model', { ...base, error: 'invalid model selection (--model "nope"): model nope is not recognized' });
-  assert.equal(model.eligible, false);
-  assert.match(model.error, /agy returned status ERROR: invalid model selection/);
-  const empty = await classify('empty', { ...base, status: 'SUCCESS', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] });
-  assert.equal(empty.eligible, false);
-  assert.match(empty.error, /empty response; denied actions: read_file$/);
+  const cwd = makeRepo(path.join(scratch, 'agy-error-repo'));
+  for (const [label, answer, eligible, error] of [
+    ['quota text', { error: 'quota exceeded for this model' }, true, /quota exceeded/],
+    ['quota object', { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'try again later' } }, true, /RESOURCE_EXHAUSTED|try again later/],
+    ['bad model', { error: 'invalid model selection (--model "nope"): model nope is not recognized' }, false, /agy returned status ERROR: invalid model selection/],
+    ['empty', { status: 'SUCCESS', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] }, false, /empty response; denied actions: read_file$/],
+  ]) {
+    const { result } = await withEnv({ FAKE_AGY_RESULT: JSON.stringify({ conversation_id: '', status: 'ERROR', response: '', ...answer }) }, () => launch('agy', { cwd }));
+    assert.equal(result.status, 'failed', label);
+    assert.equal(classify(result).eligible, eligible, label);
+    assert.match(result.error, error, label);
+  }
 });
 
 test('Antigravity refuses a checkout whose own hooks, MCP servers or plugins it would start', async () => {
-  const repo = makeRepo('agy-hooks-repo');
+  const repo = makeRepo(path.join(scratch, 'agy-hooks-repo'));
   const nested = path.join(repo, 'pkg', 'src');
   fs.mkdirSync(nested, { recursive: true });
   fs.mkdirSync(path.join(repo, '.agents', 'skills'), { recursive: true });
-  assert.equal((await relayAgy('skills-only', nested)).run.result.status, 'completed', 'skills start nothing');
+  assert.equal((await launch('agy', { cwd: nested })).result.status, 'completed', 'skills start nothing');
   for (const rel of ['.agents/hooks.json', '_agent/mcp_config.json', 'pkg/.agent/plugins/p/plugin.json']) {
     const file = path.join(repo, rel);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '{}');
-    await assert.rejects(relayAgy('refused', nested), /agy refused: .*no way to turn them off/, rel);
+    await assert.rejects(launch('agy', { cwd: nested }), /agy refused: .*no way to turn them off/, rel);
     fs.rmSync(file);
     if (rel.includes('plugins')) fs.rmSync(path.join(repo, 'pkg/.agent'), { recursive: true });
   }

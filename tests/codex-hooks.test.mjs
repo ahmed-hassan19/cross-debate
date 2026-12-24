@@ -14,7 +14,7 @@ const others = [
   { key: 'plugin', command: command('Stop'), source: 'plugin', currentHash: 'sha256:p', trustStatus: 'untrusted' },
 ];
 
-/** A fake app-server: `lists` answers successive hooks/list calls; `reply` overrides any response. */
+/** A fake app-server: `lists` answers successive hooks/list calls; `reply` overrides any response. An é arrives in two chunks. */
 function appServer({ lists = [], reply = () => undefined } = {}) {
   const child = new EventEmitter();
   child.stdout = new PassThrough();
@@ -29,7 +29,9 @@ function appServer({ lists = [], reply = () => undefined } = {}) {
       else if (message.method === 'hooks/list') response = { id: message.id, result: { data: [{ hooks: lists.shift() ?? [] }] } };
       else if (message.method === 'config/batchWrite') response = { id: message.id, result: { status: 'ok' } };
     }
-    if (response) queueMicrotask(() => child.stdout.write(`${JSON.stringify(response)}\n`));
+    if (!response) return;
+    const bytes = Buffer.from(`${JSON.stringify(response)}\n`), split = bytes.indexOf('é') + 1;
+    queueMicrotask(() => { child.stdout.write(bytes.subarray(0, split)); child.stdout.write(bytes.subarray(split)); });
   } };
   child.kill = () => { child.killed = true; };
   return child;
@@ -59,18 +61,16 @@ test('skips the write when every owned hook is already trusted', async () => {
   assert.ok(!methods(child).includes('config/batchWrite'));
 });
 
-test('reports pending keys when the confirming list still shows a hook untrusted', async () => {
-  const child = appServer({ lists: [EVENTS.map(event => hook(event)), EVENTS.map(event => hook(event, event === 'Stop' ? 'untrusted' : 'trusted'))] });
-  assert.deepEqual(await trustCodexHooks({ commands, spawnImpl: () => child }), { ok: false, pending: [hook('Stop').key], missing: [] });
-});
-
-test('reports missing events for an empty list, a partial list, and a hook that disappears between lists', async () => {
-  const run = lists => trustCodexHooks({ commands, spawnImpl: () => appServer({ lists }) });
-  assert.deepEqual(await run([[], []]), { ok: false, pending: [], missing: EVENTS });
-  const partial = EVENTS.slice(0, 2).map(event => hook(event, 'trusted'));
-  assert.deepEqual(await run([partial, partial]), { ok: false, pending: [], missing: ['UserPromptSubmit', 'Stop'] });
-  assert.deepEqual(await run([EVENTS.map(event => hook(event)), EVENTS.slice(1).map(event => hook(event, 'trusted'))]),
-    { ok: false, pending: [], missing: ['PreToolUse'] });
+test('reports hooks that the confirming list shows untrusted, and those missing from either list', async () => {
+  const listed = (events, trustStatus) => events.map(event => hook(event, trustStatus));
+  const partial = listed(EVENTS.slice(0, 2), 'trusted');
+  for (const [name, lists, pending, missing] of [
+    ['still untrusted', [listed(EVENTS), [...listed(EVENTS.slice(0, 3), 'trusted'), hook('Stop')]], [hook('Stop').key], []],
+    ['empty lists', [[], []], [], EVENTS],
+    ['partial lists', [partial, partial], [], ['UserPromptSubmit', 'Stop']],
+    ['gone from the second list', [listed(EVENTS), listed(EVENTS.slice(1), 'trusted')], [], ['PreToolUse']],
+    ['only in the second list', [listed(EVENTS.slice(1)), listed(EVENTS, 'trusted')], [], ['PreToolUse']],
+  ]) assert.deepEqual(await trustCodexHooks({ commands, spawnImpl: () => appServer({ lists }) }), { ok: false, pending, missing }, name);
 });
 
 test('resolves null without throwing on spawn error, JSON-RPC error, unexpected shape, and timeout', async () => {
@@ -96,18 +96,7 @@ test('status is read-only and reports every event missing for an empty list', as
 
 test('decodes a multibyte character split across stdout chunks', async () => {
   const unicode = event => `node "/home/José/.codex/skills/cross-agent-review/scripts/debate.mjs" hook codex ${event}`;
-  const child = new EventEmitter();
-  child.stdout = new PassThrough();
-  child.stdin = { write: line => {
-    const message = JSON.parse(line);
-    if (message.method === 'initialize') queueMicrotask(() => child.stdout.write(`${JSON.stringify({ id: message.id, result: {} })}\n`));
-    if (message.method !== 'hooks/list') return;
-    const hooks = EVENTS.map(event => ({ key: `/home/José/${event}`, command: unicode(event), source: 'user', trustStatus: 'trusted' }));
-    const bytes = Buffer.from(`${JSON.stringify({ id: message.id, result: { data: [{ hooks }] } })}\n`);
-    const split = bytes.indexOf(Buffer.from('é')) + 1;
-    queueMicrotask(() => { child.stdout.write(bytes.subarray(0, split)); child.stdout.write(bytes.subarray(split)); });
-  } };
-  child.kill = () => {};
+  const child = appServer({ lists: [EVENTS.map(event => hook(event, 'trusted', { key: `/home/José/${event}`, command: unicode(event) }))] });
   const status = await codexHookStatus({ owns: text => EVENTS.map(unicode).includes(text), events: EVENTS, spawnImpl: () => child });
   assert.deepEqual(status.missing, []);
   assert.equal(status.hooks[0].key, '/home/José/PreToolUse');

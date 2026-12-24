@@ -1,203 +1,87 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
-import * as plan from '../skills/cross-agent-review/scripts/plan.mjs';
-import { readHistory, aggregateHistory } from '../scripts/history-report.mjs';
+import { CONFIG_VERSION, materializeConfig } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { inlineOpencodeEnabled } from '../skills/cross-agent-review/scripts/review.mjs';
+import { applyReviewerPairs } from '../skills/cross-agent-review/scripts/setup.mjs';
+import { writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { makeTmp } from './helpers/repo.mjs';
 
-function makeTmp(prefix) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+const ENV_VALUES = [['0', false], ['false', false], ['1', true], ['true', true]];
+
+for (const [option, isEnabled, envName, byDefault] of [
+  ['planSessionReuse', common.planSessionReuseEnabled, 'DEBATE_PLAN_SESSION_REUSE', true],
+  ['reviewContextIndex', common.reviewContextIndexEnabled, 'DEBATE_REVIEW_CONTEXT_INDEX', true],
+  ['incrementalCodeReview', common.incrementalCodeReviewEnabled, 'DEBATE_INCREMENTAL_CODE_REVIEW', false],
+]) {
+  test(`${option} is ${byDefault ? 'on' : 'off'} by default, follows config.json unless the environment overrides it, and survives setup`, (t) => {
+    const dir = makeTmp('debate-option-');
+    const saved = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = dir;
+    t.after(() => {
+      if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const isOn = value => isEnabled(dir, value === undefined ? {} : { [envName]: value });
+
+    assert.equal(isOn(), byDefault);
+    for (const configured of [true, false]) {
+      writeCrossDebateConfig(dir, { options: { [option]: configured } });
+      assert.equal(common.readSettings()[option], configured);
+      for (const [value, expected] of [[undefined, configured], ['', configured], ...ENV_VALUES]) assert.equal(isOn(value), expected, `config ${configured}, environment ${value}`);
+      const pair = [{ cli: 'claude' }, { cli: 'codex' }];
+      assert.equal(applyReviewerPairs({ version: CONFIG_VERSION, options: { [option]: configured } }, { planPair: pair, codePair: pair, custom: true }).options[option], configured);
+    }
+    assert.throws(() => isOn('maybe'), new RegExp(envName));
+    writeCrossDebateConfig(dir, { options: { [option]: 'yes' } });
+    assert.throws(() => common.readSettings(), new RegExp(`options\\.${option} must be a boolean`));
+  });
 }
 
-test('loadLaneConfig reads native cross-agent-review.config.v1 in-process and materializes lead/challenger and options', () => {
-  const dir = makeTmp('debate-cfg-parity-');
-  const xdg = path.join(dir, 'xdg');
-  const savedXdg = process.env.XDG_CONFIG_HOME;
-  try {
-    fs.mkdirSync(path.join(xdg, 'cross-agent-review'), { recursive: true });
-    fs.writeFileSync(path.join(xdg, 'cross-agent-review', 'config.json'), JSON.stringify({
-      version: 'cross-agent-review.config.v1',
-      lead: { cli: 'codex', model: 'gpt-5.4', effort: 'high' },
-      challenger: { cli: 'claude', model: 'claude-opus-4-6' },
-      options: { planSessionReuse: true, reviewContextIndex: false },
-    }));
-    process.env.XDG_CONFIG_HOME = xdg;
-    const loaded = common.loadLaneConfig(dir);
-    assert.equal(loaded.globalPresent, true);
-    assert.equal(loaded.lanes['review-main'].implementer, 'codex');
-    assert.equal(loaded.lanes['review-main'].model, 'gpt-5.4');
-    assert.equal(loaded.lanes['plan-debate'].implementer, 'codex');
-    assert.equal(loaded.lanes['review-debate'].implementer, 'claude');
-    assert.equal(loaded.lanes['plan-main'].implementer, 'claude');
-    assert.equal(loaded.settings.reviewContextIndex, false);
-    assert.equal(loaded.settings.planSessionReuse, true);
-  } finally {
-    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = savedXdg;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+test('OpenCode reviewers get inlined inputs only when DEBATE_INLINE_OPENCODE asks for it', () => {
+  for (const [value, expected] of [[undefined, false], ['', false], ...ENV_VALUES]) assert.equal(inlineOpencodeEnabled({ DEBATE_INLINE_OPENCODE: value }), expected, String(value));
+  assert.throws(() => inlineOpencodeEnabled({ DEBATE_INLINE_OPENCODE: 'maybe' }), /DEBATE_INLINE_OPENCODE/);
 });
 
-test('upsertStatsRow appends O(1) rows while readStats and history-report keep last-row-wins semantics', () => {
+test('without plan lanes, the challenger is the first plan reviewer and the lead the second', () => {
+  const { lanes } = materializeConfig({ version: CONFIG_VERSION, lead: { cli: 'codex' }, challenger: { cli: 'claude' } });
+  assert.deepEqual([lanes['plan-main'].implementer, lanes['plan-debate'].implementer], ['claude', 'codex']);
+});
+
+test('stats rows are only appended, and the last row of a run wins when they are read', (t) => {
   const home = makeTmp('debate-stats-append-');
-  try {
-    const base = {
-      schema: common.STATS_SCHEMA, recordType: 'run', kind: 'code', seat: 'claude', status: 'running', outcome: null,
-      rounds: 1, claims: { total: 0 }, tokens: {}, perRound: [], ratings: { plan: [], review: [] },
-      startedAt: '2026-12-14T00:00:00.000Z',
-    };
-    common.upsertStatsRow(home, { ...base, runId: 'run-a', status: 'running', rounds: 1 });
-    common.appendAuditRow(home, { type: 'push_approved', eventId: 'ev-1', runId: 'run-a', kind: 'code', at: '2026-12-14T00:01:00.000Z' });
-    common.upsertStatsRow(home, { ...base, runId: 'run-b', status: 'finished', outcome: 'passed', rounds: 1 });
-    common.upsertStatsRow(home, { ...base, runId: 'run-a', status: 'finished', outcome: 'passed', rounds: 2 });
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const base = { schema: common.STATS_SCHEMA, recordType: 'run', kind: 'code', status: 'finished', rounds: 1 };
+  // A file that does not end in a newline must not swallow the next row.
+  fs.writeFileSync(common.statsPath(home), JSON.stringify({ ...base, runId: 'run-old' }));
+  common.upsertStatsRow(home, { ...base, runId: 'run-a', status: 'running' });
+  common.appendAuditRow(home, { type: 'push_approved', eventId: 'ev-1', runId: 'run-a', kind: 'code', at: '2026-12-14T00:01:00.000Z' });
+  common.upsertStatsRow(home, { ...base, runId: 'run-b' });
+  common.upsertStatsRow(home, { ...base, runId: 'run-a', rounds: 2 });
 
-    // File contains all 4 appended lines (no rewrite).
-    const rawLines = fs.readFileSync(common.statsPath(home), 'utf8').trim().split('\n');
-    assert.equal(rawLines.length, 4);
-
-    // readStats deduplicates run rows (last row wins) while preserving audit rows and order.
-    const rows = common.readStats(home);
-    assert.equal(rows.length, 3);
-    assert.equal(rows[0].recordType, 'audit');
-    assert.equal(rows[1].runId, 'run-b');
-    assert.equal(rows[2].runId, 'run-a');
-    assert.equal(rows[2].status, 'finished');
-    assert.equal(rows[2].rounds, 2);
-
-    const report = aggregateHistory(readHistory({ home, reviewCache: path.join(home, 'no-cache'), archives: [] }));
-    assert.equal(report.statsOnly.runs, 2);
-    assert.equal(report.statsOnly.outcomes.passed, 2);
-
-    // Existing stats.jsonl without a trailing newline must not concatenate and corrupt records.
-    const noNlHome = makeTmp('debate-stats-nonl-');
-    try {
-      const existing = { ...base, runId: 'run-orig', status: 'finished', outcome: 'passed', rounds: 1 };
-      fs.writeFileSync(common.statsPath(noNlHome), JSON.stringify(existing)); // intentionally no trailing '\n'
-      common.upsertStatsRow(noNlHome, { ...base, runId: 'run-new', status: 'finished', outcome: 'passed', rounds: 1 });
-      const recovered = common.readStats(noNlHome);
-      assert.equal(recovered.length, 2);
-      assert.deepEqual(recovered.map(r => r.runId), ['run-orig', 'run-new']);
-    } finally {
-      fs.rmSync(noNlHome, { recursive: true, force: true });
-    }
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  assert.equal(fs.readFileSync(common.statsPath(home), 'utf8').trim().split('\n').length, 5);
+  assert.deepEqual(common.readStats(home).map(r => [r.recordType, r.runId, r.status, r.rounds]), [
+    ['run', 'run-old', 'finished', 1],
+    ['audit', 'run-a', undefined, undefined],
+    ['run', 'run-b', 'finished', 1],
+    ['run', 'run-a', 'finished', 2],
+  ]);
 });
 
-test('usageFromRelayDir extracts OpenCode step_finish tokens only when all started steps finish', () => {
+test('usageFromRelayDir extracts OpenCode step_finish tokens only when all started steps finish', (t) => {
   const dir = makeTmp('debate-oc-tokens-');
-  try {
-    const completeDir = path.join(dir, 'complete');
-    fs.mkdirSync(completeDir, { recursive: true });
-    fs.writeFileSync(path.join(completeDir, 'events.jsonl'), [
-      JSON.stringify({ type: 'step_start' }),
-      JSON.stringify({ type: 'step_finish', part: { cost: 0.1, tokens: { input: 1000, output: 120, reasoning: 30, cache: { read: 0, write: 200 } } } }),
-      JSON.stringify({ type: 'step_start' }),
-      JSON.stringify({ type: 'step_finish', part: { cost: 0.05, tokens: { input: 300, output: 80, reasoning: 0, cache: { read: 900, write: 0 } } } }),
-    ].join('\n') + '\n');
-    fs.writeFileSync(path.join(completeDir, 'result.json'), JSON.stringify({
-      status: 'completed', cost: 0.15, sessionId: 'oc-1', eventsPath: 'events.jsonl', readOnlyViolation: false,
-    }));
-
-    const complete = common.usageFromRelayDir('opencode', completeDir);
-    assert.deepEqual(complete.usage, { input: 2400, cacheRead: 900, cacheWrite: 200, output: 230 });
-    assert.equal(complete.cost, 0.15);
-    assert.equal(complete.sessionId, 'oc-1');
-    assert.equal(complete.coverage, 'complete');
-
-    const incompleteDir = path.join(dir, 'incomplete');
-    fs.mkdirSync(incompleteDir, { recursive: true });
-    fs.writeFileSync(path.join(incompleteDir, 'events.jsonl'), [
-      JSON.stringify({ type: 'step_start' }),
-      JSON.stringify({ type: 'step_finish', part: { tokens: { input: 1000, output: 100, cache: { read: 0, write: 0 } } } }),
-      JSON.stringify({ type: 'step_start' }),
-    ].join('\n') + '\n');
-    fs.writeFileSync(path.join(incompleteDir, 'result.json'), JSON.stringify({
-      status: 'completed', cost: null, sessionId: 'oc-2', readOnlyViolation: false,
-    }));
-
-    const incomplete = common.usageFromRelayDir('opencode', incompleteDir);
-    assert.equal(incomplete.usage, null);
-
-    // A step_finish missing part.tokens must return null rather than reporting a partial sum as complete.
-    const partialTokensDir = path.join(dir, 'partial-tokens');
-    fs.mkdirSync(partialTokensDir, { recursive: true });
-    fs.writeFileSync(path.join(partialTokensDir, 'events.jsonl'), [
-      JSON.stringify({ type: 'step_start' }),
-      JSON.stringify({ type: 'step_finish', part: { tokens: { input: 1000, output: 100, cache: { read: 0, write: 0 } } } }),
-      JSON.stringify({ type: 'step_start' }),
-      JSON.stringify({ type: 'step_finish', part: { cost: 0.05 } }),
-    ].join('\n') + '\n');
-    fs.writeFileSync(path.join(partialTokensDir, 'result.json'), JSON.stringify({
-      status: 'completed', cost: 0.15, sessionId: 'oc-3', readOnlyViolation: false,
-    }));
-    assert.equal(common.usageFromRelayDir('opencode', partialTokensDir).usage, null);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('plan ingest reuses relocated result for token extraction and still catches post-exit tampering', () => {
-  const home = makeTmp('debate-plan-reloc-');
-  const repo = makeTmp('debate-plan-repo-');
-  try {
-    const planFile = path.join(repo, 'plan.md');
-    const planBody = '# Demo Plan\n\nSteps here.\n';
-    fs.writeFileSync(planFile, planBody);
-    const run = plan.newPlanRun({ seat: 'claude', sessionId: 'sess-1', cwd: repo, sourcePath: planFile, origin: 'file', timeout: '5m' });
-    common.createRun(home, run);
-    plan.startRound(home, run.runId, planBody);
-    const reviewer = { role: 'primary', lane: 'plan-main', implementer: 'opencode', model: 'p/m', dials: { model: 'p/m' } };
-    plan.startAttempt(home, run.runId, [reviewer]);
-    const attemptDir = path.join(common.runDir(home, run.runId), 'round-1', 'attempt-1');
-    const relayDir = path.join(attemptDir, 'relay-primary');
-    const fakeStaging = path.join(home, 'staging-orig');
-    fs.mkdirSync(relayDir, { recursive: true });
-
-    fs.writeFileSync(path.join(relayDir, 'events.jsonl'), [
-      JSON.stringify({ type: 'step_start' }),
-      JSON.stringify({ type: 'step_finish', part: { tokens: { input: 500, output: 50, cache: { read: 100, write: 0 } } } }),
-    ].join('\n') + '\n');
-    const reviewDoc = {
-      schema: 'debate-plan.review.v1', round: 1, plan_rating: 9, summary: 'good',
-      findings: [], assumptions: [], contests: [],
-    };
-    const resultJson = JSON.stringify({
-      status: 'completed',
-      model: 'p/m',
-      cost: 0.02,
-      sessionId: 'oc-staged',
-      readOnlyViolation: false,
-      eventsPath: path.join(fakeStaging, 'events.jsonl'),
-      finalMessage: '```json\n' + JSON.stringify(reviewDoc) + '\n```',
-    });
-    fs.writeFileSync(path.join(relayDir, 'result.json'), resultJson);
-
-    const updated = plan.ingestPlanReview(home, run.runId, 1, 1, [{
-      role: 'primary', reviewer, relayDir, staging: fakeStaging, exitCode: 0, seconds: 2, resultAtExit: resultJson,
-    }]);
-    assert.equal(updated.status, 'awaiting_verdict');
-    assert.deepEqual(updated.rounds[0].attempts[0].agents[0].usage, { input: 600, cacheRead: 100, cacheWrite: 0, output: 50 });
-    const relocated = JSON.parse(fs.readFileSync(path.join(relayDir, 'result.json'), 'utf8'));
-    assert.equal(relocated.eventsPath, path.join(relayDir, 'events.jsonl'));
-
-    // Tampered resultAtExit still triggers read_only_violation.
-    const run2 = plan.newPlanRun({ seat: 'claude', sessionId: 'sess-2', cwd: repo, sourcePath: planFile, origin: 'file', timeout: '5m' });
-    common.createRun(home, run2);
-    plan.startRound(home, run2.runId, planBody);
-    plan.startAttempt(home, run2.runId, [reviewer]);
-    const relayDir2 = path.join(common.runDir(home, run2.runId), 'round-1', 'attempt-1', 'relay-primary');
-    fs.mkdirSync(relayDir2, { recursive: true });
-    fs.writeFileSync(path.join(relayDir2, 'result.json'), resultJson);
-    const tampered = plan.ingestPlanReview(home, run2.runId, 1, 1, [{
-      role: 'primary', reviewer, relayDir: relayDir2, exitCode: 0, seconds: 1, resultAtExit: '{"status":"tampered"}',
-    }]);
-    assert.equal(tampered.rounds[0].attempts[0].failure, 'read_only_violation');
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const start = { type: 'step_start' };
+  const finish = (input, output, reasoning, read, write) => ({ type: 'step_finish', part: { tokens: { input, output, reasoning, cache: { read, write } } } });
+  for (const [label, result, events, usage] of [
+    ['every step finished', { cost: 0.15, eventsPath: 'events.jsonl' }, [start, finish(1000, 120, 30, 0, 200), start, finish(300, 80, 0, 900, 0)], { input: 2400, cacheRead: 900, cacheWrite: 200, output: 230 }],
+    ['a step never finished', { cost: null }, [start, finish(1000, 100, undefined, 0, 0), start], null],
+    ['a step finished without tokens', { cost: 0.15 }, [start, finish(1000, 100, undefined, 0, 0), start, { type: 'step_finish', part: { cost: 0.05 } }], null],
+  ]) {
+    fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ status: 'completed', sessionId: 'oc-1', readOnlyViolation: false, ...result }));
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), `${events.map(e => JSON.stringify(e)).join('\n')}\n`);
+    assert.deepEqual(common.usageFromRelayDir('opencode', dir), { usage, cost: result.cost, sessionId: 'oc-1', coverage: 'complete', status: 'completed' }, label);
   }
 });

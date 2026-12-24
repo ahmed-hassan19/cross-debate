@@ -2,14 +2,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createRun, loadRun, statsRowFromRun } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { findReusableStage } from '../skills/cross-agent-review/scripts/review.mjs';
+import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { git, makeRepo, makeTmp } from './helpers/repo.mjs';
 
 const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
 const REVIEW = path.resolve('skills/cross-agent-review/scripts/review.mjs');
+for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|CODEX_|CLAUDE_|OPENCODE_)/.test(name)) delete process.env[name];
+Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
 const SESSION = 'stages';
 const HEAD = '0'.repeat(40);
 const NOTE = { id: 'F1', axis: 'correctness', severity: 'non-blocking', confidence: 0.9, file: 'app.js', line_start: 1, line_end: 1, claim: 'b can be zero', evidence: 'no guard', recommendation: 'guard b' };
@@ -43,32 +46,32 @@ const CONFIG = { lead: { cli: 'codex', model: 'lead' }, challenger: { cli: 'clau
 
 /** A repository with a candidate that changes `file`, ready to be reviewed. */
 function setup(t, { file = 'app.js' } = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'code-stages-')));
+  const root = makeTmp('code-stages-');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const at = (...parts) => path.join(root, ...parts);
-  const repo = at('repo');
+  const repo = makeRepo(at('repo'), { 'app.js': 'export const div = (a, b) => a;\n' });
   const home = at('home');
-  for (const dir of [repo, home, at('bin'), at('xdg', 'cross-agent-review')]) fs.mkdirSync(dir, { recursive: true });
-  fs.symlinkSync(process.execPath, at('bin', 'node'));
-  for (const name of ['codex', 'claude']) fs.writeFileSync(at('bin', name), stub(name), { mode: 0o755 });
-  const env = { ...process.env, PATH: `${at('bin')}:/usr/bin:/bin`, DEBATE_HOME: home, XDG_CONFIG_HOME: at('xdg'), DEBATE_CODEX_ISOLATE: '0', RULES_FILE: at('rules.json'), CALL_LOG: at('calls.txt'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
-  for (const name of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'DEBATE', 'DEBATE_CHILD']) delete env[name];
-  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { encoding: 'utf8', env }).trim();
+  makeFakeBin(root, { codex: stub('codex'), claude: stub('claude') });
+  const env = { ...process.env, PATH: `${at('bin')}:/usr/bin:/bin`, HOME: root, DEBATE_HOME: home, XDG_CONFIG_HOME: at('xdg'), DEBATE_CODEX_ISOLATE: '0', RULES_FILE: at('rules.json'), CALL_LOG: at('calls.txt') };
   const commit = (text, ...args) => {
     fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
     fs.writeFileSync(path.join(repo, file), text);
-    git('add', '-A');
-    git('commit', '-q', ...args);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', ...args);
   };
-  const configure = extra => fs.writeFileSync(at('xdg', 'cross-agent-review', 'config.json'), JSON.stringify({ version: 'cross-agent-review.config.v1', ...CONFIG, ...extra }));
+  const configure = extra => writeCrossDebateConfig(at('xdg'), { ...CONFIG, ...extra });
   const rules = doc => fs.writeFileSync(at('rules.json'), JSON.stringify(doc));
-  const cli = (args, extraEnv = {}) => {
-    const res = spawnSync(process.execPath, [CLI, 'code', ...args], { encoding: 'utf8', env: { ...env, ...extraEnv } });
+  /** Run Node and report which reviewers it started. */
+  const node = (args, extraEnv) => {
+    fs.writeFileSync(at('calls.txt'), '');
+    const res = spawnSync(process.execPath, args, { encoding: 'utf8', env: { ...env, ...extraEnv } });
+    return { ...res, calls: fs.readFileSync(at('calls.txt'), 'utf8').split('\n').filter(Boolean) };
+  };
+  const cli = (args, extraEnv) => {
+    const res = node([CLI, 'code', ...args], extraEnv);
     return { ...res, doc: res.status === 0 ? JSON.parse(res.stdout) : null };
   };
-  git('init', '-q', '-b', 'main');
-  commit('export const div = (a, b) => a;\n', '-m', 'base');
-  const base = git('rev-parse', 'HEAD');
+  const base = git(repo, 'rev-parse', 'HEAD');
   commit('export const div = (a, b) => a / b;\n', '-m', 'candidate');
   configure();
   const begun = cli(['begin', '--cwd', repo, '--seat', 'claude', '--session', SESSION, '--adopt', '--base', base, '--reason', 'local only']);
@@ -77,72 +80,66 @@ function setup(t, { file = 'app.js' } = {}) {
   /** Fix the confirmed blocker in the candidate and record the verdict. */
   const fix = () => {
     commit('fixed\n', '--amend', '--no-edit');
-    const verdicts = at('verdicts.json');
-    fs.writeFileSync(verdicts, JSON.stringify({ review_rating: 7, verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'real', evidence: `${file}:1`, change: 'fixed', fixed: true }], contest_rulings: [], assumptions: [], missed: [] }));
-    assert.equal(cli(['verdict', '--run', runId, '--round', '1', '--verdicts', verdicts]).doc.next, 'continue');
+    fs.writeFileSync(at('verdicts.json'), JSON.stringify({ review_rating: 7, verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'real', evidence: `${file}:1`, change: 'fixed', fixed: true }], contest_rulings: [], assumptions: [], missed: [] }));
+    assert.equal(cli(['verdict', '--run', runId, '--round', '1', '--verdicts', at('verdicts.json')]).doc.next, 'continue');
   };
-  /** Run one review command and report which reviewers it started. */
-  const review = (args = [], extraEnv) => {
-    fs.writeFileSync(at('calls.txt'), '');
-    const command = args[0] === 'resume' ? ['resume', '--run', runId, '--seat', 'claude', '--session', SESSION, '--reason', 'user authorized: try again', ...args.slice(1)] : ['review', '--run', runId, ...args];
-    const res = cli(command, extraEnv);
-    return { ...res, calls: fs.readFileSync(at('calls.txt'), 'utf8').split('\n').filter(Boolean) };
-  };
+  const review = (args = [], extraEnv) => cli(args[0] === 'resume'
+    ? ['resume', '--run', runId, '--seat', 'claude', '--session', SESSION, '--reason', 'user authorized: try again', ...args.slice(1)]
+    : ['review', '--run', runId, ...args], extraEnv);
   /** Run the review backend with the options a candidate review gives it, plus `opts`. */
   const backend = (opts) => {
-    fs.writeFileSync(at('calls.txt'), '');
-    const all = { local: true, repoDir: repo, globalLanesOnly: true, candidate: { judge: true, singleReviewer: null }, native: null, outDir: fs.mkdtempSync(at('backend-')), ...opts };
-    const script = `const { runReview } = await import(process.argv[1]); await runReview(JSON.parse(process.argv[2]), { quiet: true });`;
-    const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, REVIEW, JSON.stringify(all)], { encoding: 'utf8', env });
+    const all = { local: true, repoDir: repo, base, globalLanesOnly: true, candidate: { judge: true, singleReviewer: null }, native: null, outDir: fs.mkdtempSync(at('backend-')), ...opts };
+    const res = node(['--input-type=module', '-e', 'const { runReview } = await import(process.argv[1]); await runReview(JSON.parse(process.argv[2]), { quiet: true });', REVIEW, JSON.stringify(all)]);
     assert.equal(res.status, 0, res.stderr);
-    return fs.readFileSync(at('calls.txt'), 'utf8').split('\n').filter(Boolean);
+    return res.calls;
   };
-  return { repo, home, runId, configure, rules, commit, review, backend, fix, run: () => loadRun(home, runId) };
+  /** The plain `review --local` command, which shows its review instead of handing it to a candidate. */
+  const standalone = () => {
+    const outDir = fs.mkdtempSync(at('standalone-'));
+    const res = node([CLI, 'review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', outDir]);
+    assert.equal(res.status, 0, res.stderr);
+    return { calls: res.calls, hasFinalDir: fs.existsSync(path.join(outDir, 'final')), final: JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8')).stages.final };
+  };
+  return { home, runId, configure, rules, commit, review, fix, backend, standalone, run: () => loadRun(home, runId) };
 }
+
+const BLOCKER = { ...NOTE, severity: 'blocking' };
+const PATCH = { suggestion: 'export const div = (a, b) => (b ? a / b : 0);' };
+const BOTH = ['main:lead', 'debate:rival'];
+const ALL = [...BOTH, 'final:lead'];
+const disputed = finding => payloads(finding, 'refute');
+const dispositions = doc => doc.findings.map(f => [f.id, f.status, f.severity]);
 
 test('a patch on a minor, confirmed finding does not start the final stage of a candidate review', (t) => {
   const s = setup(t);
-  s.rules({ payloads: payloads({ ...NOTE, suggestion: 'export const div = (a, b) => (b ? a / b : 0);' }) });
+  s.rules({ payloads: payloads({ ...NOTE, ...PATCH }) });
   const { doc, calls } = s.review();
-  assert.deepEqual(calls, ['main:lead', 'debate:rival']);
+  assert.deepEqual(calls, BOTH);
   assert.equal(doc.runStatus, 'awaiting_verdict');
   assert.deepEqual(doc.findings.map(f => [f.id, f.status, f.severity, f.recommendation]), [['R1:F1', 'agreed', 'non-blocking', 'guard b']]);
   assert.doesNotMatch(JSON.stringify(doc), /suggestion|a \/ b : 0/, 'the agent never gets the patch');
 });
 
-const BLOCKER = { ...NOTE, severity: 'blocking' };
-const disputed = finding => payloads(finding, 'refute');
-const dispositions = doc => doc.findings.map(f => [f.id, f.status, f.severity]);
-
-test('the agent is told when the second reviewer lowered a blocking finding', (t) => {
-  const s = setup(t);
-  const lowered = payloads(BLOCKER, 'downgrade');
-  lowered.debate.verdicts[0].severity = 'non-blocking';
-  s.rules({ payloads: lowered });
-  const [finding] = s.review().doc.findings;
-  assert.equal(finding.severity, 'non-blocking');
-  assert.equal(finding.debateNote, `Lowered from blocking by the second reviewer: ${lowered.debate.verdicts[0].reason}`);
-});
-
 test('the judge runs only when it is on and the reviewers really disagree', (t) => {
-  const both = ['main:lead', 'debate:rival'];
-  const lowered = payloads(BLOCKER, 'downgrade');
-  lowered.debate.verdicts[0].severity = 'non-blocking';
   const review = (config, answers) => {
     const s = setup(t);
     s.configure(config);
     s.rules({ payloads: answers });
     const { calls, doc } = s.review();
-    return [calls, dispositions(doc)];
+    return { calls, doc, result: [calls, dispositions(doc)] };
   };
-  assert.deepEqual(review({}, payloads(BLOCKER)), [both, [['R1:F1', 'agreed', 'blocking']]]);
-  assert.deepEqual(review({}, lowered), [both, [['R1:F1', 'agreed', 'non-blocking']]]);
-  assert.deepEqual(review({}, disputed(BLOCKER))[0], [...both, 'final:lead']);
-  const contested = [both, [['R1:F1', 'contested', 'blocking']]];
-  assert.deepEqual(review({ options: {} }, disputed(BLOCKER)), contested, 'off by default');
-  const judge = { 'review-final': { cli: 'codex', model: 'judge' } };
-  assert.deepEqual(review({ options: {}, lanes: judge }, disputed(BLOCKER))[0], [...both, 'final:judge'], 'naming a judge turns it on');
-  assert.deepEqual(review({ options: { codeReviewJudge: false }, lanes: judge }, disputed(BLOCKER)), contested, 'an explicit no wins');
+  assert.deepEqual(review({}, payloads(BLOCKER)).result, [BOTH, [['R1:F1', 'agreed', 'blocking']]]);
+  const answers = payloads(BLOCKER, 'downgrade');
+  answers.debate.verdicts[0].severity = 'non-blocking';
+  const lowered = review({}, answers);
+  assert.deepEqual(lowered.result, [BOTH, [['R1:F1', 'agreed', 'non-blocking']]]);
+  assert.equal(lowered.doc.findings[0].debateNote, 'Lowered from blocking by the second reviewer: checked', 'the agent is told');
+  assert.deepEqual(review({}, disputed(BLOCKER)).calls, ALL);
+  const contested = [BOTH, [['R1:F1', 'contested', 'blocking']]];
+  assert.deepEqual(review({ options: {} }, disputed(BLOCKER)).result, contested, 'off by default');
+  const lanes = { 'review-final': { cli: 'codex', model: 'judge' } };
+  assert.deepEqual(review({ options: {}, lanes }, disputed(BLOCKER)).calls, [...BOTH, 'final:judge'], 'naming a judge turns it on');
+  assert.deepEqual(review({ options: { codeReviewJudge: false }, lanes }, disputed(BLOCKER)).result, contested, 'an explicit no wins');
 });
 
 test('one reviewer checks the first round of a docs-only or tests-only change', (t) => {
@@ -150,7 +147,7 @@ test('one reviewer checks the first round of a docs-only or tests-only change', 
     const s = setup(t, { file });
     s.rules({ payloads: payloads({ ...NOTE, file }) });
     const { calls, doc } = s.review();
-    assert.deepEqual(calls, kind ? ['main:lead'] : ['main:lead', 'debate:rival'], file);
+    assert.deepEqual(calls, kind ? ['main:lead'] : BOTH, file);
     assert.deepEqual(dispositions(doc), [['R1:F1', 'agreed', 'non-blocking']]);
     assert.equal(doc.findings[0].debateVerdict, kind ? null : 'confirm');
     assert.equal(s.run().warnings.some(w => w === `round 1: only one reviewer ran, because the change only touches ${kind}`), Boolean(kind));
@@ -159,7 +156,18 @@ test('one reviewer checks the first round of a docs-only or tests-only change', 
   s.rules({ payloads: payloads({ ...BLOCKER, file: 'docs/setup.md' }) });
   assert.deepEqual(s.review().calls, ['main:lead']);
   s.fix();
-  assert.deepEqual(s.review().calls, ['main:lead', 'debate:rival'], 'a blocker brings the second reviewer in');
+  assert.deepEqual(s.review().calls, BOTH, 'a blocker brings the second reviewer in');
+});
+
+test('review --local skips the final stage for an agreed minor finding, but not when it would show a patch', (t) => {
+  const s = setup(t);
+  s.rules({ payloads: payloads(NOTE) });
+  const skipped = s.standalone();
+  assert.deepEqual([skipped.calls, skipped.hasFinalDir], [BOTH, false]);
+  assert.deepEqual([skipped.final.shortCircuited, skipped.final.seconds], [true, 0]);
+  s.rules({ payloads: payloads({ ...NOTE, ...PATCH }) });
+  const shown = s.standalone();
+  assert.deepEqual([shown.calls, shown.final.shortCircuited], [ALL, undefined]);
 });
 
 const reused = doc => doc.agents.filter(a => a.reusedFromAttempt).map(a => `${a.stage}<${a.reusedFromAttempt}`);
@@ -169,7 +177,7 @@ test('a retry reuses the stages that finished before one failed', async (t) => {
     const s = setup(t);
     s.rules({ payloads: payloads(BLOCKER, 'maybe') });
     const failed = s.review();
-    assert.deepEqual(failed.calls, ['main:lead', 'debate:rival']);
+    assert.deepEqual(failed.calls, BOTH);
     assert.equal(failed.doc.failureDetails.failureClass, 'bad_output');
     s.rules({ payloads: disputed(BLOCKER) });
     const { calls, doc } = s.review(['--retry']);
@@ -184,7 +192,7 @@ test('a retry reuses the stages that finished before one failed', async (t) => {
   await t.test('after the final stage crashed, also through a later resume, and counts each stage once', (t) => {
     const s = setup(t);
     s.rules({ payloads: disputed(BLOCKER), crash: ['final'] });
-    assert.deepEqual(s.review().calls, ['main:lead', 'debate:rival', 'final:lead']);
+    assert.deepEqual(s.review().calls, ALL);
     assert.deepEqual(s.review(['--retry']).calls, ['final:lead']);
     s.rules({ payloads: disputed(BLOCKER) });
     const { calls, doc } = s.review(['resume']);
@@ -214,7 +222,6 @@ test('a retry never reuses a stale stage', async (t) => {
     s.rules({ payloads: disputed(BLOCKER) });
     return s;
   };
-  const all = ['main:lead', 'debate:rival', 'final:lead'];
 
   await t.test('when a reviewer changed', (t) => {
     const s = failFinal(t);
@@ -230,24 +237,24 @@ test('a retry never reuses a stale stage', async (t) => {
   await t.test('when a review option changed', (t) => {
     const s = failFinal(t);
     s.configure({ options: { ...CONFIG.options, webLookup: false } });
-    assert.deepEqual(s.review(['--retry']).calls, all);
+    assert.deepEqual(s.review(['--retry']).calls, ALL);
   });
   await t.test('when the inputs changed', (t) => {
     const s = failFinal(t);
-    assert.deepEqual(s.review(['--retry'], { DEBATE_REVIEW_CONTEXT_INDEX: '0' }).calls, all);
+    assert.deepEqual(s.review(['--retry'], { DEBATE_REVIEW_CONTEXT_INDEX: '0' }).calls, ALL);
   });
   await t.test('when the stated intent changed, but reuses it when the intent is the same', (t) => {
     const s = setup(t);
     const plan = (runId, finalBody) => { createRun(s.home, { schema: 'debate.run.v1', kind: 'plan', runId, status: 'finished', rounds: [], plan: { finalBody } }); return runId; };
     const [first, second] = [plan('11111111-1111-4111-8111-111111111111', '# Return zero for zero'), plan('22222222-2222-4222-8222-222222222222', '# Throw for zero')];
     s.rules({ payloads: disputed(BLOCKER), crash: ['final'] });
-    assert.deepEqual(s.review(['--plan-run', first]).calls, all);
+    assert.deepEqual(s.review(['--plan-run', first]).calls, ALL);
     assert.deepEqual(s.review(['--retry']).calls, ['final:lead'], 'the random tag around the intent does not count');
     // The plan of the run changes between the attempts, as --plan-run would do on a retry.
     const file = path.join(s.home, 'runs', s.runId, 'run.json');
     fs.writeFileSync(file, JSON.stringify({ ...s.run(), code: { ...s.run().code, planRunId: second } }));
     s.rules({ payloads: disputed(BLOCKER) });
-    assert.deepEqual(s.review(['resume']).calls, all);
+    assert.deepEqual(s.review(['resume']).calls, ALL);
   });
   await t.test('when the user resumes with another lane', (t) => {
     const s = failFinal(t);
@@ -261,22 +268,22 @@ test('a retry never reuses a stale stage', async (t) => {
     const run = JSON.parse(fs.readFileSync(file, 'utf8'));
     run.rounds[0].attempts[0].failure = 'read_only_violation';
     fs.writeFileSync(file, JSON.stringify(run));
-    assert.deepEqual(s.review(['--retry']).calls, all);
+    assert.deepEqual(s.review(['--retry']).calls, ALL);
   });
   await t.test('when the commit changed, even with the same diff', (t) => {
     const s = failFinal(t);
     const earlier = path.join(s.home, 'runs', s.runId, s.run().rounds[0].attempts[0].dir, 'backend');
     // The same earlier attempt, given straight to the backend, because a retry on another commit is refused.
-    const again = () => s.backend({ base: s.run().code.baseSha, reuseFrom: [{ attempt: 1, dir: earlier }] });
+    const again = () => s.backend({ reuseFrom: [{ attempt: 1, dir: earlier }] });
     assert.deepEqual(again(), ['final:lead']);
     s.commit('export const div = (a, b) => a / b;\n', '--amend', '-m', 'reworded');
     const refused = s.review(['--retry']);
     assert.notEqual(refused.status, 0);
     assert.deepEqual(refused.calls, []);
-    assert.deepEqual(again(), all);
+    assert.deepEqual(again(), ALL);
   });
   await t.test('when the earlier attempt finished every stage or its artifacts are damaged', (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-stages-'));
+    const dir = makeTmp('code-stages-');
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.mkdirSync(path.join(dir, 'main'));
     const main = { doc: {}, inputKey: 'k', candidateIndex: 0, who: {} };

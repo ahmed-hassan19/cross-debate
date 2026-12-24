@@ -1,16 +1,16 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { newPlanRun } from '../skills/cross-agent-review/scripts/plan.mjs';
 import { buildIntent } from '../skills/cross-agent-review/scripts/lib/intent.mjs';
 import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { makeTmp } from './helpers/repo.mjs';
 
 const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
-const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-intent-')));
+const ROOT = makeTmp('debate-intent-');
 after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 
 // A finding the second reviewer rejects makes the judge run too, so every stage is covered.
@@ -164,12 +164,6 @@ test('a plan is picked only when it clearly belongs to the change, and --plan-ru
   u.plan('FINISHED');
   u.plan('', { status: 'continue' });
   assert.equal(u.begin().plan, undefined, 'a newer unfinished plan replaces the finished one');
-  const v = setup();
-  v.plan('UNRELATED');
-  const begun = v.begin();
-  v.commit('feat: d');
-  v.code('review', '--run', begun.runId, '--plan-run', 'none');
-  for (const { brief } of v.briefs()) assert.ok(!brief.includes('UNRELATED'));
 });
 
 test('a long plan is cut in the brief and complete on disk for every reviewer', () => {
@@ -186,36 +180,30 @@ test('a long plan is cut in the brief and complete on disk for every reviewer', 
   }
 });
 
-test('a message that seems to hold a secret stays out of every brief and the run warns', () => {
-  const t = setup();
-  t.plan('REQ-PLAN: keep it.');
-  const { runId } = t.begin();
-  const secret = `ghp_${'a'.repeat(36)}`;
-  t.commit(`feat: s\n\nToken ${secret} was used.`);
-  const doc = t.code('review', '--run', runId);
-  assert.ok(doc.warnings.some(w => /author intent: left out the commit messages/.test(w)));
-  assert.ok(!JSON.stringify(doc).includes(secret));
-  for (const { brief } of t.briefs()) assert.ok(!brief.includes(secret) && brief.includes('REQ-PLAN'));
-});
-
-for (const body of ['', '\n\nREQ-BODY: keep it.']) {
-  test(`a secret in a commit subject ${body ? 'with' : 'without'} a body reaches no reviewer`, () => {
-    const t = setup();
+for (const [where, message, warning] of [
+  ['commit body', secret => `feat: s\n\nToken ${secret} was used.`, /author intent: left out the commit messages/],
+  ['commit subject without a body', secret => `feat: use ${secret}`, /left out 1 commit subject/],
+  ['commit subject with a body', secret => `feat: use ${secret}\n\nREQ-BODY: keep it.`, /left out 1 commit subject/],
+]) {
+  test(`a secret in a ${where} reaches no reviewer, and the run warns`, () => {
+    const t = setup(), inBody = where === 'commit body';
+    if (inBody) t.plan('REQ-PLAN: keep it.');
     const { runId } = t.begin();
-    const secret = `ghp_${'b'.repeat(36)}`;
-    t.commit(`feat: use ${secret}${body}`);
+    const secret = `ghp_${'a'.repeat(36)}`;
+    t.commit(message(secret));
     const doc = t.code('review', '--run', runId);
-    assert.ok(doc.warnings.some(w => /left out 1 commit subject/.test(w)));
+    assert.ok(doc.warnings.some(w => warning.test(w)), doc.warnings.join('\n'));
+    assert.ok(!JSON.stringify(doc).includes(secret));
     const rows = t.briefs();
     assert.equal(rows.length, 3);
     for (const { stage, brief, commits } of rows) {
-      assert.ok(!brief.includes(secret), stage);
-      assert.ok(!commits.includes(secret) && commits.includes('subject left out'), stage);
+      assert.ok(!brief.includes(secret) && !commits.includes(secret), stage);
+      assert.ok(inBody ? brief.includes('REQ-PLAN') : commits.includes('subject left out'), stage);
     }
   });
 }
 
-test('--plan-run survives a failed preflight', () => {
+test('--plan-run none leaves the matching plan out, and survives a failed preflight', () => {
   const t = setup();
   t.plan('UNRELATED');
   const { runId } = t.begin();

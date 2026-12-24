@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   CONFIG_VERSION,
@@ -11,6 +10,7 @@ import {
   writeConfigAtomic,
   globalConfigPath,
 } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { makeTmp } from './helpers/repo.mjs';
 
 test('parseConfigDocument validates cross-agent-review.config.v1 schema and rejects unknown keys, bad versions, and invalid models/dials', () => {
   const valid = parseConfigDocument(JSON.stringify({
@@ -28,26 +28,26 @@ test('parseConfigDocument validates cross-agent-review.config.v1 schema and reje
   }));
   assert.equal(valid.ok, true, valid.error);
 
-  for (const [label, raw, pattern] of [
-    ['bad json', '{ nope', /invalid JSON/],
-    ['wrong version', JSON.stringify({ version: 'delegate-fleet.v1' }), /unsupported version/],
-    ['unknown top-level key', JSON.stringify({ version: CONFIG_VERSION, agents: {} }), /unknown field/],
-    ['unknown cli', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'qoder' } }), /lead\.cli must be one of/],
-    ['opencode missing model', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'opencode' } }), /opencode requires model/],
-    ['opencode model without slash', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'opencode', model: 'plain' } }), /provider\/model/],
-    ['unsupported dial on opencode', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'opencode', model: 'p/m', effort: 'high' } }), /unsupported field "effort"/],
-    ['unsupported dial on claude', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'claude', variant: 'high' } }), /unsupported field "variant"/],
-    ['bad claude effort', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'claude', effort: 'turbo' } }), /lead\.effort must be one of/],
-    ['nested fallbacks', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'claude', fallbacks: [{ cli: 'codex', fallbacks: ['x'] }] } }), /cannot be nested/],
-    ['too many fallbacks', JSON.stringify({ version: CONFIG_VERSION, lead: { cli: 'claude', fallbacks: ['a', 'b', 'c', 'd', 'e', 'f'] } }), /at most 5/],
-    ['unknown option key', JSON.stringify({ version: CONFIG_VERSION, options: { extra: true } }), /unknown key/],
-    ['non-boolean option', JSON.stringify({ version: CONFIG_VERSION, options: { planSessionReuse: 'true' } }), /must be a boolean/],
-    ['non-string plugin', JSON.stringify({ version: CONFIG_VERSION, opencodeKeepPlugins: [123] }), /array of paths/],
+  for (const [label, document, pattern] of [
+    ['wrong version', { version: 'delegate-fleet.v1' }, /unsupported version/],
+    ['unknown top-level key', { agents: {} }, /unknown field/],
+    ['unknown cli', { lead: { cli: 'qoder' } }, /lead\.cli must be one of/],
+    ['opencode missing model', { lead: { cli: 'opencode' } }, /opencode requires model/],
+    ['opencode model without slash', { lead: { cli: 'opencode', model: 'plain' } }, /provider\/model/],
+    ['unsupported dial on opencode', { lead: { cli: 'opencode', model: 'p/m', effort: 'high' } }, /unsupported field "effort"/],
+    ['unsupported dial on claude', { lead: { cli: 'claude', variant: 'high' } }, /unsupported field "variant"/],
+    ['bad claude effort', { lead: { cli: 'claude', effort: 'turbo' } }, /lead\.effort must be one of/],
+    ['nested fallbacks', { lead: { cli: 'claude', fallbacks: [{ cli: 'codex', fallbacks: ['x'] }] } }, /cannot be nested/],
+    ['too many fallbacks', { lead: { cli: 'claude', fallbacks: ['a', 'b', 'c', 'd', 'e', 'f'] } }, /at most 5/],
+    ['unknown option key', { options: { extra: true } }, /unknown key/],
+    ['non-boolean option', { options: { planSessionReuse: 'true' } }, /must be a boolean/],
+    ['non-string plugin', { opencodeKeepPlugins: [123] }, /array of paths/],
   ]) {
-    const parsed = parseConfigDocument(raw, label);
+    const parsed = parseConfigDocument(JSON.stringify({ version: CONFIG_VERSION, ...document }), label);
     assert.equal(parsed.ok, false, `expected failure for ${label}`);
     assert.match(parsed.error, pattern, label);
   }
+  assert.match(parseConfigDocument('{ nope').error, /invalid JSON/);
 });
 
 test('agy reviewers take a model and effort, but not an effort that contradicts the model name', () => {
@@ -87,51 +87,27 @@ test('materializeConfig expands lead/challenger into effective lanes, honors exp
   assert.equal(settings.incrementalCodeReview, false);
 });
 
-test('loadGlobalConfig and writeConfigAtomic respect XDG_CONFIG_HOME and return empty lanes when absent', () => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-config-unit-')));
-  const saved = process.env.XDG_CONFIG_HOME;
-  try {
-    process.env.XDG_CONFIG_HOME = dir;
-    assert.equal(globalConfigPath(), path.join(dir, 'cross-agent-review', 'config.json'));
-    const empty = loadGlobalConfig();
-    assert.equal(empty.globalPresent, false);
-    assert.deepEqual(empty.lanes, {});
-    assert.deepEqual(empty.settings, {});
-
-    writeConfigAtomic(globalConfigPath(), {
-      version: CONFIG_VERSION,
-      lead: { cli: 'claude' },
-      challenger: { cli: 'codex' },
-    });
-    const loaded = loadGlobalConfig();
-    assert.equal(loaded.globalPresent, true);
-    assert.equal(loaded.lanes['review-main'].implementer, 'claude');
-    assert.equal(loaded.lanes['review-debate'].implementer, 'codex');
-  } finally {
+test('settings come from XDG_CONFIG_HOME: empty without a file, then the file of before 1.0 until the new one exists', t => {
+  const dir = makeTmp('debate-config-unit-'), saved = process.env.XDG_CONFIG_HOME;
+  t.after(() => {
     if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved;
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('settings are read from the file of before 1.0 only until the new one exists', () => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-config-legacy-')));
-  const saved = process.env.XDG_CONFIG_HOME;
+  });
+  process.env.XDG_CONFIG_HOME = dir;
   const [legacy, file] = ['cross-debate', 'cross-agent-review'].map(name => path.join(dir, name, 'config.json'));
-  const lead = () => loadGlobalConfig().lanes['review-main'].implementer;
-  try {
-    process.env.XDG_CONFIG_HOME = dir;
-    for (const name of [legacy, file]) fs.mkdirSync(path.dirname(name));
-    fs.writeFileSync(legacy, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' } }));
-    assert.equal(lead(), 'claude');
-    assert.equal(loadGlobalConfig().document.version, CONFIG_VERSION);
-    writeConfigAtomic(file, { version: CONFIG_VERSION, lead: { cli: 'codex' }, challenger: { cli: 'claude' } });
-    assert.equal(lead(), 'codex');
-    fs.writeFileSync(legacy, '{');
-    assert.equal(lead(), 'codex', 'a broken old file no longer matters');
-    fs.rmSync(file);
-    assert.throws(() => loadGlobalConfig(), error => error.message.includes(legacy), 'the message names the file that was read');
-  } finally {
-    if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  const reviewers = () => { const { globalPresent, lanes } = loadGlobalConfig(); return [globalPresent, lanes['review-main'].implementer, lanes['review-debate'].implementer]; };
+  assert.equal(globalConfigPath(), file);
+  const empty = loadGlobalConfig();
+  assert.deepEqual([empty.globalPresent, empty.lanes, empty.settings], [false, {}, {}]);
+
+  fs.mkdirSync(path.dirname(legacy));
+  fs.writeFileSync(legacy, JSON.stringify({ version: 'cross-debate.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' } }));
+  assert.deepEqual(reviewers(), [true, 'claude', 'codex']);
+  assert.equal(loadGlobalConfig().document.version, CONFIG_VERSION);
+  writeConfigAtomic(file, { version: CONFIG_VERSION, lead: { cli: 'codex' }, challenger: { cli: 'claude' } });
+  assert.deepEqual(reviewers(), [true, 'codex', 'claude']);
+  fs.writeFileSync(legacy, '{');
+  assert.deepEqual(reviewers(), [true, 'codex', 'claude'], 'a broken old file no longer matters');
+  fs.rmSync(file);
+  assert.throws(() => loadGlobalConfig(), error => error.message.includes(legacy), 'the message names the file that was read');
 });
