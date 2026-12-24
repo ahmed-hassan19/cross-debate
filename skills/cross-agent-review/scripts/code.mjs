@@ -72,6 +72,7 @@ function sumAgents(agents) {
   let cost = null;
   let complete = true;
   for (const a of agents || []) {
+    if (a.reusedFromAttempt) continue; // counted in the attempt that ran it
     if (a.usage) usage = addUsage(usage || emptyUsage(), a.usage); else complete = false;
     if (typeof a.cost === 'number') cost = (cost ?? 0) + a.cost;
   }
@@ -201,6 +202,7 @@ export function compactCodeDoc(doc) {
     coverage: a.coverage,
     ...(a.failureDetails ? { failureDetails: a.failureDetails } : {}),
     ...(a.supersededByFailover ? { supersededByFailover: true } : {}),
+    ...(a.reusedFromAttempt ? { reusedFromAttempt: a.reusedFromAttempt } : {}),
     ...(a.sameModelAsOrchestrator === true ? { sameModelAsOrchestrator: true } : {}),
   }));
   return { ...doc, findings, agents };
@@ -576,7 +578,8 @@ function agentsFromBackend(backendDir, backendRun, attempt) {
     const dir = path.join(backendDir, stage);
     if (!fs.existsSync(path.join(dir, 'result.json'))) continue;
     const role = stageLog?.who || who[roleKey];
-    agents.push(agentRecordFromDir(stage, dir, role, stageLog?.seconds ?? null));
+    const agent = agentRecordFromDir(stage, dir, role, stageLog?.seconds ?? null);
+    agents.push(stageLog?.reusedFromAttempt ? { ...agent, usage: null, cost: null, reusedFromAttempt: stageLog.reusedFromAttempt } : agent);
   }
   return agents;
 }
@@ -631,6 +634,16 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     return run;
   });
 }
+/**
+ * Earlier attempts of this round whose finished stages a new attempt may reuse, newest first. A read-only violation
+ * rejects all output, so nothing from that attempt or before it counts.
+ */
+function reusableAttempts(home, run, round, attemptNo) {
+  const earlier = round.attempts.filter(a => a.attempt < attemptNo).reverse();
+  const violation = earlier.findIndex(a => a.failure === 'read_only_violation' || (a.agents || []).some(agent => agent.coverage === 'violation'));
+  return (violation < 0 ? earlier : earlier.slice(0, violation))
+    .map(a => ({ attempt: a.attempt, dir: path.join(runDir(home, run.runId), a.dir, 'backend') }));
+}
 export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   const run = loadRun(home, runId);
   const round = run.rounds[roundNo - 1];
@@ -656,7 +669,9 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       debateLane: run.laneOverrides?.debate || 'review-debate',
       ...(finalLane ? { finalLane } : {}),
       globalLanesOnly: true,
+      suggestionsShown: false, // joinBackendFindings leaves patches out of what the agent gets
       outDir: backendDir,
+      reuseFrom: reusableAttempts(home, run, round, attemptNo),
       timeout: run.timeout,
       native,
       plan,

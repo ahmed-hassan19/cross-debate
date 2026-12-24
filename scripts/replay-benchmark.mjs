@@ -398,6 +398,7 @@ function resolveCodeAttemptMetrics(runDirPath, attempt) {
   const failoverIdxByStage = new Map();
   const stageMetrics = [];
   for (const ag of attempt?.agents || []) {
+    if (ag.reusedFromAttempt) continue; // counted in the attempt that ran it
     let stageDir = null;
     if (ag.supersededByFailover) {
       const idx = failoverIdxByStage.get(ag.stage) || 0;

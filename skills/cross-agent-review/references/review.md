@@ -3,7 +3,8 @@
 Two reviewer sessions examine the change before anything is posted. A main reviewer finds issues. A debate reviewer tries to
 knock them down and may add its own. The main reviewer then makes the final call, except when neither reviewer finds anything or
 when a local review's stage 2 unanimously confirms only non-blocking findings with no suggested patches and no new findings (in
-those cases stage 3 is skipped and the agreed findings are finalized directly). One review with inline comments lands on the
+those cases stage 3 is skipped and the agreed findings are finalized directly; candidate reviews never show patches, so there a
+patch does not count). One review with inline comments lands on the
 GitHub PR. It posts from the user's own `gh` account as a non-approval `COMMENT` review. It never approves and never requests
 changes.
 

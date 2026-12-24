@@ -16,11 +16,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import { run, text, log, withLogCapture } from './lib/shell.mjs';
-import { scanDiffForSecrets, secretKinds, hasSymlinkParent, loadLaneConfig, OPTIONAL_CODE_FINAL_LANE } from './lib/common.mjs';
+import { scanDiffForSecrets, secretKinds, hasSymlinkParent, loadLaneConfig, readSettings, reviewerWebAccess, sha256, OPTIONAL_CODE_FINAL_LANE } from './lib/common.mjs';
 import { snapshotWorkingTree } from './lib/local.mjs';
 import { parseTarget, parseOrigin, projectPath, cloneUrl, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
-import { resolveRole, dispatchWithFallback, extractJson, stripRoleFallbacks } from './lib/reviewers/index.mjs';
+import { resolveRole, dispatchWithFallback, reuseStageDir, extractJson, stripRoleFallbacks } from './lib/reviewers/index.mjs';
 import { validateFindings, validateDebate, validateFinal } from './lib/validate.mjs';
 import { renderInline, renderBody } from './lib/render.mjs';
 
@@ -444,6 +444,41 @@ function computeRoundDelta({ repoDirForRoles, worktree, prevTree, currTree }) {
   return { ok: true, deltaDiff, deltaFiles };
 }
 
+// ============================================================ stage reuse
+
+/** Every file under `dir`. The `recursive` option of readdir needs Node 18.17, and any Node 18 is supported. */
+const listFiles = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+  const full = path.join(dir, entry.name);
+  return entry.isDirectory() ? listFiles(full) : entry.isFile() ? [full] : [];
+});
+
+/** Digest of every file under `dir`, by relative path. */
+const digestFiles = dir => sha256(JSON.stringify(listFiles(dir).sort().map(file => [path.relative(dir, file), sha256(fs.readFileSync(file))])));
+
+/** Drop the random part of the untrusted-text tags, the only part of a brief that differs between identical runs. */
+const withoutNonce = brief => brief.replace(/\b(untrusted-review-input|author-intent)-[0-9a-f]{16}\b/g, '$1');
+
+/**
+ * Find a finished `stage` with the same input key in earlier attempts, newest first. An attempt counts only when a
+ * reviewer stage failed or its worker died: any other failure could come from the finished stages themselves.
+ */
+export function findReusableStage(reuseFrom, stage, inputKey) {
+  for (const { attempt, dir } of reuseFrom) {
+    try {
+      const earlier = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+      const stages = earlier.stages ?? {};
+      const cutShort = Object.values(stages).some(s => s.failed) || (!earlier.finishedAt && !stages.final);
+      const done = stages[stage];
+      if (!cutShort || !done?.doc || done.failed || done.inputKey !== inputKey) continue;
+      const stageDir = path.join(dir, stage);
+      const result = JSON.parse(fs.readFileSync(path.join(stageDir, 'result.json'), 'utf8'));
+      if (result.status !== 'completed' || result.readOnlyViolation === true || typeof result.finalMessage !== 'string') continue;
+      return { text: result.finalMessage, dir: stageDir, who: done.who, candidateIndex: done.candidateIndex, attempt: done.reusedFromAttempt ?? attempt };
+    } catch { /* missing or damaged artifacts: run the stage again */ }
+  }
+  return null;
+}
+
 // ============================================================ findings
 
 /**
@@ -505,16 +540,17 @@ function priorBlockersAllowSkip(findings, debate) {
  * - carried prior blockers must have zero `still_present` reports and unanimous dispositions, and
  * - either neither reviewer reported any findings, or
  * - on a local review stage 2 unanimously confirmed every finding, added no new findings,
- *   every finding is non-blocking, and no finding carries a suggestion patch.
+ *   every finding is non-blocking, and no finding carries a suggestion patch that the caller would show.
+ *   Candidate reviews never show one (`suggestionsShown: false`), so there is no patch for stage 3 to vet.
  */
-export function canSkipFinal(findings, debate, { local = false } = {}) {
+export function canSkipFinal(findings, debate, { local = false, suggestionsShown = true } = {}) {
   if (!priorBlockersAllowSkip(findings, debate)) return false;
   if (findings.findings.length === 0 && debate.new_findings.length === 0) return true;
   if (!local) return false;
   if (debate.new_findings.length !== 0) return false;
   if (debate.verdicts.length !== findings.findings.length) return false;
   if (!debate.verdicts.every(v => v.verdict === 'confirm')) return false;
-  return findings.findings.every(f => f.severity !== 'blocking' && f.suggestion === undefined);
+  return findings.findings.every(f => f.severity !== 'blocking' && (!suggestionsShown || f.suggestion === undefined));
 }
 
 /** Synthesize a valid debate-review.final.v1 document when stage 3 is skipped deterministically. */
@@ -866,7 +902,33 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       if (!list?.length) return;
       warn(list.map(f => `${f.stage}: ${f.fromLane || f.fromImplementer} hit rate limit (${f.resetHint || 'no reset hint'}); fell back to ${f.toLane || f.toImplementer}`));
     };
+    // Only candidate reviews pass opts.reuseFrom: [{ attempt, dir }], the earlier attempts of the same round.
+    const inputsDigest = opts.reuseFrom ? digestFiles(inputDir) : null;
+    // Everything that decides a stage's answer. The timeout is left out: it cannot change an answer that already came.
+    const stageInputKey = (stage, chain, buildStageBrief) => sha256(JSON.stringify({
+      stage, chain, head: pr.head, inputs: inputsDigest, brief: withoutNonce(buildStageBrief(chain[0]).brief),
+      minConfidence: opts.minConfidence, native: opts.native ? { all: opts.native.all } : null,
+      web: reviewerWebAccess(opts.local ? 'full' : 'search'), opencodeKeepPlugins: readSettings().opencodeKeepPlugins ?? [],
+    }));
+    let fellBack = false;
     const runStage = async (stage, roleKey, buildStageBrief, parseAndValidate) => {
+      // The last stage is never reused: once it finishes, nothing after it asks a reviewer.
+      const inputKey = opts.reuseFrom && stage !== 'final' ? stageInputKey(stage, chains[roleKey], buildStageBrief) : null;
+      const reusable = inputKey ? findReusableStage(opts.reuseFrom, stage, inputKey) : null;
+      if (reusable) {
+        try {
+          const doc = parseAndValidate(reusable.text);
+          reuseStageDir(reusable.dir, path.join(outDir, stage));
+          chains[roleKey] = chains[roleKey].slice(reusable.candidateIndex);
+          fellBack ||= reusable.candidateIndex > 0;
+          runLog.stages[stage] = { who: reusable.who, seconds: 0, failovers: [], doc, inputKey, candidateIndex: reusable.candidateIndex, reusedFromAttempt: reusable.attempt };
+          save();
+          log(`${stage}: reused from attempt ${reusable.attempt} (same commit, settings and inputs)`);
+          return doc;
+        } catch (err) {
+          log(`${stage}: cannot reuse attempt ${reusable.attempt} (${err.message}); running it again`);
+        }
+      }
       let stageRun;
       try {
         stageRun = await dispatchWithFallback({
@@ -892,8 +954,9 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
         throw err;
       }
       chains[roleKey] = chains[roleKey].slice(stageRun.candidateIndex);
+      fellBack ||= stageRun.candidateIndex > 0;
       if (stageRun.meta) runLog.inlinedInputs[stage] = { totalBytes: stageRun.meta.totalBytes, files: stageRun.meta.files };
-      runLog.stages[stage] = { who: stageRun.who, seconds: stageRun.seconds, failovers: stageRun.failovers, doc: null };
+      runLog.stages[stage] = { who: stageRun.who, seconds: stageRun.seconds, failovers: stageRun.failovers, doc: null, ...(inputKey ? { inputKey, candidateIndex: stageRun.candidateIndex } : {}) };
       if (stageRun.failovers.length) { runLog.failovers.push(...stageRun.failovers); warnFailovers(stageRun.failovers); }
       save();
       try {
@@ -954,7 +1017,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       return doc;
     });
     log(`debate: ${debate.verdicts.length} verdict(s), ${debate.new_findings.length} new finding(s) after the confidence filter`);
-    if (runLog.failovers.length) {
+    if (fellBack) {
       const m = runLog.stages.main.who;
       const d = runLog.stages.debate.who;
       if (m.implementer === d.implementer && (m.dials?.model ?? null) === (d.dials?.model ?? null)) {
@@ -963,7 +1026,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
     }
 
     let finalDoc;
-    if (canSkipFinal(findings, debate, { local: Boolean(opts.local) })) {
+    if (canSkipFinal(findings, debate, { local: Boolean(opts.local), suggestionsShown: opts.suggestionsShown !== false })) {
       const synthesized = synthesizeUnanimousFinal(pr.head, findings, debate, { priorBlockerIds: carriedBlockerIds });
       warn(synthesized.warnings);
       finalDoc = synthesized.doc;
