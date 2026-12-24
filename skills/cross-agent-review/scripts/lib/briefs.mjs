@@ -6,17 +6,17 @@ const roles = {
   main: {
     template: 'review-main.md', section: 1, schema: 'SCHEMA_FINDINGS',
     fields: ['BASE', 'HEAD', 'PR_TITLE', 'PR_BODY', 'SPEC', 'STANDARDS'],
-    optionalFields: ['CONTEXT_INDEX', 'ROUND_CONTEXT', 'INLINED_INPUTS'],
+    optionalFields: ['AUTHOR_INTENT', 'CONTEXT_INDEX', 'ROUND_CONTEXT', 'INLINED_INPUTS'],
   },
   debate: {
     template: 'review-debate.md', section: 2, schema: 'SCHEMA_DEBATE',
     fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON'],
-    optionalFields: ['CONTEXT_INDEX', 'ROUND_CONTEXT', 'INLINED_INPUTS'],
+    optionalFields: ['AUTHOR_INTENT', 'CONTEXT_INDEX', 'ROUND_CONTEXT', 'INLINED_INPUTS'],
   },
   final: {
     template: 'review-rebuttal.md', section: 3, schema: 'SCHEMA_FINAL',
     fields: ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON', 'DEBATE_JSON'],
-    optionalFields: ['CONTEXT_INDEX', 'ROUND_CONTEXT', 'INLINED_INPUTS'],
+    optionalFields: ['AUTHOR_INTENT', 'CONTEXT_INDEX', 'ROUND_CONTEXT', 'INLINED_INPUTS'],
   },
 };
 

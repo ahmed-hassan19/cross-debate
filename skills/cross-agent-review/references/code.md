@@ -36,6 +36,13 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Otherwise start a fresh candidate before committing:
    node "<cross-agent-review-dir>/scripts/debate.mjs" code begin --seat "<seat>" --session "<session>" --cwd "<cwd>"
    Default base is current HEAD, so commits made before begin are not reviewed. Retain the returned runId.
+   Every reviewer receives the commit message and, when there is one, the plan, labelled as your stated intent, and checks
+   the change against them. So for any change that is more than trivial, write a commit body that says what was asked for
+   and any deliberate limits or departures from the plan. Do not argue there that the code is correct, and keep secrets out.
+   `begin` looks only at this session's newest plan for the repository. It picks that plan if it is finished and no passed or
+   waived candidate used it, and returns it as `plan`. An unfinished newest plan means none is picked. If this change does not
+   implement that plan, add `--plan-run none` to the first `code review`. If it implements another finished plan, such as one from
+   an earlier session, add `--plan-run <id>`; the plan's `debate-plan:begin run=<id>` marker names it. The choice lasts for the run.
    In the repository cwd, run these as separate shell tool calls:
    git add -A
    git commit -m "<type>: <description>"
@@ -115,7 +122,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    current contract for unresolved inputs or outcomes.
    Rerun project checks; use separate shell calls:
    git add -A
-   git commit --amend --no-edit
+   git commit --amend --no-edit   (use -F <file> instead if the message no longer describes the change)
    Every correction in this loop amends the same candidate and preserves its parent.
    Ask only material unresolved decisions; batch them with numbered recommended answers.
    Use defer before a question checkpoint; use ordinary user-facing text if the seat's question tool is unavailable.
