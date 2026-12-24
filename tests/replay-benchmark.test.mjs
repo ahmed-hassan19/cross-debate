@@ -649,10 +649,11 @@ if (command === 'plan review') {
   const run = option('--run') ? readJson(runFile(runId)) : { runId, kind: 'plan', rounds: [] };
   const round = run.rounds.length + 1, dir = attemptDir(runId, round), isResumed = round > 1 && canResume;
   const findings = round === 1 ? [${JSON.stringify({ ...blocker, evidence: 'plan.md:2' })}] : [];
-  relay(path.join(dir, 'relay'), isResumed ? 4000 : 12000, 100, isResumed ? 3500 : 2000);
+  // A resumed Codex turn reports the totals of the whole session.
+  relay(path.join(dir, 'relay'), isResumed ? 16000 : 12000, isResumed ? 200 : 100, isResumed ? 5500 : 2000);
   writeJson(path.join(dir, 'relay-secondary-1', 'result.json'), { status: 'completed', usage: { input_tokens: 500, cache_read_input_tokens: isResumed ? 3000 : 7000, cache_creation_input_tokens: 200, output_tokens: 80 }, totalCostUsd: 0.02 });
   const agent = (stage, implementer, model) => ({ stage, implementer, model, status: 'completed', sessionId: implementer + '-r1', ...(isResumed && { resumedSession: implementer + '-r1' }), seconds: 2 });
-  run.rounds.push({ round, review: { findings }, attempts: [{ attempt: 1, agents: [agent('primary', 'codex', 'gpt-5.4'), agent('secondary-1', 'claude', 'claude-sonnet')] }] });
+  run.rounds.push({ round, review: { findings }, attempts: [{ attempt: 1, agents: [{ ...agent('primary', 'codex', 'gpt-5.4'), ...(round === 1 && { usage: { input: 12000, cacheRead: 2000, cacheWrite: null, output: 100 } }) }, agent('secondary-1', 'claude', 'claude-sonnet')] }] });
   writeJson(runFile(runId), run);
   reply({ runId, round, rating: round === 1 ? 6 : 9, findings, assumptions: round === 1 ? [{ id: 'A1', decision: 'Cap?', recommended: '3', options: ['3', '5'] }] : [], artifacts: { attemptDir: dir } });
 }
@@ -670,6 +671,8 @@ if (command === 'plan verdict') {
   const [baseline, variant] = [results.baseline, results.variant].map(arm => arm.plan.find(r => r.round === 2));
   assert.deepEqual([variant.chained, variant.resumedCount, baseline.resumedCount], [true, 2, 0]);
   assert.deepEqual(variant.agents.map(a => a.resumedSession), ['codex-r1', 'claude-r1']);
+  const { inputTokens, cacheReadTokens, outputTokens } = variant.agents[0];
+  assert.deepEqual([inputTokens, cacheReadTokens, outputTokens], [4000, 3500, 100], 'resumed Codex totals must not count round 1 again');
   assert.ok(comparison.plan.inputTokenDeltaPct < 0);
 
   const calls = fs.readFileSync(at('calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(c => c.canResume);
@@ -677,7 +680,7 @@ if (command === 'plan verdict') {
   assert.equal(new Set(calls.map(c => c.home)).size, 1, 'all chained calls in one arm must share DEBATE_HOME');
 });
 
-test('replay-benchmark handles session-fallback relay dirs, normalized frozen Claude costs, and later-round preflight failures', (t) => {
+test('replay-benchmark handles session-fallback relay dirs, normalized frozen Claude costs and Codex tokens, and later-round preflight failures', (t) => {
   const { at, saveRun, freeze, stubCli } = setup(t);
   assert.deepEqual(resolvePlanAgentDirs(at('attempt-1'), [
     { stage: 'primary', implementer: 'codex', supersededBySessionFallback: true },
@@ -686,6 +689,11 @@ test('replay-benchmark handles session-fallback relay dirs, normalized frozen Cl
     { stage: 'secondary-1', implementer: 'claude', supersededBySessionFallback: true },
     { stage: 'secondary-1', implementer: 'claude' },
   ]).map(r => path.basename(r.dir)), ['relay', 'relay-fresh', 'relay-fallback-1', 'relay-secondary-1', 'relay-secondary-1-fresh']);
+  assert.deepEqual(resolvePlanAgentDirs(at('attempt-1'), [
+    { stage: 'primary', implementer: 'codex', supersededByFailover: true },
+    { stage: 'primary', implementer: 'claude', supersededBySessionFallback: true },
+    { stage: 'primary', implementer: 'claude' },
+  ]).map(r => path.basename(r.dir)), ['relay', 'relay-fallback-1', 'relay-fallback-1-fresh'], 'a backup whose session was gone');
 
   // Claude reports the cost of the whole session in round 2; the run recorded what that round added.
   const runId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
@@ -693,19 +701,26 @@ test('replay-benchmark handles session-fallback relay dirs, normalized frozen Cl
   writeRelay(relayDir(1, 'relay'), { usage: { input_tokens: 100, output_tokens: 50 }, totalCostUsd: 2.2304334 });
   writeRelay(relayDir(2, 'relay'), { status: 'failed', error: 'No conversation found' });
   writeRelay(relayDir(2, 'relay-fresh'), { usage: { input_tokens: 200, output_tokens: 75 }, totalCostUsd: 3.0848998 });
+  // Codex reports the tokens of the whole session, and older runs stored them as the usage of the round.
+  writeRelay(relayDir(1, 'relay-secondary-1'), {}, [codexTurn(400, 20)]);
+  writeRelay(relayDir(2, 'relay-secondary-1'), {}, [codexTurn(1000, 50)]);
   const claude = { stage: 'primary', implementer: 'claude', model: 'claude-fable-5-2', status: 'completed' };
+  const codex = { stage: 'secondary-1', implementer: 'codex', status: 'completed', sessionId: 'codex-r1' };
   const round = (number, rating, agents) => ({ round: number, planPath: `round-${number}/plan.md`, review: { rating, findings: [] }, attempts: [{ attempt: 1, dir: `round-${number}/attempt-1`, agents }] });
   saveRun(runId, {
     plans: ['# Plan\nRound 1.\n', '# Plan\nRound 2.\n'], kind: 'plan', cwd: at(), repoHead: null,
     rounds: [
-      round(1, 6, [{ ...claude, seconds: 10, cost: 2.2304334 }]),
-      round(2, 9, [{ ...claude, status: 'failed', supersededBySessionFallback: true, seconds: 1 }, { ...claude, seconds: 5, cost: 0.8544664, cumulativeSessionCost: 3.0848998 }]),
+      round(1, 6, [{ ...claude, seconds: 10, cost: 2.2304334 }, { ...codex, usage: { input: 400, output: 20 } }]),
+      round(2, 9, [{ ...claude, status: 'failed', supersededBySessionFallback: true, seconds: 1 }, { ...claude, seconds: 5, cost: 0.8544664, cumulativeSessionCost: 3.0848998 },
+        { ...codex, resumedSession: 'codex-r1', usage: { input: 1000, output: 50 } }]),
     ],
   });
   const suiteDir = freeze([{ id: 'plan-resumed-cost', kind: 'plan', runId }]);
   assert.equal(Number(analyzeSuite(suiteDir).plan.reviewerTokens.costUsd.total.toFixed(7)), 3.0848998, 'frozen Claude cost must not double-count Round 1');
   const fixture = readJson(suiteDir, 'fixtures', 'plan-resumed-cost', 'fixture.json');
   assert.equal(fixture.rounds.find(r => r.round === 2).agents[1].usage.input, 200, 'fresh relay usage must be read from relay-fresh');
+  const frozenCodex = fixture.rounds.find(r => r.round === 2).agents[2].usage;
+  assert.deepEqual([frozenCodex.input, frozenCodex.output], [600, 30], 'frozen Codex tokens must not count round 1 again');
 
   // When the checks before round 2 fail, the CLI still replies with the review of round 1.
   const cliPath = stubCli(`if (command === 'plan review') {

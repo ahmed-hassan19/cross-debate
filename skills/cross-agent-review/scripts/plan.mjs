@@ -499,6 +499,26 @@ export function normalizeResumedClaudeCost(run, roundNo, sessionId, rawCost, rel
     cumulativeSessionCost: rawCost,
   };
 }
+/**
+ * Codex reports the whole session's token totals on every turn. Subtract the latest earlier totals of a resumed session
+ * so each round counts only its own tokens. Totals lower than before mean the count restarted, so they stay as reported.
+ */
+export function normalizeResumedCodexUsage(run, roundNo, sessionId, rawUsage) {
+  const unchanged = { usage: rawUsage, cumulativeSessionUsage: null };
+  if (!sessionId || !rawUsage) return unchanged;
+  const prior = (run?.rounds || []).slice(0, roundNo - 1)
+    .flatMap(round => round.attempts || []).flatMap(attempt => attempt.agents || [])
+    .filter(a => a.implementer === 'codex' && a.sessionId === sessionId && a.usage)
+    .map(a => a.cumulativeSessionUsage || a.usage).at(-1);
+  if (!prior) return unchanged;
+  const usage = { ...rawUsage };
+  for (const key of Object.keys(usage)) {
+    if (typeof usage[key] !== 'number' || typeof prior[key] !== 'number') continue;
+    if (usage[key] < prior[key]) return unchanged;
+    usage[key] -= prior[key];
+  }
+  return { usage, cumulativeSessionUsage: rawUsage };
+}
 function reportText(dir) {
   try { return fs.readFileSync(path.join(dir, 'result.json'), 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -581,6 +601,11 @@ export function ingestPlanReview(home, runId, roundNo, attemptNo, relayInput, op
           const normalized = normalizeResumedClaudeCost(run, roundNo, entry.resumedSession, agent.cost, relayDir, result);
           agent.cost = normalized.cost;
           if (normalized.cumulativeSessionCost !== null) agent.cumulativeSessionCost = normalized.cumulativeSessionCost;
+        }
+        if (entry.resumedSession && reviewer.implementer === 'codex') {
+          const normalized = normalizeResumedCodexUsage(run, roundNo, entry.resumedSession, agent.usage);
+          agent.usage = normalized.usage;
+          if (normalized.cumulativeSessionUsage) agent.cumulativeSessionUsage = normalized.cumulativeSessionUsage;
         }
       } catch (error) {
         if (agent.coverage === 'violation') return fail('read_only_violation', `changed relay report; could not save the original: ${error.message}`, { forceTerminal: true });
@@ -742,6 +767,29 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
       if (!sessionReuseActive || implementer !== 'codex' || !codexIsolationEnabled()) return null;
       return stage && stagingRoot ? path.join(stagingRoot, 'codex-home') : path.join(dir, 'codex-home', role);
     };
+    /** The brief for a candidate: only the changes when it can resume the session that reviewed the previous round, otherwise everything. */
+    const briefFor = (candidate, role) => {
+      const canResume = sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH);
+      const check = canResume ? resolveReusableSession(run, roundNo, attemptNo, role, candidate) : null;
+      const storedCodexHome = storedCodexHomeForRole(candidate.implementer, role);
+      const resumeSessionId = check?.eligible && (!storedCodexHome || fs.existsSync(storedCodexHome)) ? check.sessionId : null;
+      const resumed = resumeSessionId ? buildResumedBrief(run, roundNo, planDiff, planBody, candidate, role) : null;
+      const brief = resumed ? resumed.brief : buildBrief(run, roundNo, planBody, briefReviewer(candidate), role, history);
+      return {
+        brief,
+        resumeSessionId,
+        sizes: {
+          planBytes,
+          historyBytes: resumed ? resumed.historyBytes : historyBytes,
+          briefBytes: Buffer.byteLength(brief),
+          ...(sessionReuseActive ? {
+            resumedSession: Boolean(resumed),
+            ...(resumed ? { resumeMode: resumed.resumeMode } : {}),
+            diffBytes: resumed?.resumeMode === 'diff' ? planDiff.diffBytes : 0,
+          } : {}),
+        },
+      };
+    };
 
     const slots = reviewers.map((reviewer, i) => {
       const role = reviewer.role || (i === 0 ? 'primary' : `secondary-${i}`);
@@ -760,35 +808,10 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
         if (stage && stagedCodexHome && storedCodexHome && fs.existsSync(storedCodexHome) && !fs.lstatSync(storedCodexHome).isSymbolicLink()) {
           fs.cpSync(storedCodexHome, stagedCodexHome, { recursive: true, force: true, filter: p => !fs.lstatSync(p).isSymbolicLink() });
         }
-        let resumeSessionId = null;
-        if (sessionReuseActive && roundNo > 1 && attemptNo === 1 && fs.existsSync(RESUME_TEMPLATE_PATH)) {
-          const check = resolveReusableSession(run, roundNo, attemptNo, role, primary);
-          if (check.eligible) {
-            const codexReady = primary.implementer !== 'codex' || !codexIsolationEnabled() || Boolean(storedCodexHome && fs.existsSync(storedCodexHome));
-            if (codexReady) {
-              resumeSessionId = check.sessionId;
-            }
-          }
-        }
-        const resumedPayload = resumeSessionId
-          ? buildResumedBrief(run, roundNo, planDiff, planBody, primary, role)
-          : null;
-        const brief = resumedPayload
-          ? resumedPayload.brief
-          : buildBrief(run, roundNo, planBody, briefReviewer(primary), role, history);
+        const { brief, resumeSessionId, sizes } = briefFor(primary, role);
         if (resumeSessionId) initialEntry.resumedSession = resumeSessionId;
         fs.writeFileSync(briefPath, brief, { mode: 0o600 });
-        promptSizes.push({
-          role,
-          planBytes,
-          historyBytes: resumedPayload ? resumedPayload.historyBytes : historyBytes,
-          briefBytes: Buffer.byteLength(brief),
-          ...(sessionReuseActive ? {
-            resumedSession: Boolean(resumeSessionId),
-            ...(resumedPayload ? { resumeMode: resumedPayload.resumeMode } : {}),
-            diffBytes: resumedPayload?.resumeMode === 'diff' ? planDiff.diffBytes : 0,
-          } : {}),
-        });
+        promptSizes.push({ role, ...sizes });
         fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
         if (stage) {
           initialEntry.staging = path.join(stagingRoot, 'relay-0');
@@ -829,7 +852,8 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
           try {
             const recheck = splitPlan(fs.readFileSync(planSnapshotPath, 'utf8'));
             if (recheck.error || recheck.digest !== round.planDigest) throw new Error('stored plan snapshot changed before fallback review');
-            const brief = buildBrief(run, roundNo, planBody, briefReviewer(candidate), slot.role, history);
+            const { brief, resumeSessionId, sizes } = briefFor(candidate, slot.role);
+            if (resumeSessionId) entry.resumedSession = resumeSessionId;
             const briefPath = stage ? path.join(slot.stagingRoot, briefName) : path.join(attemptDir, briefName);
             fs.writeFileSync(briefPath, brief, { mode: 0o600 });
             if (stage) {
@@ -840,8 +864,11 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
             } else {
               fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
             }
-            slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, planBytes, historyBytes, briefBytes: Buffer.byteLength(brief), ...(sessionReuseActive ? { resumedSession: false, diffBytes: 0 } : {}) });
-            const extraArgs = candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : [];
+            slot.promptSizes.push({ role: slot.role, lane: candidate.lane ?? null, ...sizes });
+            const extraArgs = [
+              ...(candidate.implementer === 'codex' && !repo ? ['--skip-git-repo-check'] : []),
+              ...(resumeSessionId ? ['--session', resumeSessionId] : []),
+            ];
             const codexHomeDir = codexHomeForSlot(candidate.implementer, slot.role, slot.stagingRoot);
             entry.options = { implementer: candidate.implementer, dials: candidate.dials, briefPath, cwd: run.cwd, outDir: entry.staging || relayDir, timeout: run.timeout, extraArgs, web: 'full', native: native && { ...native, role: slot.role }, ...(codexHomeDir ? { codexHomeDir } : {}) };
           } catch (error) { entry.launchError = error.message; }
@@ -855,7 +882,7 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
         slot.entries.push(entry);
 
         // Narrow fresh-session fallback only when a resumed session is positively missing, expired, or unsupported.
-        if (k === 0 && entry.resumedSession && isSessionFallbackEligible(entry, slot.role)) {
+        if (entry.resumedSession && isSessionFallbackEligible(entry, slot.role)) {
           entry.supersededBySessionFallback = true;
           slot.sessionFallbacks.push({
             role: slot.role,
@@ -866,8 +893,9 @@ export async function runAttempt(home, runId, roundNo, attemptNo) {
             seconds: entry.seconds ?? null,
             at: nowIso(),
           });
-          const briefName = `brief${slot.suffix}-fresh.md`;
-          const relayName = `relay${slot.suffix}-fresh`;
+          const freshSuffix = `${slot.suffix}${k ? `-fallback-${k}` : ''}-fresh`;
+          const briefName = `brief${freshSuffix}.md`;
+          const relayName = `relay${freshSuffix}`;
           const freshRelayDir = path.join(attemptDir, relayName);
           const freshEntry = { role: slot.role, reviewer: candidate, relayDir: freshRelayDir };
           try {
