@@ -47,10 +47,11 @@ export function renderBody({ who, finalDoc, posted, unanchored }) {
   for (const f of posted) { counts[levelOf(f)] += 1; if (f.status === 'contested') contested += 1; }
   const agreed = posted.length - contested;
 
-  let body = `<!-- debate-review head=${finalDoc.head} main=${who.main.implementer} debate=${who.debate.implementer} agreed=${agreed} contested=${contested} p0=${counts.P0} p1=${counts.P1} p2=${counts.P2} -->\n`;
+  const second = who.debate?.implementer ?? 'none';
+  let body = `<!-- debate-review head=${finalDoc.head} main=${who.main.implementer} debate=${second} agreed=${agreed} contested=${contested} p0=${counts.P0} p1=${counts.P1} p2=${counts.P2} -->\n`;
   body += `| Level | Count |\n| --- | ---: |\n`;
   body += `| P0 | ${counts.P0} |\n| P1 | ${counts.P1} |\n| P2 | ${counts.P2} |\n| contested | ${contested} |\n\n`;
-  body += `**debate-review** on \`${finalDoc.head.slice(0, 7)}\`, main \`${who.main.implementer}\`, second \`${who.debate.implementer}\`.\n\n`;
+  body += `**debate-review** on \`${finalDoc.head.slice(0, 7)}\`, main \`${who.main.implementer}\`, second \`${second}\`.\n\n`;
   body += `${finalDoc.summary || ''}\n`;
 
   if (unanchored.length > 0) {

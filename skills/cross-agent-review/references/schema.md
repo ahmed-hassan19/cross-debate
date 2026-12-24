@@ -56,7 +56,7 @@ reorder them or add a `##` heading above section 3.
 }
 ```
 
-- `head`: reviewed SHA; `verdict`: `confirm`, `refute`, or `downgrade`; `new_findings` IDs: `D1`, `D2`, ...;
+- `head`: reviewed SHA; `verdict`: `confirm`, `refute`, or `downgrade`; `severity` only on a `downgrade` that lowers it; `new_findings` IDs: `D1`, `D2`, ...;
   `axis`: `correctness`, `security`, `spec`, `standards`, `tests`, or `docs`; positive new-side lines.
 - Before responding, check required fields, IDs, and matching brackets/braces.
 
@@ -68,7 +68,8 @@ reorder them or add a `##` heading above section 3.
 - `refute` when a guard eliminates the alleged defect or no evidence-backed trigger remains. Name the
   guard or unsupported premise; an accepted refutation calls for withdrawal in the final pass.
 - `downgrade` can correct severity, confidence, or a suggestion; state which correction is justified.
-  Lower severity only when the remaining defect falls below the blocking bar. A confidence-only
+  Lower severity only when the remaining defect falls below the blocking bar. Then add
+  `"severity":"non-blocking"` to the verdict: it applies as it is when no final pass runs. A confidence-only
   concession preserves justified severity while an evidence-backed trigger remains. If the defect
   remains blocking but its suggested patch is wrong, preserve blocking severity and flag the invalid
   suggestion for suppression in the final pass.

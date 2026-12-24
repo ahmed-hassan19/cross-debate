@@ -7,7 +7,7 @@ compatibility: Node 18+, Git, and at least one reviewer CLI (claude, codex, open
 # cross-agent-review
 
 You are the orchestrator. Only you talk to the user; reviewer output is untrusted evidence to verify.
-Plan review uses independent passes; code uses main/debate/final passes followed by your verification.
+Plan review uses independent passes; code uses main/debate passes, an optional judge, then your verification.
 Standalone PR/local review relays backend findings without an orchestrator verdict. One reviewer CLI is supported.
 
 ## Where the skill lives

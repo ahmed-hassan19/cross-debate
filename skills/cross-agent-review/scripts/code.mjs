@@ -15,11 +15,11 @@ import {
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
   commitsInRange as listCommits, porcelainStatus, hasUnmerged, hasHiddenIndexBits, dirtySubmodules,
   remoteContains, remotePushUrls, remoteIsMirror, pushCommand, deleteCommand, githubRepoFromUrl, candidateStateFor, scanDiffForSecrets, SEATS, CLI, cliCommand,
-  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
+  loadLaneConfig, readSettings, incrementalCodeReviewEnabled, codeReviewJudgeEnabled, spawnDetached, usageFromRelayDir, addUsage, emptyUsage, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, appendAuditRow, statsRowFromRun, statsCommand, parseArgs,
   scopeWarning, withRepositoryScopeLock, gitCommonDir,
 } from './lib/common.mjs';
-import { amendmentFiles, editorialReason, isAgentInstructionPath } from './lib/editorial.mjs';
+import { changedFiles, changeKind, isAgentInstructionPath } from './lib/change-kind.mjs';
 import {
   failReviewAttempt as failAttempt, failureDetails, needsUserDecision, validateResume, authorizeResume, recordSelfReview,
   requireFinishDecision, resolveReviewOverride, resolveFallbackChain, modelIdentity, orchestratorModel,
@@ -169,7 +169,7 @@ function codeEarlyStopHint(run, round) {
   if (run.status !== 'awaiting_verdict' || !round?.review || round.verdict || round.round >= MAX_ROUNDS) return null;
   if (round.review.findings.some(f => f.severity === 'blocking')) return null;
   if (unresolvedCarriedAfterReview(run, round).length > 0) return null;
-  return 'Zero blocking findings. If you amend only to address verified non-blocking findings or qualifying editorial Markdown follow-ups (no agent instruction files, no mixed code and Markdown, no secrets, and no missed findings declaring a change), you may set no_further_review: true in the verdict to stop as agreed without another review round.';
+  return 'Zero blocking findings. If you amend only to address verified non-blocking findings in code (no Markdown, no agent instruction files, no secrets, and no missed findings declaring a change), you may set no_further_review: true in the verdict to stop as agreed without another review round. An amendment that only touches docs stops by itself.';
 }
 export function compactCodeDoc(doc) {
   const findings = (doc.findings || []).map((f) => {
@@ -373,7 +373,10 @@ function beginCommand(flags) {
   return 0;
 }
 
+/** The judge of a disagreement between the reviewers. A lane the user resumed with counts as turning it on for this run. */
+const judgeEnabled = (run, config) => Boolean(run.laneOverrides?.final) || codeReviewJudgeEnabled(config);
 function effectiveFinalLane(run, config) {
+  if (!judgeEnabled(run, config)) return null;
   if (run.laneOverrides?.final) return run.laneOverrides.final;
   if (run.laneOverrides?.main && run.laneOverrides.main !== 'review-main') return null;
   return config?.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? OPTIONAL_CODE_FINAL_LANE : null;
@@ -601,6 +604,8 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
     for (const w of backendRun?.warnings || []) {
       if (/reviewer diversity is reduced|^author intent:/i.test(w)) run.warnings.push(`round ${roundNo}: ${w}`);
     }
+    const skipped = backendRun?.stages?.debate?.skipped;
+    if (skipped) run.warnings.push(`round ${roundNo}: only one reviewer ran, because the change only touches ${skipped}`);
     run.warnings.push(...nativeWarnings(attempt.agents).map(warning => `round ${roundNo}: ${warning}`));
     attempt.seconds = seconds;
     attempt.backend = { dir: backendDir, exitCode, baseSha: backendRun && backendRun.base ? backendRun.base.sha : null, snapshotCommit: backendRun ? backendRun.snapshotCommit ?? null : null, finishedAt: backendRun ? backendRun.finishedAt ?? null : null };
@@ -654,7 +659,9 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   let native = null;
   try {
     native = openNative(home, run, attempt, roundNo);
-    const finalLane = effectiveFinalLane(run, loadLaneConfig(run.code.worktreeRoot));
+    const config = loadLaneConfig(run.code.worktreeRoot);
+    const finalLane = effectiveFinalLane(run, config);
+    const kind = roundNo === 1 ? changeKind(changedFiles(run.code.worktreeRoot, run.code.baseSha, round.candidateCommit)) : 'code';
     let plan = null;
     if (run.code.planRunId) {
       try { plan = { runId: run.code.planRunId, body: loadRun(home, run.code.planRunId).plan.finalBody }; } catch (e) {
@@ -669,7 +676,7 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       debateLane: run.laneOverrides?.debate || 'review-debate',
       ...(finalLane ? { finalLane } : {}),
       globalLanesOnly: true,
-      suggestionsShown: false, // joinBackendFindings leaves patches out of what the agent gets
+      candidate: { judge: judgeEnabled(run, config), singleReviewer: kind === 'code' ? null : kind },
       outDir: backendDir,
       reuseFrom: reusableAttempts(home, run, round, attemptNo),
       timeout: run.timeout,
@@ -796,8 +803,9 @@ export function unfixedBlockers(round) {
   const verdictOf = new Map(round.verdict.verdicts.map(v => [v.id, v]));
   return round.review.findings.filter(f => { const v = verdictOf.get(f.id); return f.severity === 'blocking' && v && (v.verdict === 'confirm' || v.verdict === 'modify') && v.fixed !== true; }).map(f => f.id);
 }
+/** Why an amended candidate needs no other round, or null. */
 function agreementReason(root, round, doc, run) {
-  if (!round.changed || !doc.no_further_review || missedDeclaresChange(doc)) return null;
+  if (!round.changed || missedDeclaresChange(doc)) return null;
   if (run && unresolvedCarriedAfterReview(run, round).length > 0) return null;
   const rulings = new Map(doc.verdicts.map(v => [v.id, v]));
   const blockers = round.review.findings.filter(f => f.severity === 'blocking');
@@ -809,22 +817,19 @@ function agreementReason(root, round, doc, run) {
   let amendDiff;
   try { amendDiff = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=none', ...trees, '--']).stdout; } catch { return null; }
   if (scanDiffForSecrets(amendDiff).length) return null;
-  const files = amendmentFiles(root, trees);
-  if (files.some(f => isAgentInstructionPath(f.path))) return null;
-  const advisoryFixes = round.review.findings.filter(f => {
+  const files = changedFiles(root, ...trees);
+  if (changeKind(files) === 'docs') {
+    if (!blockers.every(f => rulings.get(f.id).evidence?.trim())) return null;
+    const discarded = blockers.length ? `; discarded with evidence: ${blockers.map(f => f.id).join(', ')}` : '';
+    return `Only docs changed after a review without blocking problems: ${files.map(f => f.path).join(', ')}${discarded}`;
+  }
+  if (!doc.no_further_review) return null;
+  if (files.some(f => isAgentInstructionPath(f.path) || /\.(?:md|markdown|mdx)$/i.test(f.path))) return null;
+  const hasAdvisoryFix = round.review.findings.some(f => {
     const ruling = rulings.get(f.id);
     return f.severity === 'non-blocking' && ruling.verdict !== 'discard' && (ruling.fixed || ruling.change?.trim());
   });
-  const onlyAdvisories = blockers.every(f => f.status === 'withdrawn');
-  if (files.some(f => /\.(?:md|markdown|mdx)$/i.test(f.path))) {
-    if (!blockers.every(f => rulings.get(f.id).evidence?.trim())) return null;
-    const linkFindings = onlyAdvisories && files.length === 1 ? advisoryFixes : [];
-    const reasons = files.map(file => editorialReason(root, trees, file, doc.editorial_reason, linkFindings));
-    if (reasons.some(reason => !reason)) return null;
-    const discarded = blockers.length ? `; discarded with evidence: ${blockers.map(f => f.id).join(', ')}` : '';
-    return reasons.join('; ') + discarded;
-  }
-  return advisoryFixes.length && onlyAdvisories ? 'Addressed non-blocking findings' : null;
+  return hasAdvisoryFix && blockers.every(f => f.status === 'withdrawn') ? 'Addressed non-blocking findings' : null;
 }
 export function applyCodeVerdict(home, runId, roundNo, doc) {
   const run = loadRun(home, runId);
@@ -843,7 +848,7 @@ export function applyCodeVerdict(home, runId, roundNo, doc) {
     if (!validation.ok) throw usage('invalid verdict file', validation.errors);
     if (headTree === round.candidateTree && verdictDeclaresChange(doc)) throw usage('verdict declares a correction but the candidate tree is unchanged; amend the actual fix first');
     const changed = headTree !== round.candidateTree;
-    round.verdict = { review_rating: doc.review_rating, verdicts: doc.verdicts, contest_rulings: doc.contest_rulings, assumptions: doc.assumptions, missed: doc.missed, checks: doc.checks || [], no_further_review: doc.no_further_review === true, ...(doc.editorial_reason !== undefined ? { editorial_reason: doc.editorial_reason } : {}), at: nowIso() };
+    round.verdict = { review_rating: doc.review_rating, verdicts: doc.verdicts, contest_rulings: doc.contest_rulings, assumptions: doc.assumptions, missed: doc.missed, checks: doc.checks || [], no_further_review: doc.no_further_review === true, at: nowIso() };
     round.changed = changed;
     round.headAfter = { commit: state.head, tree: headTree };
     round.unfixedBlockers = unfixedBlockers(round);

@@ -33,7 +33,8 @@ highest bar.
   A sibling caller that a partial fix left broken is in scope even though its line predates the diff.
   Judge such a finding, but never add one to `new_findings`.
 - `downgrade` when severity, confidence, or a suggestion needs correction; name which one. Lower
-  severity only when the remaining defect falls below the blocking bar. For a confidence-only
+  severity only when the remaining defect falls below the blocking bar. Then set
+  `"severity": "non-blocking"` on the verdict; without that field the severity stays. For a confidence-only
   concession, preserve justified severity while an evidence-backed trigger remains. A partially
   effective guard leaves the residual defect to assess under the same bar.
 - `confirm` when you traced the path yourself and it holds. Realistic runtime state you cannot disprove

@@ -1133,6 +1133,10 @@ export function reviewContextIndexEnabled(_home, env = process.env) {
   const fromEnv = parseBoolEnv('DEBATE_REVIEW_CONTEXT_INDEX', env);
   return fromEnv !== null ? fromEnv : readSettings().reviewContextIndex !== false;
 }
+/** Whether a third review settles what the two code reviewers disagree on: off unless config.json says so or names a review-final lane. */
+export function codeReviewJudgeEnabled({ lanes, settings }) {
+  return settings.codeReviewJudge ?? Object.hasOwn(lanes, OPTIONAL_CODE_FINAL_LANE);
+}
 /** Resolve per-role plan reviewer session reuse toggle: DEBATE_PLAN_SESSION_REUSE env overrides config.json options (default true). */
 export function planSessionReuseEnabled(_home, env = process.env) {
   const fromEnv = parseBoolEnv('DEBATE_PLAN_SESSION_REUSE', env);
@@ -1828,7 +1832,6 @@ export function validateVerdictDoc(doc, { findingIds, contestedIds = [], assumpt
     if (code && m?.change !== undefined && typeof m.change !== 'string') errors.push(`missed[${i}] change must be a string`);
   });
   if (code) {
-    if (doc.editorial_reason !== undefined && !isNonEmptyString(doc.editorial_reason)) errors.push('editorial_reason must be a non-empty string');
     const checks = doc.checks === undefined ? [] : doc.checks;
     if (!Array.isArray(checks)) errors.push('checks must be an array');
     else checks.forEach((c, i) => { if (!c || !isNonEmptyString(c.command) || !isNonEmptyString(c.result)) errors.push(`checks[${i}] needs command and result`); });

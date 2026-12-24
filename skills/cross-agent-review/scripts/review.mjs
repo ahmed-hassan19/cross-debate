@@ -523,72 +523,85 @@ export function finalizeFindings(finalDoc, findings, debate) {
   return coerceEfficiency(finalDoc, 'final');
 }
 
-function priorBlockersAllowSkip(findings, debate) {
-  const mainPrior = Array.isArray(findings.prior_blockers) ? findings.prior_blockers : [];
-  const debatePrior = Array.isArray(debate.prior_blockers) ? debate.prior_blockers : [];
-  if (mainPrior.length === 0 && debatePrior.length === 0) return true;
-  if (mainPrior.length !== debatePrior.length) return false;
-  const debateMap = new Map(debatePrior.map(p => [p.id, p]));
-  return mainPrior.every(mp => {
-    const dp = debateMap.get(mp.id);
-    return dp && mp.status !== 'still_present' && dp.status === mp.status;
-  });
+const priorBlockersOf = doc => (Array.isArray(doc.prior_blockers) ? doc.prior_blockers : []);
+
+function priorBlockersAgree(findings, debate) {
+  const statuses = new Map(priorBlockersOf(debate).map(p => [p.id, p.status]));
+  return priorBlockersOf(findings).length === statuses.size && priorBlockersOf(findings).every(p => statuses.get(p.id) === p.status);
+}
+
+/** True when the reviewers really disagree: a rejected finding, one only the second reviewer raised, or an earlier blocker they see differently. */
+export function needsJudge(findings, debate) {
+  return debate.new_findings.length > 0 || debate.verdicts.some(v => v.verdict === 'refute') || !priorBlockersAgree(findings, debate);
 }
 
 /**
- * True when stage 3 (`final`) can be skipped deterministically:
- * - carried prior blockers must have zero `still_present` reports and unanimous dispositions, and
- * - either neither reviewer reported any findings, or
- * - on a local review stage 2 unanimously confirmed every finding, added no new findings,
- *   every finding is non-blocking, and no finding carries a suggestion patch that the caller would show.
- *   Candidate reviews never show one (`suggestionsShown: false`), so there is no patch for stage 3 to vet.
+ * True when stage 3 (`final`) is not needed.
+ * - Candidate reviews (`candidate`): the agent rules on every finding afterwards, so stage 3 is an optional judge. It
+ *   runs only when the user turned it on and the reviewers really disagree.
+ * - Any other review is shown as it is, so stage 3 is skipped only when there is nothing to settle: carried prior
+ *   blockers are unanimously closed, and either nobody reported a finding or, on a local review, stage 2 confirmed
+ *   every finding, added none, and none is blocking or carries a suggestion patch.
  */
-export function canSkipFinal(findings, debate, { local = false, suggestionsShown = true } = {}) {
-  if (!priorBlockersAllowSkip(findings, debate)) return false;
+export function canSkipFinal(findings, debate, { local = false, candidate = null } = {}) {
+  if (candidate) return !(candidate.judge && needsJudge(findings, debate));
+  if (!priorBlockersAgree(findings, debate) || priorBlockersOf(findings).some(p => p.status === 'still_present')) return false;
   if (findings.findings.length === 0 && debate.new_findings.length === 0) return true;
   if (!local) return false;
   if (debate.new_findings.length !== 0) return false;
   if (debate.verdicts.length !== findings.findings.length) return false;
   if (!debate.verdicts.every(v => v.verdict === 'confirm')) return false;
-  return findings.findings.every(f => f.severity !== 'blocking' && (!suggestionsShown || f.suggestion === undefined));
+  return findings.findings.every(f => f.severity !== 'blocking' && f.suggestion === undefined);
 }
 
-/** Synthesize a valid debate-review.final.v1 document when stage 3 is skipped deterministically. */
-export function synthesizeUnanimousFinal(head, findings, debate, { priorBlockerIds } = {}) {
+/**
+ * The debate-review.final.v1 document for a skipped stage 3. It settles nothing itself: a rejected finding stays
+ * `contested` at its original severity, and an earlier blocker stays open while either reviewer still sees it.
+ */
+export function synthesizeFinal(head, findings, debate, { priorBlockerIds } = {}) {
   const verdictsById = new Map(debate.verdicts.map(v => [v.id, v]));
-  const mainPrior = Array.isArray(findings.prior_blockers) ? findings.prior_blockers : [];
-  const debatePriorMap = new Map((Array.isArray(debate.prior_blockers) ? debate.prior_blockers : []).map(p => [p.id, p]));
+  const mainPrior = priorBlockersOf(findings);
+  const debatePriorMap = new Map(priorBlockersOf(debate).map(p => [p.id, p]));
   const expectedPriorIds = priorBlockerIds ?? mainPrior.map(p => p.id);
+  const count = findings.findings.length + debate.new_findings.length;
+  const disposition = (f, { status = 'agreed', severity = f.severity, note }) => ({
+    id: f.id,
+    status,
+    severity,
+    ...(f.axis !== undefined ? { axis: f.axis } : {}),
+    file: f.file,
+    line_start: f.line_start,
+    line_end: f.line_end,
+    claim: f.claim,
+    ...(f.evidence !== undefined ? { evidence: f.evidence } : {}),
+    ...(f.recommendation !== undefined ? { recommendation: f.recommendation } : {}),
+    ...(note ? { debate_note: note } : {}),
+  });
   const doc = {
     schema: 'debate-review.final.v1',
     head,
-    summary: findings.findings.length
-      ? (findings.summary || `${findings.findings.length} finding(s) confirmed by both reviewers.`)
-      : (findings.summary || 'No material findings from either reviewer.'),
-    findings: findings.findings.map(f => {
-      const verdict = verdictsById.get(f.id);
-      return {
-        id: f.id,
-        status: 'agreed',
-        severity: f.severity,
-        ...(f.axis !== undefined ? { axis: f.axis } : {}),
-        file: f.file,
-        line_start: f.line_start,
-        line_end: f.line_end,
-        claim: f.claim,
-        ...(f.evidence !== undefined ? { evidence: f.evidence } : {}),
-        ...(f.recommendation !== undefined ? { recommendation: f.recommendation } : {}),
-        ...(verdict?.reason ? { debate_note: verdict.reason } : {}),
-      };
-    }),
+    summary: findings.summary || (count ? `${count} finding(s).` : 'No material findings.'),
+    findings: [
+      ...findings.findings.map(f => {
+        const v = verdictsById.get(f.id);
+        const isLowered = f.severity === 'blocking' && v?.verdict === 'downgrade' && v.severity === 'non-blocking';
+        return disposition(f, {
+          status: v?.verdict === 'refute' ? 'contested' : 'agreed',
+          severity: isLowered ? 'non-blocking' : f.severity,
+          note: isLowered ? ['Lowered from blocking by the second reviewer', v.reason].filter(Boolean).join(': ') : v?.reason,
+        });
+      }),
+      ...debate.new_findings.map(f => disposition(f, { note: 'Raised by the second reviewer; the first reviewer did not check it.' })),
+    ],
     ...(mainPrior.length ? {
       prior_blockers: mainPrior.map(mp => {
         const dp = debatePriorMap.get(mp.id);
+        const [shown, other] = dp?.status === 'still_present' && mp.status !== 'still_present' ? [dp, mp] : [mp, dp];
         return {
           id: mp.id,
-          status: mp.status,
-          evidence: mp.evidence,
-          ...(dp?.evidence ? { debate_note: dp.evidence } : {}),
+          status: shown.status,
+          evidence: shown.evidence,
+          ...(other?.evidence ? { debate_note: other.evidence } : {}),
         };
       }),
     } : {}),
@@ -825,7 +838,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
     };
     let finalLane = opts.finalLane || null;
     let finalGlobalOnly = Boolean(opts.globalLanesOnly);
-    if (!finalLane && !opts.main && opts.mainLane === 'review-main') {
+    if (!finalLane && !opts.main && opts.mainLane === 'review-main' && opts.candidate?.judge !== false) {
       const config = (shared.config ??= loadLaneConfig(repoDirForRoles));
       if (config.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE)) {
         finalLane = OPTIONAL_CODE_FINAL_LANE;
@@ -999,7 +1012,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
 
     const findingsJson = JSON.stringify(findings);
     const debateRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'debate' });
-    const debate = await runStage('debate', 'debate', (candidate) => {
+    const runDebate = () => runStage('debate', 'debate', (candidate) => {
       const inlined = inlineForRole(false, true, candidate.implementer);
       return {
         brief: buildBrief('debate', {
@@ -1016,8 +1029,13 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       warn(coerceEfficiency(doc, 'debate'));
       return doc;
     });
-    log(`debate: ${debate.verdicts.length} verdict(s), ${debate.new_findings.length} new finding(s) after the confidence filter`);
-    if (fellBack) {
+    const singleReviewer = opts.candidate?.singleReviewer ?? null;
+    const debate = singleReviewer ? { schema: 'debate-review.debate.v1', head: pr.head, verdicts: [], new_findings: [] } : await runDebate();
+    if (singleReviewer) {
+      runLog.stages.debate = { skipped: singleReviewer, seconds: 0, doc: debate };
+      log(`debate: skipped (the change only touches ${singleReviewer})`);
+    } else log(`debate: ${debate.verdicts.length} verdict(s), ${debate.new_findings.length} new finding(s) after the confidence filter`);
+    if (fellBack && !singleReviewer) {
       const m = runLog.stages.main.who;
       const d = runLog.stages.debate.who;
       if (m.implementer === d.implementer && (m.dials?.model ?? null) === (d.dials?.model ?? null)) {
@@ -1026,12 +1044,12 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
     }
 
     let finalDoc;
-    if (canSkipFinal(findings, debate, { local: Boolean(opts.local), suggestionsShown: opts.suggestionsShown !== false })) {
-      const synthesized = synthesizeUnanimousFinal(pr.head, findings, debate, { priorBlockerIds: carriedBlockerIds });
+    if (canSkipFinal(findings, debate, { local: Boolean(opts.local), candidate: opts.candidate ?? null })) {
+      const synthesized = synthesizeFinal(pr.head, findings, debate, { priorBlockerIds: carriedBlockerIds });
       warn(synthesized.warnings);
       finalDoc = synthesized.doc;
       runLog.stages.final = { shortCircuited: true, seconds: 0, doc: finalDoc };
-      log(`final: skipped (${findings.findings.length ? 'unanimous local advisory findings' : 'no findings'})`);
+      log(`final: skipped (${!finalDoc.findings.length ? 'no findings' : needsJudge(findings, debate) ? 'the judge is off, so the agent settles the disagreements' : 'the reviewers do not disagree'})`);
     } else {
       const hasStandardsFinding = [...findings.findings, ...debate.new_findings].some(f => f.axis === 'standards');
       const finalRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'final' });

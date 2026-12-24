@@ -8,7 +8,7 @@ import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { validateFindings, validateDebate, validateFinal } from '../skills/cross-agent-review/scripts/lib/validate.mjs';
 import {
   canSkipFinal,
-  synthesizeUnanimousFinal,
+  synthesizeFinal,
   shouldFallbackToFullReview,
 } from '../skills/cross-agent-review/scripts/review.mjs';
 import * as code from '../skills/cross-agent-review/scripts/code.mjs';
@@ -87,6 +87,7 @@ console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses-' + stage, par
     version: 'cross-agent-review.config.v1',
     lead: { cli: 'codex', model: 'm-main' },
     challenger: { cli: 'opencode', model: 'p/m-debate' },
+    options: { codeReviewJudge: true },
   }));
   return { binDir, xdg };
 }
@@ -158,7 +159,7 @@ test('validateFindings, validateDebate, and validateFinal enforce exact prior_bl
   assert.throws(() => validateFinal(finalDoc([{ id: 'R1:F1', status: 'fixed', evidence: '  ' }, validPb[1]]), m, d, 'final', { priorBlockerIds: carried }), /evidence/);
 });
 
-test('canSkipFinal refuses shortcut when any carried blocker is still_present or disputed, and synthesizeUnanimousFinal preserves agreed dispositions', () => {
+test('canSkipFinal refuses shortcut when any carried blocker is still_present or disputed, and synthesizeFinal preserves agreed dispositions', () => {
   const head = 'b'.repeat(40);
   const baseMain = (pb) => ({ schema: 'debate-review.findings.v1', head, verdict: 'approve', summary: 'Checked.', findings: [], prior_blockers: pb });
   const baseDebate = (pb) => ({ schema: 'debate-review.debate.v1', head, verdicts: [], new_findings: [], prior_blockers: pb });
@@ -167,7 +168,7 @@ test('canSkipFinal refuses shortcut when any carried blocker is still_present or
   const mFixed = baseMain([{ id: 'R1:F1', status: 'fixed', evidence: 'app.py:2 guards empty list' }]);
   const dFixed = baseDebate([{ id: 'R1:F1', status: 'fixed', evidence: 'confirmed at app.py:2' }]);
   assert.equal(canSkipFinal(mFixed, dFixed, { local: true }), true);
-  const synth = synthesizeUnanimousFinal(head, mFixed, dFixed, { priorBlockerIds: ['R1:F1'] });
+  const synth = synthesizeFinal(head, mFixed, dFixed, { priorBlockerIds: ['R1:F1'] });
   assert.equal(synth.doc.prior_blockers.length, 1);
   assert.equal(synth.doc.prior_blockers[0].id, 'R1:F1');
   assert.equal(synth.doc.prior_blockers[0].status, 'fixed');
@@ -183,6 +184,17 @@ test('canSkipFinal refuses shortcut when any carried blocker is still_present or
   // Both report still_present -> must NOT skip final!
   const mStill = baseMain([{ id: 'R1:F1', status: 'still_present', evidence: 'app.py:2 still broken' }]);
   assert.equal(canSkipFinal(mStill, dStill, { local: true }), false);
+
+  // A candidate review asks the judge only about a real disagreement, and without one the blocker stays open.
+  const candidate = { judge: true, singleReviewer: null };
+  assert.equal(canSkipFinal(mStill, dStill, { local: true, candidate }), true);
+  for (const [main, debate] of [[mFixed, dStill], [mStill, dFixed]]) {
+    assert.equal(canSkipFinal(main, debate, { local: true, candidate }), false);
+    assert.equal(canSkipFinal(main, debate, { local: true, candidate: { ...candidate, judge: false } }), true);
+    const [prior] = synthesizeFinal(head, main, debate, { priorBlockerIds: ['R1:F1'] }).doc.prior_blockers;
+    assert.equal(prior.status, 'still_present');
+    assert.match(prior.evidence, /still/);
+  }
 });
 
 test('shouldFallbackToFullReview applies conservative byte, multi-file ratio, contract-path, and signature heuristics', () => {
@@ -312,7 +324,7 @@ test('cross-round blocker carry-forward blocks finish after unrelated amendment 
     assert.equal('earlyStopHint' in doc2, false);
     assert.deepEqual(doc2.carriedBlockers, ['R1:F1']);
 
-    // Even if orchestrator tries an editorial amendment + no_further_review, agreementReason must refuse early stop while R1:F1 is unresolved.
+    // Even if orchestrator tries an amendment + no_further_review, agreementReason must refuse early stop while R1:F1 is unresolved.
     const v2File = path.join(dir, 'v2.json');
     fs.writeFileSync(v2File, JSON.stringify({
       review_rating: 8, no_further_review: false,
@@ -554,7 +566,7 @@ test('review --local falls back cleanly on missing prev-tree and fails closed if
   }
 });
 
-test('agreementReason refuses an agreed editorial early stop while a carried prior blocker remains unresolved', () => {
+test('agreementReason refuses an early stop after a docs-only fix while a carried prior blocker remains unresolved', () => {
   const dir = makeTmp('debate-cf-agreed-');
   const home = path.join(dir, 'home');
   const repo = path.join(dir, 'repo');

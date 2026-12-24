@@ -13,6 +13,7 @@ const LANES = { lead: ['review-main', 'plan-debate'], challenger: ['review-debat
 const DEFAULT = 'default';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const NOT_ISOLATED = 'These reviewers use your own settings and permissions, and are not isolated.';
+const JUDGE = 'A third review settles code findings that the two reviewers disagree on.';
 const plain = name => name.replace(' (experimental)', '');
 /** The end of a long path, so that the label it is in leaves room for the values. */
 const short = file => (file.length > 24 ? `…${file.slice(-23)}` : file);
@@ -55,6 +56,9 @@ function withOption(state, key, value, byDefault) {
   const { options: __, ...config } = state.config;
   return { ...state, config: Object.keys(options).length || state.saved.options ? { ...config, options } : config };
 }
+
+/** Naming the judge's reviewer turns it on, unless the option says otherwise. */
+const judgeByDefault = config => Boolean(config.lanes?.['review-final']);
 
 // ---------- rows ----------
 
@@ -112,6 +116,8 @@ export function settingsRows(state) {
         set: (current, value) => ({ ...current, followsOther: value === 'other', config: withBackup(config, { none: null, other: otherReviewer(config), custom: state.saved.fallbackByCli }[value]) }),
       },
       toggle('web', 'Check facts online', config.options?.webLookup !== false, (current, on) => withOption(current, 'webLookup', on, true)),
+      toggle('judge', 'Judge code disputes', config.options?.codeReviewJudge ?? judgeByDefault(config),
+        (current, on) => ({ ...withOption(current, 'codeReviewJudge', on, judgeByDefault(config)), message: on ? JUDGE : '' })),
       ...(apps ? [toggle('native', `Watch reviewers in ${apps}`, config.options?.nativeReviewers === true,
         (current, on) => ({ ...withOption(current, 'nativeReviewers', on, false), message: on ? NOT_ISOLATED : '' }))] : []),
       ...(state.project ? [toggle('project', `Review ${short(tilde(state.project.path))}`, state.reviewProject, (current, on) => ({ ...current, reviewProject: on }))] : []),

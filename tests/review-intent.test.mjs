@@ -13,12 +13,12 @@ const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-intent-')));
 after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 
-// One finding at every stage forces the final reviewer to run too.
+// A finding the second reviewer rejects makes the judge run too, so every stage is covered.
 const finding = { id: 'F1', axis: 'spec', severity: 'blocking', confidence: 0.9, file: 'app.js', line_start: 1, line_end: 1, claim: 'c', evidence: 'e', recommendation: 'r' };
 const head = '0'.repeat(40);
 const PAYLOADS = {
   main: { schema: 'debate-review.findings.v1', head, verdict: 'needs-attention', summary: 's', findings: [finding] },
-  debate: { schema: 'debate-review.debate.v1', head, verdicts: [{ id: 'F1', verdict: 'confirm', reason: 'r', evidence: 'e' }], new_findings: [] },
+  debate: { schema: 'debate-review.debate.v1', head, verdicts: [{ id: 'F1', verdict: 'refute', reason: 'r', evidence: 'e' }], new_findings: [] },
   final: { schema: 'debate-review.final.v1', head, summary: 's', findings: [{ ...finding, status: 'agreed', debate_note: 'n' }] },
 };
 // Each fake reviewer records the brief it received and the intent file it could read.
@@ -52,7 +52,7 @@ function setup({ lanes } = {}) {
     GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com',
   };
   for (const d of [repo, env.HOME]) fs.mkdirSync(d, { recursive: true });
-  writeCrossDebateConfig(env.XDG_CONFIG_HOME, lanes ?? { lead: { cli: 'codex' }, challenger: { cli: 'claude' } });
+  writeCrossDebateConfig(env.XDG_CONFIG_HOME, { options: { codeReviewJudge: true }, ...(lanes ?? { lead: { cli: 'codex' }, challenger: { cli: 'claude' } }) });
   common.ensureHome(env.DEBATE_HOME);
   const exec = (cmd, args) => {
     const r = spawnSync(cmd, args, { cwd: repo, env, encoding: 'utf8' });

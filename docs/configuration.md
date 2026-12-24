@@ -18,9 +18,9 @@ one host, set them under `lanes` in the file; the screen names them and leaves t
 | `plan-debate` | Lead reviewer | Secondary plan reviewer |
 | `plan-debate-<seat>` | Lead reviewer | Overrides the secondary plan reviewer for one host |
 | `plan-judge` | Optional advisor | Explicit plan-dispute escalation; shared across hosts |
-| `review-main` | Lead reviewer | Main code/PR reviewer (and stage 3 unless `review-final` is set) |
+| `review-main` | Lead reviewer | Main code/PR reviewer (and the judge unless `review-final` is set) |
 | `review-debate` | Challenger | Challenges code/PR findings and can add findings |
-| `review-final` | Optional adjudicator | Optional stage 3 code/PR adjudicator lane |
+| `review-final` | Optional judge | Judges what the two code/PR reviewers disagree on |
 
 Give the Lead reviewer your strongest deep-thinking model with high effort, since it carries the heaviest review load.
 Give the Challenger a capable model from a different family; a lighter model saves quota, though very small models
@@ -68,6 +68,7 @@ a broken seat override fails preflight instead of falling back to the shared lan
 | `config.json` `options.incrementalCodeReview` (`DEBATE_INCREMENTAL_CODE_REVIEW`) | Review small non-contract Round 2+ code amendments incrementally with `.debate-review/round-delta.patch` (`false` by default; set `true` or `DEBATE_INCREMENTAL_CODE_REVIEW=1` to enable) |
 | `config.json` `options.webLookup` (`DEBATE_WEB_LOOKUP`) | Let reviewers check outside facts online ([what each may do](../skills/cross-agent-review/references/operations.md#web-lookup); `true` by default; set `false` or `DEBATE_WEB_LOOKUP=0` to disable) |
 | `config.json` `options.nativeReviewers` | Inside T3 Code and Orca, let your agent start the reviewers itself ([native reviewers](#native-reviewers); `false` by default) |
+| `config.json` `options.codeReviewJudge` | Let a third review settle what the two reviewers of a local code review disagree on ([judge](#judge-for-code-disputes); `false` by default, `true` when `review-final` is set) |
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
 | `~/.cache/debate-review/` | Standalone PR and local review artifacts |
 
@@ -126,7 +127,7 @@ Native reviewers are less strict than background ones:
 If your agent can't start a reviewer, the review runs in the background when that CLI is installed.
 Versions before 1.0 reject a config file that contains these settings.
 
-## Optional lanes (`plan-judge` and `review-final`)
+## Judge for plan disputes
 
 Add `plan-judge` under `lanes` to enable explicit plan-dispute escalation:
 
@@ -139,8 +140,26 @@ and does not block installation or normal reviews. Malformed entries still fail 
 Judge usage is counted once under stage `judge` with its own attempt and failure counters. Served model stays
 `null` without explicit runtime evidence.
 
-Add `review-final` under `lanes` to use a separate adjudicator for stage 3 of code/PR reviews. When omitted, stage 3
-reuses the stage 1 `review-main` reviewer (or whichever fallback won stage 1).
+## Judge for code disputes
+
+Your agent rules on every finding of a local code review, including the ones the two reviewers disagree on. You can have
+a third review settle those first. It is off by default, because it takes more time and tokens. Turn it on with **Judge
+code disputes** in the [settings screen](setup.md#change-settings-or-turn-reviews-off-for-a-project), or in `config.json`:
+
+```json
+"options": { "codeReviewJudge": true }
+```
+
+The judge runs only when the second reviewer rejects a finding or adds one, or when the two disagree on whether an earlier
+blocking problem is fixed. The `review-main` reviewer does it, or the backup that stood in for it. To use another one, add
+`review-final` under `lanes`, which also turns the judge on:
+
+```json
+"review-final": { "cli": "claude", "model": "opus", "effort": "high" }
+```
+
+Reviews of GitHub pull requests and `review --local` always end with this third review when there is something to settle,
+because no agent rules on their findings. Versions before 1.0 reject a config file that contains `codeReviewJudge`.
 
 Claude's native permission allowlist matches literal paths; `setup hooks --agent claude` prints entries for both
 the invoked catalog path and its resolved path. Workflow details live in [operations](../skills/cross-agent-review/references/operations.md).
