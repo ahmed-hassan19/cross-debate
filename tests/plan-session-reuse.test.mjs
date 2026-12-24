@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { extractJson, prepareCodexIsolation } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { parsePlanSections, buildPlanDiff } from '../skills/cross-agent-review/scripts/lib/plan-diff.mjs';
-import { isSessionFallbackEligible, normalizeResumedClaudeCost, renderResumedHistory, resolveReusableSession } from '../skills/cross-agent-review/scripts/plan.mjs';
+import { isSessionFallbackEligible, normalizeResumedClaudeCost, normalizeResumedCodexUsage, renderResumedHistory, resolveReusableSession } from '../skills/cross-agent-review/scripts/plan.mjs';
 import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
 import { commitAll, makeRepo, makeTmp } from './helpers/repo.mjs';
 
@@ -46,7 +46,9 @@ if (rule.rateLimit) { print({ type: 'turn.failed', error: { message: 'You have h
 if (rule.lostSession || !fs.existsSync(rollout)) { process.stderr.write('Error: no rollout found for thread id ' + session + '\\n'); process.exit(1); }
 fs.writeFileSync(after('-o'), answer);
 print({ type: 'thread.started', thread_id: session });
-print({ type: 'turn.completed', usage: { input_tokens: resumedSession ? 120 : 400, cached_input_tokens: 0, output_tokens: 30 } });`
+// Like the real CLI, a resumed turn reports the totals of the whole session.
+const resumedRounds = resumedSession ? round - 1 : 0;
+print({ type: 'turn.completed', usage: { input_tokens: 400 + 120 * resumedRounds, cached_input_tokens: 90 * resumedRounds, output_tokens: 30 * (1 + resumedRounds) } });`
     : `if (rule.edit) fs.writeFileSync('app.js', 'export const x = 888;\\n');
 if (rule.error) { print({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: session, result: rule.error }); process.exit(1); }
 print({ type: 'system', subtype: 'init', session_id: session, permissionMode: 'plan' });
@@ -54,7 +56,7 @@ print({ type: 'result', subtype: 'success', is_error: false, session_id: session
 `;
 
 /** A repository, stub reviewers with a backup lane for the primary, and a plan with one more revision per round. */
-function setup(t, { rules = {}, homeInRepo = false } = {}) {
+function setup(t, { rules = {}, lanes = {}, homeInRepo = false } = {}) {
   const dir = makeTmp('debate-plan-session-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const at = (...parts) => path.join(dir, ...parts);
@@ -68,6 +70,7 @@ function setup(t, { rules = {}, homeInRepo = false } = {}) {
       'plan-main-claude': { cli: 'codex', model: 'stub-codex', effort: 'high' },
       'plan-debate-claude': { cli: 'claude', model: 'stub-claude', effort: 'high' },
       backup: { cli: 'claude', model: 'stub-backup', effort: 'high' },
+      ...lanes,
     },
     fallbackLanes: { 'plan-main-claude': ['backup'] },
     options: { planSessionReuse: true },
@@ -131,6 +134,11 @@ test('each plan reviewer resumes its own session with only the changes and a map
   assert.deepEqual([JSON.parse(history).round, JSON.parse(history).findings.map(f => f.id)], [2, ['S2']], 'only the round before');
   assert.ok(secondary3.brief.includes(history));
   assert.deepEqual(s.lastAttempt(doc).promptSizes.map(p => [p.resumeMode, p.historyBytes]), Array(2).fill(['diff', Buffer.byteLength(history)]));
+
+  // Each resumed Codex round counts only its own tokens; the session totals are kept to subtract from next time.
+  const codex = s.run(doc).rounds.map(r => r.attempts[0].agents.find(a => a.stage === 'primary'));
+  assert.deepEqual(codex.map(a => [a.usage.input, a.usage.cacheRead, a.usage.output]), [[400, 0, 30], [120, 90, 30], [120, 90, 30]]);
+  assert.deepEqual(codex.map(a => a.cumulativeSessionUsage?.input), [undefined, 520, 640]);
 });
 
 test('after a failover in round 1, round 2 starts the first lane fresh and still resumes the other reviewer', (t) => {
@@ -139,6 +147,43 @@ test('after a failover in round 1, round 2 starts the first lane fresh and still
   const [[primary], [secondary]] = ['primary', 'secondary-1'].map(role => s.calls(2, role));
   assert.deepEqual([primary.tool, primary.resumedSession, hasFullPlan(primary)], ['codex', null, true]);
   assert.equal(secondary.resumedSession, 'claude-secondary-1');
+});
+
+test('a backup reviewer resumes its own session in later rounds, and starts fresh when that session is gone', async (t) => {
+  const limited = { 'codex:primary': { rateLimit: true }, 'claude:primary': { everyRound: true } };
+  const seen = (s, round, tool) => s.calls(round, 'primary').filter(c => c.tool === tool).map(c => [c.resumedSession, hasFullPlan(c)]);
+  const backup = attempt => attempt.agents.filter(a => a.lane === 'backup');
+
+  await t.test('in every later round, with only the changes', (t) => {
+    const s = setup(t, { rules: limited });
+    let doc = s.secondRound();
+    s.accept(doc, s.plans[2]);
+    doc = s.review(doc, s.plans[2]);
+    assert.equal(doc.runStatus, 'awaiting_verdict', JSON.stringify(doc));
+    assert.deepEqual([1, 2, 3].map(round => seen(s, round, 'claude')), [[[null, true]], [['claude-primary', false]], [['claude-primary', false]]]);
+    for (const [round, change] of [[2, '+Cap retries at 3.'], [3, '+Cap retries at 3 with backoff.']]) assert.ok(s.calls(round, 'primary').at(-1).brief.includes(change), change);
+    const attempt = s.lastAttempt(doc);
+    assert.deepEqual(backup(attempt).map(a => a.resumedSession), ['claude-primary']);
+    assert.equal(attempt.promptSizes.find(p => p.lane === 'backup').resumeMode, 'diff');
+  });
+  await t.test('also Codex with the state inside the checkout, whose session folder is staged outside it', (t) => {
+    const s = setup(t, {
+      homeInRepo: true, rules: { 'claude:primary': { error: 'Rate limit exceeded. Resets in 1 hour.' } },
+      lanes: { 'plan-main-claude': { cli: 'claude', model: 'stub-claude', effort: 'high' }, backup: { cli: 'codex', model: 'stub-codex', effort: 'high' } },
+    });
+    const doc = s.secondRound();
+    assert.equal(doc.runStatus, 'awaiting_verdict', JSON.stringify(doc));
+    assert.deepEqual(seen(s, 2, 'codex'), [['codex-primary', false]]);
+    assert.deepEqual(backup(s.lastAttempt(doc)).map(a => a.usage.input), [120]);
+  });
+  await t.test('when its session is gone', (t) => {
+    const s = setup(t, { rules: { ...limited, 'claude:primary:r2:resume': { error: 'No conversation found with session ID: claude-primary' } } });
+    const doc = s.secondRound();
+    assert.equal(doc.runStatus, 'awaiting_verdict', JSON.stringify(doc));
+    assert.deepEqual(seen(s, 2, 'claude'), [['claude-primary', false], [null, true]]);
+    assert.equal(s.lastAttempt(doc).sessionFallbacks.length, 1);
+    assert.ok(fs.existsSync(path.join(doc.artifacts.attemptDir, 'relay-fallback-1-fresh', 'result.json')));
+  });
 });
 
 test('when one resumed reviewer fails, the retry starts both fresh with the full plan', (t) => {
@@ -397,6 +442,21 @@ test('normalizeResumedClaudeCost subtracts the earlier rounds only when Claude r
     const { cost, cumulativeSessionCost } = normalizeResumedClaudeCost(run, roundNo, 'sess-c1', reported, dir, { usage });
     assert.deepEqual([cost, cumulativeSessionCost], expected, label);
   }
+});
+
+test('normalizeResumedCodexUsage counts only the resumed round and keeps totals that restarted', () => {
+  const usage = (input, cacheRead, output) => ({ input, cacheRead, cacheWrite: null, output });
+  const round = (roundUsage, extra) => ({ attempts: [{ agents: [{ implementer: 'codex', sessionId: 's1', usage: roundUsage, ...extra }] }] });
+  const total = usage(1000, 700, 50);
+  const first = round(usage(400, 100, 20));
+  const unchanged = { usage: total, cumulativeSessionUsage: null };
+  for (const [label, rounds, session, expected] of [
+    ['an older run, which stored the session totals as the usage of the round', [first, round(usage(900, 600, 40))], 's1', { usage: usage(100, 100, 10), cumulativeSessionUsage: total }],
+    ['a run that stored both', [first, round(usage(500, 500, 20), { cumulativeSessionUsage: usage(900, 600, 40) })], 's1', { usage: usage(100, 100, 10), cumulativeSessionUsage: total }],
+    ['another session', [first], 'other-session', unchanged],
+    ['totals lower than before', [round(usage(2000, 0, 5))], 's1', unchanged],
+  ]) assert.deepEqual(normalizeResumedCodexUsage({ rounds }, rounds.length + 1, session, total), expected, label);
+  assert.equal(normalizeResumedCodexUsage({ rounds: [first] }, 2, 's1', null).usage, null);
 });
 
 test('extractJson accepts a missing closing fence but not truncated JSON, where an earlier block still wins', () => {

@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { debateHome, isMainModule, parseArgs, CLI, RUN_SCHEMA, nowIso, sessionKey, writeJson } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { normalizeResumedCodexUsage } from '../skills/cross-agent-review/scripts/plan.mjs';
 import { AGENT_CONFIG, quarantineInstructions } from '../skills/cross-agent-review/scripts/review.mjs';
 
 const HELP = `Usage: node scripts/replay-benchmark.mjs <freeze|analyze|run|rescore> [options]
@@ -373,13 +374,14 @@ export function resolvePlanAgentDirs(attemptDir, agents) {
     const role = ag.stage || 'primary';
     const state = roleState.get(role) || { seenInitial: false, prevWasSessionFallback: false, failoverCount: 0 };
     const suffix = role === 'primary' ? '' : `-${role}`;
+    const base = state.failoverCount ? `relay${suffix}-fallback-${state.failoverCount}` : `relay${suffix}`;
     let name;
     if (!state.seenInitial) {
       state.seenInitial = true;
-      name = `relay${suffix}`;
+      name = base;
     } else if (state.prevWasSessionFallback) {
       state.prevWasSessionFallback = false;
-      name = `relay${suffix}-fresh`;
+      name = `${base}-fresh`;
     } else {
       state.failoverCount += 1;
       name = `relay${suffix}-fallback-${state.failoverCount}`;
@@ -388,6 +390,12 @@ export function resolvePlanAgentDirs(attemptDir, agents) {
     roleState.set(role, state);
     return { agent: ag, dir: attemptDir ? path.join(attemptDir, name) : null };
   });
+}
+
+/** A plan agent's own tokens for one round; resumed Codex sessions report totals for the whole session. */
+function planRoundUsage(run, roundNo, agent, reported) {
+  if (agent.implementer !== 'codex' || !agent.resumedSession) return reported;
+  return normalizeResumedCodexUsage(run, roundNo, agent.resumedSession, agent.cumulativeSessionUsage || reported).usage;
 }
 
 function resolveCodeAttemptMetrics(runDirPath, attempt) {
@@ -615,7 +623,7 @@ function freezePlanFixture({ home, outDir, entry }) {
           model: ag.servedModel ?? ag.model ?? null, seconds: num(ag.seconds) ? ag.seconds : null,
           supersededByFailover: Boolean(ag.supersededByFailover),
           ...(ag.supersededBySessionFallback ? { supersededBySessionFallback: true } : {}),
-          usage: parsed.usage,
+          usage: planRoundUsage(run, rd.round, ag, parsed.usage),
           costUsd: num(ag.cost) ? ag.cost : parsed.costUsd,
           ...(num(ag.cumulativeSessionCost) ? { cumulativeCostUsd: ag.cumulativeSessionCost } : {}),
           partial: parsed.partial,
@@ -1193,7 +1201,7 @@ function planTrialFindings(trialOut, round) {
   return Array.isArray(findings) ? findings : null;
 }
 
-function collectPlanAgentMetrics(attemptDir, attempt) {
+function collectPlanAgentMetrics(run, roundNo, attemptDir, attempt) {
   const resolved = resolvePlanAgentDirs(attemptDir, attempt?.agents);
   const agents = [];
   let inputTokens = 0;
@@ -1205,6 +1213,7 @@ function collectPlanAgentMetrics(attemptDir, attempt) {
     const exists = Boolean(agent.implementer && dir && fs.existsSync(dir));
     const parsed = exists ? parseRelayUsage(agent.implementer, dir) : { usage: null, costUsd: null, partial: false };
     if (exists) {
+      parsed.usage = planRoundUsage(run, roundNo, agent, parsed.usage);
       if (num(parsed.usage?.input)) { inputTokens += parsed.usage.input; hasInput = true; }
       if (num(parsed.usage?.output)) { outputTokens += parsed.usage.output; hasOutput = true; }
       if (parsed.partial) partialSteps += 1;
@@ -1301,7 +1310,7 @@ function runPlanTrial({ suiteDir, item, spec, trialOut, timeout, cliPath }) {
     const attemptDir = doc?.artifacts?.attemptDir;
     const runJson = doc?.runId ? readJsonIfExists(path.join(homeDir, 'runs', doc.runId, 'run.json')) : null;
     const attempt = runJson?.rounds?.at(-1)?.attempts?.at(-1);
-    const { totals, agents, resumedCount, sessionFallbacks } = collectPlanAgentMetrics(attemptDir, attempt);
+    const { totals, agents, resumedCount, sessionFallbacks } = collectPlanAgentMetrics(runJson, item.round, attemptDir, attempt);
     const findings = planTrialFindings(trialOut, item.round);
     return {
       fixtureId: item.fixtureId, round: item.round, repeat: item.repeat, arm: spec.name,
@@ -1407,7 +1416,7 @@ function runChainedPlanTrajectory({ suiteDir, item, spec, trialOut, timeout, cli
         ? doc.artifacts.attemptDir
         : (attempt?.dir && runId ? path.join(homeDir, 'runs', runId, attempt.dir) : null);
       const { totals, agents, resumedCount, sessionFallbacks } = attempt
-        ? collectPlanAgentMetrics(attemptDir, attempt)
+        ? collectPlanAgentMetrics(runJson, roundInfo.round, attemptDir, attempt)
         : { totals: { inputTokens: null, outputTokens: null, partialSteps: 0 }, agents: [], resumedCount: 0, sessionFallbacks: 0 };
       const findings = docMatchesRound ? planTrialFindings(trialOut, roundInfo.round) : null;
       const invalidOutput = proc.status !== 0 || !docMatchesRound || doc?.runStatus !== 'awaiting_verdict' || !findings;
