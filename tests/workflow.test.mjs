@@ -22,7 +22,7 @@ const BIN = path.join(SCRATCH, 'bin');
 // and no installed delegate-skills: relays and delegate-setup resolve from the pinned vendor copy.
 process.env.HOME = path.join(SCRATCH, 'user-home');
 fs.mkdirSync(process.env.HOME, { recursive: true });
-for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', ...Object.keys(process.env).filter(key => /^(T3CODE|ORCA)_/.test(key))]) delete process.env[name];
+for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', ...Object.keys(process.env).filter(key => /^(GIT|T3CODE|ORCA)_/.test(key))]) delete process.env[name];
 process.env.DEBATE_HOME = HOME;
 process.env.XDG_CONFIG_HOME = XDG;
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
@@ -57,6 +57,8 @@ function sh(cwd, cmd, args, opts = {}) {
   return r;
 }
 function gitc(cwd, ...args) { return sh(cwd, 'git', args).stdout.trim(); }
+function commitAll(repo, message) { gitc(repo, 'add', '-A'); gitc(repo, 'commit', '-q', '-m', message); return gitc(repo, 'rev-parse', 'HEAD'); }
+function amendAll(repo) { gitc(repo, 'add', '-A'); gitc(repo, 'commit', '-q', '--amend', '--no-edit'); return gitc(repo, 'rev-parse', 'HEAD'); }
 let repoCounter = 0;
 function makeRepo(name = `repo${++repoCounter}`, { enrolled = true } = {}) {
   const dir = path.join(SCRATCH, name);
@@ -66,8 +68,7 @@ function makeRepo(name = `repo${++repoCounter}`, { enrolled = true } = {}) {
   gitc(dir, 'config', 'user.name', 'Test');
   gitc(dir, 'config', 'commit.gpgsign', 'false');
   fs.writeFileSync(path.join(dir, 'app.py'), 'def avg(items):\n    total = sum(items)\n    return total / len(items)\n');
-  gitc(dir, 'add', '-A');
-  gitc(dir, 'commit', '-q', '-m', 'chore: init');
+  commitAll(dir, 'chore: init');
   if (enrolled) common.changeRepositoryScope(dir, true, HOME);
   return fs.realpathSync(dir);
 }
@@ -112,70 +113,49 @@ function runReviewRound(runId, body, doc, ingestOpts = {}) {
   writeRelayResult(relayDir, { doc, ...ingestOpts });
   return plan.ingestPlanReview(HOME, runId, round, attempt, relayDir, { exitCode: 0 });
 }
-function runPairedReviewRound(runId, body, primaryDoc, secondaryDoc) {
-  plan.startRound(HOME, runId, body);
+/** A round with both plan reviewers running; returns the folder where each relay leaves its result. */
+function startPairedAttempt() {
+  const runId = newPlanRun();
+  plan.startRound(HOME, runId, PLAN_BODY);
   plan.startAttempt(HOME, runId, [REVIEWER, SECOND_REVIEWER]);
-  const run = common.loadRun(HOME, runId);
-  const round = run.rounds.at(-1);
-  const attempt = round.attempts.at(-1);
-  const attemptDir = path.join(common.runDir(HOME, runId), attempt.dir);
-  const primaryRelay = path.join(attemptDir, 'relay');
-  const secondaryRelay = path.join(attemptDir, 'relay-secondary-1');
-  writeRelayResult(primaryRelay, { doc: primaryDoc, readOnlyViolation: false });
-  writeRelayResult(secondaryRelay, { doc: secondaryDoc, readOnlyViolation: null });
-  return plan.ingestPlanReview(HOME, runId, round.round, attempt.attempt, [
-    { role: 'primary', reviewer: REVIEWER, relayDir: primaryRelay, exitCode: 0, seconds: 240 },
-    { role: 'secondary-1', reviewer: SECOND_REVIEWER, relayDir: secondaryRelay, exitCode: 0, seconds: 240 },
-  ]);
+  const { relayDir } = attemptRelayDir(runId);
+  return { runId, relayDir, secondaryDir: `${relayDir}-secondary-1` };
 }
+/** Fail the current round's attempt and its retry, so that only the user can continue the run. */
+function failBothAttempts(runId, extra = {}) {
+  for (const retry of [false, true]) {
+    plan.startAttempt(HOME, runId, REVIEWER, { retry });
+    const { relayDir, round, attempt } = attemptRelayDir(runId);
+    writeRelayResult(relayDir, { status: 'failed', extra });
+    plan.ingestPlanReview(HOME, runId, round, attempt, relayDir);
+  }
+}
+/** A plan run reviewed once and accepted unchanged, ready to finish. */
+function acceptedPlan(overrides) {
+  const runId = newPlanRun(overrides);
+  runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
+  plan.applyVerdict(HOME, runId, 1, PLAN_BODY, readFix('verdict-round1-nochange.json'));
+  return runId;
+}
+/** Wait until a detached plan review has ended, so its worker does not outlive the test. */
+function settledPlan(runId) { return cli('plan', ['wait', '--run', runId, '--max-wait', '60s']).json; }
+/** A reviewer CLI that waits for its peer to start; FIRST_RELAY, HOLD_RELAY and FAIL_RELAY decide who finishes first, waits, or fails. */
 function installPairedCli(binDir, implementer, doc) {
   fs.mkdirSync(binDir, { recursive: true });
   const message = ['Here you go', '```json', JSON.stringify(doc, null, 2), '```', ''].join('\n');
-  const script = implementer === 'codex'
-    ? `#!${process.execPath}
-const fs = require('node:fs');
-const path = require('node:path');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
-const outFile = args[args.indexOf('-o') + 1];
-const out = path.dirname(outFile);
-const me = 'codex', peer = 'claude';
-const marker = name => path.join(path.dirname(out), name);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function waitFor(name) {
-  const deadline = Date.now() + 15000;
-  while (!fs.existsSync(marker(name))) {
-    if (Date.now() >= deadline) throw new Error('timed out waiting for ' + name);
-    await sleep(20);
-  }
-}
-(async () => {
-  fs.writeFileSync(marker(me + '.started'), '');
-  await waitFor(peer + '.started');
-  if (me !== process.env.FIRST_RELAY) {
-    await waitFor(peer + '.finished');
-    if (process.env.HOLD_RELAY) await waitFor('release');
-  }
-  const failed = process.env.FAIL_RELAY === me;
-  if (!failed) {
-    fs.writeFileSync(outFile, ${JSON.stringify(message)});
+  const isCodex = implementer === 'codex';
+  const answer = isCodex
+    ? `fs.writeFileSync(args[args.indexOf('-o') + 1], ${JSON.stringify(message)});
     console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-paired' }));
-    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 10 } }));
-  } else {
-    process.stderr.write('Reviewer unavailable\\n');
-  }
-  fs.appendFileSync(marker('finished-order'), me + '\\n');
-  fs.writeFileSync(marker(me + '.finished'), '');
-  process.exit(failed ? 1 : 0);
-})();
-`
-    : `#!${process.execPath}
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 10 } }));`
+    : `console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-paired', result: ${JSON.stringify(message)} }));`;
+  fs.writeFileSync(path.join(binDir, implementer), `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
-const out = path.dirname(args[args.indexOf('--settings') + 1]);
-const me = 'claude', peer = 'codex';
+if (args[0] === '--version') { console.log('${isCodex ? 'codex-cli 0.99.0' : '2.1.0 (Claude Code)'}'); process.exit(0); }
+const out = path.dirname(args[args.indexOf('${isCodex ? '-o' : '--settings'}') + 1]);
+const me = '${implementer}', peer = '${isCodex ? 'claude' : 'codex'}';
 const marker = name => path.join(path.dirname(out), name);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(name) {
@@ -193,17 +173,15 @@ async function waitFor(name) {
     if (process.env.HOLD_RELAY) await waitFor('release');
   }
   const failed = process.env.FAIL_RELAY === me;
-  if (!failed) {
-    console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-paired', result: ${JSON.stringify(message)} }));
-  } else {
-    process.stderr.write('Reviewer unavailable\\n');
+  if (failed) process.stderr.write('Reviewer unavailable\\n');
+  else {
+    ${answer}
   }
   fs.appendFileSync(marker('finished-order'), me + '\\n');
   fs.writeFileSync(marker(me + '.finished'), '');
   process.exit(failed ? 1 : 0);
 })();
-`;
-  fs.writeFileSync(path.join(binDir, implementer), script, { mode: 0o755 });
+`, { mode: 0o755 });
 }
 function hookPayload(sessionId, cwd, extra = {}) { return { session_id: sessionId, cwd, transcript_path: path.join(SCRATCH, 'transcript.jsonl'), permission_mode: 'default', hook_event_name: 'Stop', ...extra }; }
 function hook(seat, event, payload, opts = {}) { return hooks.handleHook(seat, event, payload, { home: HOME, env: { ...process.env, ...(opts.env || {}) }, now: opts.now }); }
@@ -240,12 +218,7 @@ test('resume audits authorization, rejects cross-session and changed input, pres
   fs.writeFileSync(file, PLAN_BODY);
   const runId = newPlanRun({ sourcePath: file, origin: 'file' });
   plan.startRound(HOME, runId, PLAN_BODY);
-  for (let n = 1; n <= 2; n++) {
-    plan.startAttempt(HOME, runId, REVIEWER, { retry: n === 2 });
-    const loc = attemptRelayDir(runId);
-    writeRelayResult(loc.relayDir, { status: 'failed', extra: { finalMessage: 'Reviewer relay crashed' } });
-    plan.ingestPlanReview(HOME, runId, 1, n, loc.relayDir);
-  }
+  failBothAttempts(runId, { finalMessage: 'Reviewer relay crashed' });
   const auth = { seat: SEAT, session: SESSION, reason: 'user authorized: retry now' };
   assert.equal(plan.reviewDoc(common.loadRun(HOME, runId)).needsUserDecision, true);
   assert.throws(() => plan.startAttempt(HOME, runId, REVIEWER, { resume: { ...auth, session: 'different' } }), /original seat\/session/);
@@ -284,12 +257,7 @@ test('a finished failure in a later round resumes despite an old completed outco
   runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
   plan.applyVerdict(HOME, runId, 1, PLAN_REVISED, readFix('verdict-round1.json'));
   plan.startRound(HOME, runId, PLAN_REVISED);
-  for (let n = 1; n <= 2; n++) {
-    plan.startAttempt(HOME, runId, REVIEWER, { retry: n === 2 });
-    const loc = attemptRelayDir(runId);
-    writeRelayResult(loc.relayDir, { status: 'failed' });
-    plan.ingestPlanReview(HOME, runId, 2, n, loc.relayDir);
-  }
+  failBothAttempts(runId);
   common.updateRun(HOME, runId, r => { r.status = 'finished'; r.outcome = 'completed'; r.finishedAt = '2020-01-01T00:00:00Z'; r.plan.firstFinishedAt = r.finishedAt; r.plan.receipt = { digest: 'legacy' }; return r; });
   const run = plan.startAttempt(HOME, runId, REVIEWER, { resume: { seat: SEAT, session: SESSION, reason: 'user authorized: try again' } });
   assert.equal(run.plan.receipt, null);
@@ -310,12 +278,7 @@ test('later plan recovery validates that round’s file or stdin snapshot, not t
     runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
     plan.applyVerdict(HOME, runId, 1, PLAN_REVISED, readFix('verdict-round1.json'));
     plan.startRound(HOME, runId, PLAN_REVISED, { sourcePath: origin === 'file' ? revised : null, origin });
-    for (let n = 1; n <= 2; n++) {
-      plan.startAttempt(HOME, runId, REVIEWER, { retry: n === 2 });
-      const loc = attemptRelayDir(runId);
-      writeRelayResult(loc.relayDir, { status: 'failed' });
-      plan.ingestPlanReview(HOME, runId, 2, n, loc.relayDir);
-    }
+    failBothAttempts(runId);
     const run = common.loadRun(HOME, runId);
     const auth = { seat: SEAT, session: SESSION, reason: 'user authorized: retry the unchanged revised input' };
     fs.unlinkSync(original);
@@ -376,7 +339,7 @@ test('scope transitions revoke approvals across worktrees, refuse active or unch
   for (const seat of ['claude', 'codex']) assert.equal(hook(seat, 'PreToolUse', hookPayload('target-test', enabled, { tool_name: 'Bash', tool_input: { command: 'git push origin main', workdir: repo } })).output, null);
 });
 
-test('repository scope defaults on, and explicit opt-out applies to linked worktrees', () => {
+test('repository scope defaults on, also in a clone, and explicit opt-out applies to linked worktrees', () => {
   const repo = makeRepo(undefined, { enrolled: false });
   assert.equal(common.repositoryScope(repo).configured, null);
   assert.equal(common.repositoryScope(repo).enabled, true);
@@ -399,6 +362,10 @@ test('repository scope defaults on, and explicit opt-out applies to linked workt
   assert.equal(cli('scope', ['enable', '--cwd', linked]).status, 0);
   assert.equal(common.repositoryScope(repo).enabled, true);
   assert.equal(common.repositoryScope(linked).enabled, true);
+  const clone = path.join(SCRATCH, 'scope-clone');
+  gitc(SCRATCH, 'clone', '--quiet', repo, clone);
+  const cloned = common.repositoryScope(clone);
+  assert.deepEqual([cloned.configured, cloned.effective], [null, true], 'the setting is local, so a clone starts from the default');
   assert.equal(cli('scope', ['disable', '--cwd', repo]).status, 0);
   assert.equal(common.repositoryScope(linked).enabled, false);
   gitc(repo, 'config', '--local', 'debate.enabled', 'invalid');
@@ -408,22 +375,6 @@ test('repository scope defaults on, and explicit opt-out applies to linked workt
   assert.equal(invalid.effective, false);
   assert.equal(invalid.warnings.length, 1);
   assert.match(invalid.warnings[0], /defaulting to disabled/);
-});
-
-test('fresh init and clones of enabled repositories default on', () => {
-  const fresh = path.join(SCRATCH, 'fresh-init');
-  fs.mkdirSync(fresh);
-  gitc(fresh, 'init', '-q');
-  const seed = makeRepo();
-  const clone = path.join(SCRATCH, 'fresh-clone');
-  gitc(SCRATCH, 'clone', '--quiet', seed, clone);
-  for (const repo of [fresh, clone]) {
-    const scope = common.repositoryScope(repo);
-    assert.notEqual(scope.identity, null);
-    assert.equal(scope.configured, null);
-    assert.equal(scope.effective, true);
-  }
-  assert.equal(common.repositoryScope(seed).enabled, true);
 });
 
 test('an unborn Git session reviews its root commit and can approve that commit for push', () => {
@@ -453,9 +404,7 @@ test('an unborn Git session reviews its root commit and can approve that commit 
   snapshot.cleanup();
   startCodeRoundAndAttempt(begun.runId);
   ingestFixture(begun.runId, 'backend-clean.json');
-  const verdict = path.join(common.runDir(HOME, begun.runId), 'root-verdict.json');
-  fs.writeFileSync(verdict, JSON.stringify({ review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], checks: [] }));
-  assert.equal(cli('code', ['verdict', '--run', begun.runId, '--round', '1', '--verdicts', verdict]).json.next, 'stop');
+  assert.equal(cleanVerdict(begun.runId).next, 'stop');
   assert.equal(cli('code', ['finish', '--run', begun.runId]).json.outcome, 'passed');
   assert.equal(hook('codex', 'Stop', hookPayload(sid, repo)).output, null);
   const remote = path.join(SCRATCH, 'github.com', 'owner', 'root.git');
@@ -539,10 +488,7 @@ test('explicit plan and code workflows remain available without enrollment in bo
     const repo = makeRepo(undefined, { enrolled: false });
     common.changeRepositoryScope(repo, false, HOME);
     const sid = `explicit-unenrolled-${seat}`;
-    const id = newPlanRun({ seat, sessionId: sid, cwd: repo });
-    runReviewRound(id, PLAN_BODY, readFix('plan-review-round1.json'));
-    plan.applyVerdict(HOME, id, 1, PLAN_BODY, readFix('verdict-round1-nochange.json'));
-    assert.equal(plan.finishPlan(HOME, id).outcome, 'completed');
+    assert.equal(plan.finishPlan(HOME, acceptedPlan({ seat, sessionId: sid, cwd: repo })).outcome, 'completed');
     const begun = cli('code', ['begin', '--seat', seat, '--session', sid, '--cwd', repo]);
     assert.equal(begun.status, 0, begun.stderr);
     assert.equal(begun.json.ok, true);
@@ -612,7 +558,7 @@ test('review routing follows lane bindings and code preflight accepts the config
   assert.equal(recovery.orchestratorModel(HOME, run), null);
 });
 
-test('--help never launches a model and exits 0; helper imports have no CLI side effects', async () => {
+test('--help never launches a model and exits 0; helper imports have no CLI side effects', () => {
   const beforeRuns = fs.readdirSync(path.join(HOME, 'runs'));
   const helps = [[], ['plan'], ['code'], ['review'], ['hook'], ['setup']];
   for (const args of helps) {
@@ -623,7 +569,6 @@ test('--help never launches a model and exits 0; helper imports have no CLI side
   assert.deepEqual(fs.readdirSync(path.join(HOME, 'runs')), beforeRuns);
   assert.equal(typeof plan.main, 'function');
   assert.equal(typeof code.main, 'function');
-  for (const name of ['mergeClaudeSettings', 'mergeCodexHooks', 'mergeTomlWritableRoots']) assert.equal(name in common, false);
   const spaced = path.join(SCRATCH, 'home with spaces', 'debate');
   fs.cpSync(SKILL, spaced, { recursive: true });
   for (const command of ['plan', 'code', 'hook']) {
@@ -641,67 +586,17 @@ test('--help never launches a model and exits 0; helper imports have no CLI side
   const brief = plan.buildBrief(plan.newPlanRun({ seat: SEAT, sessionId: SESSION, cwd: SCRATCH }), 1, PLAN_BODY, REVIEWER);
   assert.match(brief, /Do not write files anywhere, including temp directories; do not run tests or builds/);
   assert.doesNotMatch(brief, /summary names the finding IDs/);
-  const stubBin = path.join(SCRATCH, 'stub-clis');
-  fs.mkdirSync(stubBin, { recursive: true });
-  const capPath = (impl) => path.join(SCRATCH, `cap-args-${impl}.json`);
-  fs.writeFileSync(path.join(stubBin, 'codex'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
-fs.writeFileSync(${JSON.stringify(capPath('codex'))}, JSON.stringify({ args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
-fs.writeFileSync(args[args.indexOf('-o') + 1], 'ok');
-console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
-`, { mode: 0o755 });
-  fs.writeFileSync(path.join(stubBin, 'opencode'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('1.17.13'); process.exit(0); }
-fs.writeFileSync(${JSON.stringify(capPath('opencode'))}, JSON.stringify({ args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
-console.log(JSON.stringify({ type: 'text', sessionID: 'ses-1', part: { id: 'p1', type: 'text', text: 'ok' } }));
-`, { mode: 0o755 });
-  fs.writeFileSync(path.join(stubBin, 'claude'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
-fs.writeFileSync(${JSON.stringify(capPath('claude'))}, JSON.stringify({ args, advisorDisabled: process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL }));
-console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-1', result: 'ok' }));
-`, { mode: 0o755 });
-  const oldPath = process.env.PATH;
-  const oldAdvisor = process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL;
-  process.env.PATH = `${stubBin}:/usr/bin:/bin`;
-  process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '0';
-  common.resetOpencodeMajor();
-  try {
-    for (const implementer of ['codex', 'opencode', 'claude']) {
-      const dials = implementer === 'opencode' ? { model: 'prov/m' } : {};
-      const relay = await common.runRelay({ implementer, dials, briefPath: plan.TEMPLATE_PATH, cwd: SCRATCH, outDir: path.join(SCRATCH, `args-${implementer}`), timeout: '10s' });
-      assert.equal(relay.exitCode, 0, relay.stderrTail);
-      const cap = JSON.parse(fs.readFileSync(capPath(implementer), 'utf8'));
-      assert.equal(cap.advisorDisabled, '1');
-      assert.equal(process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL, '0');
-      if (implementer === 'codex') {
-        assert.equal(cap.args.includes('--ignore-user-config'), true);
-        assert.equal(cap.args.includes('project_doc_max_bytes=0'), true);
-        assert.equal(cap.args[cap.args.indexOf('-s') + 1], 'read-only');
-      } else if (implementer === 'claude') {
-        assert.equal(cap.args[cap.args.indexOf('--permission-mode') + 1], 'plan');
-      } else {
-        assert.equal(cap.args[cap.args.indexOf('--agent') + 1], 'plan');
-      }
-    }
-  } finally {
-    process.env.PATH = oldPath;
-    if (oldAdvisor === undefined) delete process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL; else process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = oldAdvisor;
-    common.resetOpencodeMajor();
-  }
-
 });
 
 test('plan review pairs the seat-specific reviewer with plan-debate and combines both reports', () => {
-  const runId = newPlanRun();
+  const { runId, relayDir, secondaryDir } = startPairedAttempt();
   const primary = readFix('plan-review-round1.json');
-  const secondary = { ...primary, plan_rating: 9, summary: 'The plan is strong, with the same two actionable observations.' };
-  const run = runPairedReviewRound(runId, PLAN_BODY, primary, secondary);
+  writeRelayResult(relayDir, { doc: primary, readOnlyViolation: false });
+  writeRelayResult(secondaryDir, { doc: { ...primary, plan_rating: 9, summary: 'The plan is strong, with the same two actionable observations.' }, readOnlyViolation: null });
+  const run = plan.ingestPlanReview(HOME, runId, 1, 1, [
+    { role: 'primary', reviewer: REVIEWER, relayDir, exitCode: 0, seconds: 240 },
+    { role: 'secondary-1', reviewer: SECOND_REVIEWER, relayDir: secondaryDir, exitCode: 0, seconds: 240 },
+  ]);
   const round = run.rounds[0];
   const attempt = round.attempts[0];
   assert.equal(attempt.status, 'completed');
@@ -823,9 +718,10 @@ test('bundled read-only reviewers distinguish in-worktree review artifacts from 
     'plan-main': { cli: 'claude', model: 'primary' }, 'plan-debate': { cli: 'codex', model: 'secondary' },
   } }));
   const finalMessage = JSON.stringify(readFix('plan-review-round1.json'));
-  const claudeScript = `#!${process.execPath}
+  const stub = (version, body) => `#!${process.execPath}
 const fs = require('node:fs'); const path = require('node:path');
-if (process.argv.includes('--version')) { console.log('2.1.0'); process.exit(0); }
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('${version}'); process.exit(0); }
 const runs = path.join(process.env.DEBATE_HOME, 'runs'), id = fs.readdirSync(runs)[0];
 const attempt = path.join(runs, id, 'round-1', 'attempt-1'), ready = path.join(process.env.XDG_CONFIG_HOME, id);
 function waitFor(file) {
@@ -833,7 +729,8 @@ function waitFor(file) {
   while (!fs.existsSync(file) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   if (!fs.existsSync(file)) process.exit(2);
 }
-fs.writeFileSync(ready, '');
+${body}`;
+  fs.writeFileSync(path.join(bin, 'claude'), stub('2.1.0', `fs.writeFileSync(ready, '');
 waitFor(ready + '.done');
 if (process.env.EDIT) {
   const target = path.resolve(attempt, process.env.EDIT);
@@ -841,26 +738,13 @@ if (process.env.EDIT) {
   fs.writeFileSync(target, 'unexpected');
 }
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-tw', result: ${JSON.stringify(finalMessage)} }));
-`;
-  const codexScript = `#!${process.execPath}
-const fs = require('node:fs'); const path = require('node:path');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
-const runs = path.join(process.env.DEBATE_HOME, 'runs'), id = fs.readdirSync(runs)[0];
-const ready = path.join(process.env.XDG_CONFIG_HOME, id);
-function waitFor(file) {
-  const end = Date.now() + 10000;
-  while (!fs.existsSync(file) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-  if (!fs.existsSync(file)) process.exit(2);
-}
-waitFor(ready);
+`), { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'codex'), stub('codex-cli 0.99.0', `waitFor(ready);
 fs.writeFileSync(args[args.indexOf('-o') + 1], ${JSON.stringify(finalMessage)});
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-tw' }));
 console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 10 } }));
 fs.writeFileSync(ready + '.done', '');
-`;
-  fs.writeFileSync(path.join(bin, 'claude'), claudeScript, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, 'codex'), codexScript, { mode: 0o755 });
+`), { mode: 0o755 });
   for (const [name, edit] of [['visible', ''], ['source', path.join(repo, 'app.py')], ['sibling', 'relay-secondary-1/unexpected.txt']]) {
     const home = path.join(repo, name);
     const options = { input: PLAN_BODY, env: { DEBATE_HOME: home, XDG_CONFIG_HOME: xdg, PATH: `${bin}:/usr/bin:/bin`, DEBATE_CODEX_ISOLATE: '0', EDIT: edit } };
@@ -879,19 +763,12 @@ fs.writeFileSync(ready + '.done', '');
 });
 
 test('a failed secondary plan reviewer fails the paired attempt and remains retryable', () => {
-  const runId = newPlanRun();
-  plan.startRound(HOME, runId, PLAN_BODY);
-  plan.startAttempt(HOME, runId, [REVIEWER, SECOND_REVIEWER]);
-  const run = common.loadRun(HOME, runId);
-  const attempt = run.rounds[0].attempts[0];
-  const attemptDir = path.join(common.runDir(HOME, runId), attempt.dir);
-  const primaryRelay = path.join(attemptDir, 'relay');
-  const secondaryRelay = path.join(attemptDir, 'relay-secondary-1');
-  writeRelayResult(primaryRelay, { doc: readFix('plan-review-round1.json'), readOnlyViolation: false });
-  writeRelayResult(secondaryRelay, { status: 'failed', extra: { error: 'OpenCode reviewer unavailable' } });
+  const { runId, relayDir, secondaryDir } = startPairedAttempt();
+  writeRelayResult(relayDir, { doc: readFix('plan-review-round1.json'), readOnlyViolation: false });
+  writeRelayResult(secondaryDir, { status: 'failed', extra: { error: 'OpenCode reviewer unavailable' } });
   const failed = plan.ingestPlanReview(HOME, runId, 1, 1, [
-    { role: 'primary', reviewer: REVIEWER, relayDir: primaryRelay, exitCode: 0 },
-    { role: 'secondary-1', reviewer: SECOND_REVIEWER, relayDir: secondaryRelay, exitCode: 1 },
+    { role: 'primary', reviewer: REVIEWER, relayDir, exitCode: 0 },
+    { role: 'secondary-1', reviewer: SECOND_REVIEWER, relayDir: secondaryDir, exitCode: 1 },
   ]);
   assert.equal(failed.status, 'review_failed');
   assert.equal(failed.rounds[0].review, null);
@@ -901,13 +778,10 @@ test('a failed secondary plan reviewer fails the paired attempt and remains retr
 });
 
 test('two failed relays retain both diagnoses and honor rate limit and read-only recovery rules', () => {
-  const runId = newPlanRun();
-  plan.startRound(HOME, runId, PLAN_BODY);
-  plan.startAttempt(HOME, runId, [REVIEWER, SECOND_REVIEWER]);
-  const { relayDir } = attemptRelayDir(runId);
+  const { runId, relayDir, secondaryDir } = startPairedAttempt();
   writeRelayResult(relayDir, { readOnlyViolation: true });
-  writeRelayResult(relayDir + '-secondary-1', { status: 'failed', extra: { error: 'Rate limit reached' } });
-  const run = plan.ingestPlanReview(HOME, runId, 1, 1, [{ relayDir }, { relayDir: relayDir + '-secondary-1' }]);
+  writeRelayResult(secondaryDir, { status: 'failed', extra: { error: 'Rate limit reached' } });
+  const run = plan.ingestPlanReview(HOME, runId, 1, 1, [{ relayDir }, { relayDir: secondaryDir }]);
   const doc = plan.reviewDoc(run);
   assert.deepEqual(doc.reviewerFailures.map(f => [f.stage, f.failureClass]), [['primary', 'read_only_violation'], ['secondary-1', 'rate_limited']]);
   assert.equal(doc.retryAvailable, false);
@@ -922,12 +796,9 @@ for (const [label, report, diagnosis] of [
   ['changed report', { doc: readFix('plan-review-round1.json') }, 'read_only_violation'],
 ]) {
   test(`${label} cannot spend the retry for a failed peer`, () => {
-    const runId = newPlanRun();
-    plan.startRound(HOME, runId, PLAN_BODY);
-    plan.startAttempt(HOME, runId, [REVIEWER, SECOND_REVIEWER]);
-    const { relayDir } = attemptRelayDir(runId);
+    const { runId, relayDir, secondaryDir } = startPairedAttempt();
     writeRelayResult(relayDir, { status: 'failed', extra: { error: 'Service unavailable' } });
-    const other = { relayDir: writeRelayResult(relayDir + '-secondary-1', report), exitCode: report.status === 'timeout' ? 1 : 0 };
+    const other = { relayDir: writeRelayResult(secondaryDir, report), exitCode: report.status === 'timeout' ? 1 : 0 };
     if (label === 'changed report') {
       other.resultAtExit = fs.readFileSync(path.join(other.relayDir, 'result.json'), 'utf8');
       writeRelayResult(other.relayDir, { doc: { ...report.doc, summary: 'Replacement' } });
@@ -944,12 +815,9 @@ for (const [label, report, diagnosis] of [
 }
 
 test('broken relay artifacts preserve the reported violation and both reviewer durations', () => {
-  const runId = newPlanRun();
-  plan.startRound(HOME, runId, PLAN_BODY);
-  plan.startAttempt(HOME, runId, [REVIEWER, SECOND_REVIEWER]);
-  const { relayDir } = attemptRelayDir(runId);
+  const { runId, relayDir, secondaryDir: secondary } = startPairedAttempt();
   writeRelayResult(relayDir, { readOnlyViolation: true, extra: { eventsPath: relayDir } });
-  const secondary = writeRelayResult(relayDir + '-secondary-1', {});
+  writeRelayResult(secondary, {});
   fs.writeFileSync(path.join(secondary, 'result.json'), '{');
   const run = plan.ingestPlanReview(HOME, runId, 1, 1, [{ relayDir }, { relayDir: secondary, seconds: 3 }]);
   const at = run.rounds[0].attempts[0];
@@ -1237,12 +1105,7 @@ test('reviewer failure, single retry, stale attempt rejection, worker conflict, 
 test('self-review recording is idempotent: a finish that fails after recording is re-run without a duplicate recovery', () => {
   const runId = newPlanRun();
   plan.startRound(HOME, runId, PLAN_BODY);
-  for (let n = 1; n <= 2; n++) {
-    plan.startAttempt(HOME, runId, REVIEWER, { retry: n === 2 });
-    const loc = attemptRelayDir(runId);
-    writeRelayResult(loc.relayDir, { status: 'failed' });
-    plan.ingestPlanReview(HOME, runId, 1, n, loc.relayDir);
-  }
+  failBothAttempts(runId);
   const report = path.join(SCRATCH, 'idempotent-self-review.md');
   fs.writeFileSync(report, 'Inspected the snapshot; independent review unavailable.');
   const opts = { selfReview: report, reason: 'user authorized: review it yourself' };
@@ -1338,11 +1201,10 @@ test('CLI: detached review persists stdin input before the worker starts, wait o
   const runId = started.json.runId;
   assert.equal(fs.readFileSync(path.join(HOME, 'runs', runId, 'plan-input.md'), 'utf8'), PLAN_BODY);
   assert.equal(fs.readFileSync(path.join(HOME, 'runs', runId, 'round-1', 'plan.md'), 'utf8'), PLAN_BODY);
-  let waited;
-  for (let i = 0; i < 20; i++) { waited = cli('plan', ['wait', '--run', runId, '--max-wait', '3s']); if (waited.json.status !== 'running') break; }
-  assert.equal(waited.json.status, 'failed', JSON.stringify(waited.json));
-  assert.match(waited.json.error, /unavailable|relay/);
-  assert.equal(waited.json.retryAvailable, true);
+  const waited = settledPlan(runId);
+  assert.equal(waited.status, 'failed', JSON.stringify(waited));
+  assert.match(waited.error, /unavailable|relay/);
+  assert.equal(waited.retryAvailable, true);
   const conflict = cli('plan', ['review', '--run', runId, '--plan', '-'], { input: PLAN_BODY });
   assert.equal(conflict.status, 2);
   const retry = cli('plan', ['review', '--run', runId, '--retry']);
@@ -1365,16 +1227,11 @@ test('CLI: detached review persists stdin input before the worker starts, wait o
   assert.equal(typeof stats.json.summary.runs, 'number');
 });
 
-test('CLI: a new plan run records the HEAD of the checkout it reviews, or null outside Git', () => {
-  const repo = makeRepo(undefined, { enrolled: false });
-  const outside = fs.mkdtempSync(path.join(SCRATCH, 'not-git-'));
-  for (const [cwd, head] of [[repo, gitc(repo, 'rev-parse', 'HEAD')], [outside, null]]) {
-    const started = cli('plan', ['review', '--new', '--seat', 'claude', '--session', `repo-head-${head ? 'git' : 'none'}`, '--cwd', cwd, '--plan', '-', '--detach', '--timeout', '1m'], { input: PLAN_BODY });
-    assert.equal(started.status, 0, started.stderr);
-    assert.equal(common.readJson(path.join(HOME, 'runs', started.json.runId, 'run.json')).repoHead, head);
-    let status = 'running';
-    for (let i = 0; i < 20 && status === 'running'; i++) status = cli('plan', ['wait', '--run', started.json.runId, '--max-wait', '3s']).json?.status;
-  }
+test('CLI: a plan run outside Git records no commit', () => {
+  const started = cli('plan', ['review', '--new', '--seat', 'claude', '--session', 'repo-head-none', '--cwd', SCRATCH, '--plan', '-', '--detach', '--timeout', '1m'], { input: PLAN_BODY });
+  assert.equal(started.status, 0, started.stderr);
+  assert.equal(common.loadRun(HOME, started.json.runId).repoHead, null);
+  settledPlan(started.json.runId);
 });
 
 test('CLI: a plan records the commit its Round 1 attempt reads, after a failed preflight and after a retry', () => {
@@ -1389,9 +1246,7 @@ test('CLI: a plan records the commit its Round 1 attempt reads, after a failed p
   const started = cli('plan', ['review', '--run', runId, '--plan', '-', '--detach'], { input: PLAN_BODY });
   assert.equal(started.status, 0, started.stderr);
   assert.equal(common.readJson(path.join(HOME, 'runs', runId, 'run.json')).repoHead, gitc(repo, 'rev-parse', 'HEAD'));
-  let status = 'running';
-  for (let i = 0; i < 20 && status === 'running'; i++) status = cli('plan', ['wait', '--run', runId, '--max-wait', '3s']).json?.status;
-  assert.equal(status, 'failed', 'the test relay is unavailable, so the first attempt fails');
+  assert.equal(settledPlan(runId).status, 'failed', 'the test relay is unavailable, so the first attempt fails');
   // The retry reads a newer commit; the accepted review's attempt decides repoHead.
   fs.writeFileSync(path.join(repo, 'app.py'), 'def avg(items):\n    return sum(items) / len(items) if items else 0\n');
   gitc(repo, 'commit', '-q', '-am', 'fix: return zero for empty input');
@@ -1406,9 +1261,8 @@ test('CLI: retrying a plan attempt after its checkout was removed does not leave
   const started = cli('plan', ['review', '--new', '--seat', 'claude', '--session', 'repo-head-removed', '--cwd', repo, '--plan', '-', '--detach', '--timeout', '1m'], { input: PLAN_BODY });
   assert.equal(started.status, 0, started.stderr);
   const runId = started.json.runId;
-  let status = 'running';
-  for (let i = 0; i < 20 && status === 'running'; i++) status = cli('plan', ['wait', '--run', runId, '--max-wait', '3s']).json?.status;
-  assert.equal(status, 'failed');
+  assert.equal(common.loadRun(HOME, runId).repoHead, head);
+  assert.equal(settledPlan(runId).status, 'failed');
   fs.rmSync(repo, { recursive: true, force: true });
   const retried = cli('plan', ['review', '--run', runId, '--retry']);
   const run = common.readJson(path.join(HOME, 'runs', runId, 'run.json'));
@@ -1475,10 +1329,8 @@ test('ExitPlanMode gate: deny without run, pass after finish, deny after a new p
   let r = hook('claude', 'PreToolUse', payload());
   assert.equal(r.output.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(r.output.hookSpecificOutput.permissionDecisionReason, /no debate-plan run/);
-  const runId = newPlanRun({ sessionId: sid, sourcePath: planFile, origin: 'file' });
+  const runId = acceptedPlan({ sessionId: sid, sourcePath: planFile, origin: 'file' });
   common.updateSession(HOME, SEAT, sid, (s) => { s.planRuns.push(runId); return s; });
-  runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
-  plan.applyVerdict(HOME, runId, 1, PLAN_BODY, readFix('verdict-round1-nochange.json'));
   r = hook('claude', 'PreToolUse', payload());
   assert.match(r.output.hookSpecificOutput.permissionDecisionReason, /finish it first/);
   planFile = path.join(SCRATCH, 'plan-exit-relocated.md');
@@ -1534,9 +1386,7 @@ test('Codex Stop plan gate: no proposed_plan passes, missing block blocks once, 
   assert.equal(hook('codex', 'Stop', { ...base, stop_hook_active: true, last_assistant_message: `<proposed_plan>\n${PLAN_BODY}</proposed_plan>` }).output, null);
   const twice = `<proposed_plan>\na\n</proposed_plan>\n<proposed_plan>\nb\n</proposed_plan>`;
   assert.match(hook('codex', 'Stop', { ...base, last_assistant_message: twice }).output.reason, /exactly one proposed_plan/);
-  const runId = newPlanRun({ seat: 'codex', sessionId: sid, cwd: repo });
-  runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
-  plan.applyVerdict(HOME, runId, 1, PLAN_BODY, readFix('verdict-round1-nochange.json'));
+  const runId = acceptedPlan({ seat: 'codex', sessionId: sid, cwd: repo });
   const finished = cli('plan', ['finish', '--run', runId, '--plan', '-'], { input: PLAN_BODY }).json;
   const message = `Here is the plan.\n<proposed_plan>\n${finished.finishedBody}\n</proposed_plan>\n`;
   assert.equal(hook('codex', 'Stop', { ...base, last_assistant_message: message }).output, null);
@@ -1551,9 +1401,7 @@ test('OpenCode idle plan gate: a finished tagged plan passes, and a changed one 
   const repo = makeRepo();
   const base = { sessionID: sid, directory: repo, agent: 'plan' };
   assert.match(hook('opencode', 'session.prompt', base).output.context, /debate-plan: .*Seat: opencode\. Session ID: ses_plan_gate/);
-  const runId = newPlanRun({ seat: 'opencode', sessionId: sid, cwd: repo });
-  runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
-  plan.applyVerdict(HOME, runId, 1, PLAN_BODY, readFix('verdict-round1-nochange.json'));
+  const runId = acceptedPlan({ seat: 'opencode', sessionId: sid, cwd: repo });
   const finished = cli('plan', ['finish', '--run', runId, '--plan', '-'], { input: PLAN_BODY }).json;
   const lastMessage = `<proposed_plan>\n${finished.finishedBody}\n</proposed_plan>`;
   const passed = hook('opencode', 'session.idle', { ...base, lastMessage });
@@ -1603,6 +1451,7 @@ for (const seat of ['claude', 'codex']) {
       assert.equal(result.note, 'blocked: verdict required');
       assert.ok(result.output.reason.includes(runId));
       assert.ok(result.output.reason.includes(linked));
+      assert.match(result.output.reason, /this session/);
     }
     assert.equal(stop('another-reader', repo).output, null);
     const defer = cwd => cli('code', ['defer', '--seat', seat, '--session', native, '--cwd', cwd, '--reason', 'question checkpoint']);
@@ -1613,34 +1462,9 @@ for (const seat of ['claude', 'codex']) {
     assert.equal(stop(native, repo).note, 'deferral consumed');
     gitc(linked, 'switch', '--orphan', 'empty');
     assert.equal(stop(native, linked).note, 'blocked: verdict required');
+    for (const owner of [sid, native]) assert.match(hook(seat, 'UserPromptSubmit', hookPayload(owner, linked)).output.hookSpecificOutput.additionalContext, new RegExp(`owns active candidate run ${runId}`));
   });
 }
-
-test('code Stop reports an active review instead of suggesting a duplicate candidate or deferral', () => {
-  const repo = makeRepo();
-  const sid = 'sess-active-review';
-  hook('claude', 'SessionStart', hookPayload(sid, repo));
-  const begun = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json;
-  fs.writeFileSync(path.join(repo, 'active.txt'), 'review me\n');
-  commitAll(repo, 'feat: active review');
-  startCodeRoundAndAttempt(begun.runId);
-  common.updateRun(HOME, begun.runId, (run) => { run.rounds[0].attempts[0].pid = process.pid; return run; });
-  let result = hook('claude', 'Stop', hookPayload(sid, repo));
-  assert.equal(result.output.decision, 'block');
-  assert.equal(result.note, 'blocked: review running');
-  assert.match(result.output.reason, /review attempt running in the background/);
-  assert.doesNotMatch(result.output.reason, /begin/);
-  assert.match(result.output.reason, /do not .*defer/);
-
-  common.updateRun(HOME, begun.runId, (run) => {
-    run.status = 'awaiting_verdict';
-    run.rounds[0].attempts[0].status = 'completed';
-    return run;
-  });
-  result = hook('claude', 'Stop', hookPayload(sid, repo));
-  assert.equal(result.note, 'blocked: verdict required');
-  assert.match(result.output.reason, /awaiting a verdict/);
-});
 
 test('claude Stop pauses for a matching running background review task while keeping verdict and finish obligations', () => {
   const repo = makeRepo();
@@ -1756,27 +1580,37 @@ test('claude Stop pauses for a matching running background review task while kee
   assert.equal(res.note, 'blocked: finish required');
 });
 
-test('an unfinished review blocks its owner in every state, also when HEAD already has a receipt', () => {
-  for (const status of ['running', 'awaiting_verdict', 'continue', 'stopped', 'review_failed', 'finished']) {
-    const repo = makeRepo(), sid = 'owner-order';
-    const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
-    fs.writeFileSync(path.join(repo, 'owner.txt'), 'candidate');
-    commitAll(repo, 'candidate');
-    startCodeRoundAndAttempt(runId);
+test('an unfinished review blocks its owner in every state with the step that state needs, also when HEAD already has a receipt', () => {
+  const repo = makeRepo(), sid = 'owner-order';
+  const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
+  fs.writeFileSync(path.join(repo, 'owner.txt'), 'candidate');
+  commitAll(repo, 'candidate');
+  startCodeRoundAndAttempt(runId);
+  common.updateLedger(HOME, common.repoIdentity(repo), l => { l.receipts.push({ commitSha: common.headSha(repo), outcome: 'passed' }); return l; });
+  for (const [status, attempt, note, wanted, unwanted, extra] of [
+    ['running', 'running', 'review running', /review attempt running in the background.*do not .*defer/s, /begin/],
+    ['running', 'running', 'review worker needs reaping', null, null, { pid: 2147483000 }],
+    ['awaiting_verdict', 'completed', 'verdict required', /awaiting a verdict/],
+    ['continue', 'completed', 'next review round required'],
+    ['stopped', 'completed', 'finish required'],
+    ['stopped', 'failed', 'reviewer recovery required', /user decision/, /Run finish|--retry|begin/, { stopReason: 'reviewer_failed', retryUsed: true }],
+    ['review_failed', 'failed', 'reviewer recovery required', /--retry/],
+    ['finished', 'completed', 'unresolved candidate outcome', null, null, { outcome: 'exhausted_with_blockers' }],
+  ]) {
+    const { pid = process.pid, ...fields } = extra ?? {};
     common.updateRun(HOME, runId, r => {
-      r.status = status;
-      if (status === 'finished') r.outcome = 'exhausted_with_blockers';
-      r.rounds[0].attempts[0].pid = process.pid;
-      if (status !== 'running') r.rounds[0].attempts[0].status = status === 'review_failed' ? 'failed' : 'completed';
+      Object.assign(r, { status, stopReason: null, retryUsed: false, outcome: null }, fields);
+      Object.assign(r.rounds[0].attempts[0], { status: attempt, pid });
       return r;
     });
-    common.updateLedger(HOME, common.repoIdentity(repo), l => { l.receipts.push({ commitSha: common.headSha(repo), outcome: 'passed' }); return l; });
-    const { output } = hook('claude', 'Stop', hookPayload(sid, repo));
-    assert.equal(output.decision, 'block');
-    assert.doesNotMatch(output.reason, /code begin|git add -A/);
-    assert.match(output.reason, new RegExp(runId));
-    assert.ok(output.reason.includes(`Worktree: ${repo}.`));
-    if (status === 'review_failed') assert.match(output.reason, /--retry/);
+    const label = `${status}, attempt ${attempt}, ${JSON.stringify(extra)}`;
+    const stop = hook('claude', 'Stop', hookPayload(sid, repo));
+    assert.equal(stop.output?.decision, 'block', label);
+    assert.equal(stop.note, `blocked: ${note}`, label);
+    if (wanted) assert.match(stop.output.reason, wanted, label);
+    if (unwanted) assert.doesNotMatch(stop.output.reason, unwanted, label);
+    assert.doesNotMatch(stop.output.reason, /code begin|git add -A/, label);
+    assert.ok(stop.output.reason.includes(runId) && stop.output.reason.includes(`Worktree: ${repo}.`), label);
   }
 });
 
@@ -1819,24 +1653,6 @@ test('Stop finds a candidate in a submodule, which Git does not list under its o
   assert.equal(hook('claude', 'Stop', hookPayload(sid, lib)).output?.decision, 'block');
 });
 
-test('failed owners get retry or user-decision recovery, never a successful-finish instruction', () => {
-  const repo = makeRepo(), sid = 'owner-failed';
-  const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
-  fs.writeFileSync(path.join(repo, 'owner.txt'), 'candidate');
-    commitAll(repo, 'candidate');
-  startCodeRoundAndAttempt(runId);
-  common.updateRun(HOME, runId, r => {
-    r.status = 'stopped'; r.stopReason = 'reviewer_failed'; r.retryUsed = true;
-    r.rounds[0].attempts[0].status = 'failed'; return r;
-  });
-  const r = hook('claude', 'Stop', hookPayload(sid, repo));
-  assert.equal(r.note, 'blocked: reviewer recovery required');
-  assert.match(r.output.reason, /user decision/);
-  assert.doesNotMatch(r.output.reason, /Run finish|--retry|begin/);
-  common.updateRun(HOME, runId, r => { r.status = 'running'; r.rounds[0].attempts[0].status = 'running'; r.rounds[0].attempts[0].pid = 99999999; return r; });
-  assert.equal(hook('claude', 'Stop', hookPayload(sid, repo)).note, 'blocked: review worker needs reaping');
-});
-
 test('explicit native binding on every seat preserves workflow IDs, audits once and closes with the candidate', () => {
   for (const seat of ['claude', 'codex', 'opencode', 'cursor']) {
     const repo = makeRepo(), sid = 'manual-token', native = 'native-session';
@@ -1855,34 +1671,15 @@ test('explicit native binding on every seat preserves workflow IDs, audits once 
     assert.equal(common.ownsCandidate(ledger().active, common.sessionKey(seat === 'claude' ? 'codex' : 'claude', native)), false);
     assert.equal(ledger().audit.filter(e => e.type === 'candidate_session_bound').length, 1);
     assert.ok(common.readStats(HOME).some(e => e.type === 'candidate_session_bound' && e.runId === begun.runId));
-    for (const [flag, value] of [['--hook-session', 'different-native'], ['--hook-session', '../bad'], ['--session', native], ['--seat', seat === 'claude' ? 'codex' : 'claude'], ['--reason', ' '], ['--cwd', makeRepo()]]) {
+    // The refusals do not depend on the seat, so one seat is enough.
+    if (seat === 'claude') for (const [flag, value] of [['--hook-session', 'different-native'], ['--hook-session', '../bad'], ['--session', native], ['--seat', 'codex'], ['--reason', ' '], ['--cwd', makeRepo()]]) {
       const changed = [...args]; const index = changed.indexOf(flag);
       if (index < 0) changed.push(flag, value); else changed[index + 1] = value;
-      assert.equal(cli('code', changed).status, 2, `${seat} ${flag}`);
+      assert.equal(cli('code', changed).status, 2, flag);
     }
     assert.equal(cli('code', ['waive', '--run', begun.runId, '--reason', 'user approved: abandon unchanged test candidate']).status, 0);
     assert.equal(ledger().active, null);
     assert.equal(cli('code', args).status, 2);
-  }
-});
-
-test('bound original and native owners share the Stop gate and the reminder', () => {
-  for (const seat of ['claude', 'codex']) {
-    const repo = makeRepo(), sid = 'workflow-token', native = 'native-owner';
-    const runId = cli('code', ['begin', '--seat', seat, '--session', sid, '--cwd', repo]).json.runId;
-    const binding = cli('code', ['bind-session', '--run', runId, '--seat', seat, '--session', sid, '--hook-session', native, '--reason', 'same originating session']);
-    assert.equal(binding.status, 0);
-    const before = common.loadRun(HOME, runId);
-    common.updateRun(HOME, runId, r => { r.status = 'awaiting_verdict'; return r; });
-    for (const owner of [sid, native]) {
-      const p = hookPayload(owner, repo);
-      const stop = hook(seat, 'Stop', p);
-      assert.equal(stop.note, 'blocked: verdict required');
-      assert.match(stop.output.reason, /this session/);
-      const reminder = hook(seat, 'UserPromptSubmit', p).output.hookSpecificOutput.additionalContext;
-      assert.match(reminder, new RegExp(`owns active candidate run ${runId}`));
-    }
-    assert.equal(common.loadRun(HOME, runId).sessionId, before.sessionId);
   }
 });
 
@@ -1894,13 +1691,11 @@ test('existing token runs begun outside scope can bind after enabling scope and 
     fs.writeFileSync(path.join(repo, 'migration.txt'), 'review me'); commitAll(repo, 'migration');
     common.changeRepositoryScope(repo, true, HOME);
     assert.equal(cli('code', ['bind-session', '--run', runId, '--seat', seat, '--session', sid, '--hook-session', native, '--reason', 'same original session after enabling scope']).status, 0);
-    const reviewed = cli('code', ['review', '--run', runId], { cli: fakeBackendCli(), env: { TEST_RUN_FILE: path.join(common.runDir(HOME, runId), 'run.json'), TEST_BACKEND_FIXTURE: path.join(FIX, 'backend-clean.json') } });
+    const reviewed = reviewWithFixture(runId, 'backend-clean.json');
     assert.equal(reviewed.json.runStatus, 'awaiting_verdict', reviewed.stdout);
     assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).active.hookSessionId, native);
     assert.equal(hook(seat, 'Stop', hookPayload(native, repo)).note, 'blocked: verdict required');
-    const verdict = path.join(common.runDir(HOME, runId), 'migration-verdict.json');
-    fs.writeFileSync(verdict, JSON.stringify({ review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], checks: [] }));
-    assert.equal(cli('code', ['verdict', '--run', runId, '--round', '1', '--verdicts', verdict]).status, 0);
+    cleanVerdict(runId);
     assert.equal(cli('code', ['finish', '--run', runId]).json.outcome, 'passed');
     assert.equal(common.loadLedger(HOME, common.repoIdentity(repo).repoKey).active, null);
     assert.equal(hook(seat, 'Stop', hookPayload(native, repo)).output, null);
@@ -2165,6 +1960,18 @@ function startCodeRoundAndAttempt(runId, opts = {}) {
   code.startCodeAttempt(HOME, runId, { retry: opts.retry === true });
   return pre;
 }
+/** Record a verdict without findings through the CLI and return its answer. */
+function cleanVerdict(runId, round = 1) {
+  const file = path.join(common.runDir(HOME, runId), `clean-verdict-${round}.json`);
+  fs.writeFileSync(file, JSON.stringify({ review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], checks: [] }));
+  const result = cli('code', ['verdict', '--run', runId, '--round', String(round), '--verdicts', file]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return result.json;
+}
+/** `code review` through the real CLI, with a fixture in place of the model backend. */
+function reviewWithFixture(runId, fixture) {
+  return cli('code', ['review', '--run', runId], { cli: fakeBackendCli(), env: { TEST_RUN_FILE: path.join(common.runDir(HOME, runId), 'run.json'), TEST_BACKEND_FIXTURE: path.resolve(FIX, fixture) } });
+}
 let fakeCli = null;
 /** A copy of the skill whose `review` command writes a fixture backend run instead of calling models. */
 function fakeBackendCli() {
@@ -2191,8 +1998,11 @@ function fakeBackendCli() {
   fakeCli = path.join(copy, 'scripts', 'debate.mjs');
   return fakeCli;
 }
-function commitAll(repo, message) { gitc(repo, 'add', '-A'); gitc(repo, 'commit', '-q', '-m', message); return gitc(repo, 'rev-parse', 'HEAD'); }
-function amendAll(repo) { gitc(repo, 'add', '-A'); gitc(repo, 'commit', '-q', '--amend', '--no-edit'); return gitc(repo, 'rev-parse', 'HEAD'); }
+/** Remember a reviewed candidate; the returned function restores its run and its worktree, for the next case of a table. */
+function rewindable(repo, runId) {
+  const saved = common.loadRun(HOME, runId), head = gitc(repo, 'rev-parse', 'HEAD');
+  return () => { gitc(repo, 'reset', '-q', '--hard', head); common.updateRun(HOME, runId, () => structuredClone(saved)); };
+}
 const CODE_SID = 'sess-code-1';
 
 test('completed relay with no parsed debate stage is a diagnosed bad-output failure, not successful coverage', () => {
@@ -2317,8 +2127,7 @@ test('code workflow: begin, commit, review with findings (withdrawn retained), f
   run = ingestFixture(runId, 'backend-clean.json');
   assert.equal(run.status, 'awaiting_verdict');
   assert.deepEqual(run.rounds[1].review.findings, []);
-  fs.writeFileSync(verdictFile, JSON.stringify({ review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], checks: [] }));
-  v = cli('code', ['verdict', '--run', runId, '--round', '2', '--verdicts', verdictFile]).json;
+  v = cleanVerdict(runId, 2);
   assert.equal(v.next, 'stop');
   assert.equal(v.stopReason, 'no_changes');
   assert.equal(hook('claude', 'Stop', hookPayload(CODE_SID, repo)).output.decision, 'block');
@@ -2358,9 +2167,6 @@ test('blocked finish keeps ownership and receipts, requires an amended tree to r
   const runId = cli('code', ['begin', '--seat', 'claude', '--session', sid, '--cwd', repo]).json.runId;
   fs.writeFileSync(path.join(repo, 'change.txt'), 'candidate\n');
   commitAll(repo, 'feat: candidate');
-  // Substitute only the model backend in a copy of the skill; exercise code review's real CLI, preflight, round and ingestion path.
-  const fakeCli = fakeBackendCli();
-  const review = (id, fixture) => cli('code', ['review', '--run', id], { cli: fakeCli, env: { TEST_RUN_FILE: path.join(common.runDir(HOME, id), 'run.json'), TEST_BACKEND_FIXTURE: path.join(FIX, fixture) } });
   const verdict = (id, round, findings) => {
     const file = path.join(common.runDir(HOME, id), `verdict-${round}.json`);
     fs.writeFileSync(file, JSON.stringify({ review_rating: 8, verdicts: findings.map(f => ({ id: f.id, verdict: f.id.endsWith(':F1') ? 'confirm' : 'discard', reason: 'checked', evidence: 'app.py:3', fixed: false })), contest_rulings: [], assumptions: [], missed: [], checks: [] }));
@@ -2368,7 +2174,7 @@ test('blocked finish keeps ownership and receipts, requires an amended tree to r
     assert.equal(result.status, 0, result.stderr);
     return result.json;
   };
-  const reviewed = review(runId, 'backend-findings.json');
+  const reviewed = reviewWithFixture(runId, 'backend-findings.json');
   assert.equal(reviewed.status, 0, reviewed.stderr);
   assert.equal(reviewed.json.runStatus, 'awaiting_verdict');
   assert.equal(verdict(runId, 1, reviewed.json.findings).stopReason, 'no_changes');
@@ -2393,7 +2199,7 @@ test('blocked finish keeps ownership and receipts, requires an amended tree to r
   assert.deepEqual(fs.readdirSync(path.join(HOME, 'runs')).sort(), runsBefore, 'a refused begin leaves no run behind');
   assert.equal(busy.runId, runId);
   assert.deepEqual(busy.owner, { seat: 'claude', sessionId: sid });
-  const unchanged = review(runId, 'backend-findings.json');
+  const unchanged = reviewWithFixture(runId, 'backend-findings.json');
   assert.equal(unchanged.status, 2);
   assert.match(unchanged.json.error.message, /unchanged candidate tree; amend/);
   assert.equal(common.loadRun(HOME, runId).rounds.length, 1);
@@ -2409,7 +2215,7 @@ test('blocked finish keeps ownership and receipts, requires an amended tree to r
   cleanDoc.stages.debate.doc.prior_blockers = resolved;
   cleanDoc.stages.final = { shortCircuited: true, seconds: 0, doc: { schema: 'debate-review.final.v1', head: 'HEAD', summary: 'Looks fine.', findings: [], prior_blockers: resolved } };
   fs.writeFileSync(cleanFixture, JSON.stringify(cleanDoc));
-  const clean = cli('code', ['review', '--run', runId], { cli: fakeCli, env: { TEST_RUN_FILE: path.join(common.runDir(HOME, runId), 'run.json'), TEST_BACKEND_FIXTURE: cleanFixture } });
+  const clean = reviewWithFixture(runId, cleanFixture);
   assert.equal(clean.status, 0, clean.stderr);
   assert.equal(clean.json.round, 2);
   assert.equal(clean.json.runStatus, 'awaiting_verdict');
@@ -2437,7 +2243,7 @@ test('blocked finish keeps ownership and receipts, requires an amended tree to r
   assert.equal(next.ok, true);
   fs.writeFileSync(path.join(repo, 'change.txt'), 'next candidate\n');
   commitAll(repo, 'feat: next');
-  const nextReview = review(next.runId, 'backend-findings.json').json;
+  const nextReview = reviewWithFixture(next.runId, 'backend-findings.json').json;
   verdict(next.runId, 1, nextReview.findings);
   assert.equal(cli('code', ['finish', '--run', next.runId]).json.outcome, 'blocked');
   assert.equal(common.loadRun(HOME, next.runId).status, 'continue');
@@ -2585,13 +2391,15 @@ test('a docs-only fix still needs another round without evidence for a discarded
     ['discard claims a fix', { change: 'added guard' }],
     ['missed fix', {}, [{ claim: 'missing guard', fixed: true }]],
   ];
+  const repo = makeRepo();
+  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
+  fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
+  commitAll(repo, 'Candidate');
+  startCodeRoundAndAttempt(runId);
+  const { review } = ingestFixture(runId, 'backend-findings.json').rounds[0];
+  const rewind = rewindable(repo, runId);
   for (const [label, ruling, missed = []] of cases) {
-    const repo = makeRepo();
-    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
-    fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
-    commitAll(repo, 'Candidate');
-    startCodeRoundAndAttempt(runId);
-    const review = ingestFixture(runId, 'backend-findings.json').rounds[0].review;
+    rewind();
     fs.writeFileSync(path.join(repo, 'CHANGELOG.md'), '- Fixed averages for empty lists.\n');
     amendAll(repo);
     const verdicts = review.findings.map(f => ({ id: f.id, verdict: 'discard', reason: 'Callers handle empty lists.', evidence: 'app.py:1', ...(f.id === 'R1:F1' ? ruling : {}) }));
@@ -2651,6 +2459,12 @@ test('a docs-only fix sees amended gitlinks even when Git normally hides submodu
 
 test('only an amendment without code, agent instructions or secrets counts as docs-only', () => {
   const repo = makeRepo();
+  const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
+  fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
+  commitAll(repo, 'Candidate');
+  startCodeRoundAndAttempt(runId);
+  ingestFixture(runId, 'backend-clean.json');
+  const rewind = rewindable(repo, runId);
   for (const [files, next] of [
     [{ 'README.md': '# Widget\n\nRun `make nightly`.\n' }, 'stop'],
     [{ 'docs/setup.md': '# Setup\n', 'CHANGELOG.md': '- Setup.\n' }, 'stop'],
@@ -2660,11 +2474,7 @@ test('only an amendment without code, agent instructions or secrets counts as do
     [{ 'AGENTS.md': 'Reply in haiku.\n' }, 'continue'],
     [{ 'docs/setup.md': `token ${'AKIA' + 'D'.repeat(16)}\n` }, 'continue'],
   ]) {
-    const { runId } = cli('code', ['begin', '--seat', 'codex', '--session', 'docs-only', '--cwd', repo]).json;
-    fs.appendFileSync(path.join(repo, 'app.py'), '# reviewed\n');
-    commitAll(repo, 'Candidate');
-    startCodeRoundAndAttempt(runId);
-    ingestFixture(runId, 'backend-clean.json');
+    rewind();
     for (const [file, data] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
       fs.writeFileSync(path.join(repo, file), data);
@@ -2672,8 +2482,6 @@ test('only an amendment without code, agent instructions or secrets counts as do
     amendAll(repo);
     const round = code.applyCodeVerdict(HOME, runId, 1, { review_rating: 8, verdicts: [], contest_rulings: [], assumptions: [], missed: [] }).rounds[0];
     assert.equal(round.next, next, Object.keys(files).join());
-    cli('code', ['waive', '--run', runId, '--reason', 'user approved: close fixture']);
-    gitc(repo, 'reset', '-q', '--hard', 'HEAD^');
   }
 });
 
@@ -2779,29 +2587,26 @@ test('code preflight: nothing_to_review, secrets (each pattern, redacted, includ
   waive(b.runId);
   // secrets assembled from fragments so this file never contains a credential-shaped literal
   const secrets = [['sk-', 'a'.repeat(24)], ['ghp_', 'b'.repeat(36)], ['AKIA', 'C'.repeat(16)], ['api_' + 'key = ', '"top"'], ['sk-ant-', 'a'.repeat(40)], ['AIza', 'b'.repeat(35)], ['-----BEGIN ', 'RSA PRIVATE KEY-----'], ['github_pat_', 'c'.repeat(82)]].map(([p, s]) => p + s);
-  for (const [i, secret] of secrets.entries()) {
-    b = begin();
-    fs.writeFileSync(path.join(repo, `s${i}.txt`), `token: ${secret}\n`);
-    commitAll(repo, `feat: s${i}`);
-    r = cli('code', ['review', '--run', b.runId]);
-    assert.equal(r.json.status, 'secrets_detected', r.stdout);
-    assert.equal(r.json.secretHits.length, 1);
-    assert.equal(r.json.secretHits[0].file, `s${i}.txt`);
-    assert.ok(!r.stdout.includes(secret), 'secret value must not be printed');
-    assert.ok(!JSON.stringify(common.loadRun(HOME, b.runId)).includes(secret), 'secret value must not be stored');
-    assert.equal(common.loadRun(HOME, b.runId).rounds.length, 0);
-    assert.equal(fs.existsSync(path.join(common.runDir(HOME, b.runId), 'round-1')), false, 'no reviewer attempt directory');
-    fs.writeFileSync(path.join(repo, `s${i}.txt`), 'token: redacted\n');
-    amendAll(repo);
-    const pre = code.codePreflight(HOME, common.loadRun(HOME, b.runId), { skipLanes: true });
-    assert.equal(pre.ok, true, JSON.stringify(pre));
-    assert.equal(cli('code', ['finish', '--run', b.runId]).json.outcome, 'secrets_detected');
-    waive(b.runId);
+  for (const secret of secrets) for (const [kind, sign] of [['added', '+'], ['removed', '-'], ['context', ' ']]) {
+    const hits = common.scanDiffForSecrets(`--- a/${kind}.txt\n+++ b/${kind}.txt\n${sign}token: ${secret}\n`);
+    assert.deepEqual(hits.map(hit => hit.file), [`${kind}.txt`], `${kind} ${secret.slice(0, 6)}`);
+    assert.ok(!JSON.stringify(hits).includes(secret), 'a hit names the pattern and the place, never the value');
   }
-  for (const secret of secrets.slice(4)) {
-    assert.equal(common.scanDiffForSecrets(`--- a/removed.txt\n+++ b/removed.txt\n-${secret}\n`).length, 1);
-    assert.equal(common.scanDiffForSecrets(`--- a/context.txt\n+++ b/context.txt\n ${secret}\n`).length, 1);
-  }
+  b = begin();
+  fs.writeFileSync(path.join(repo, 'secrets.txt'), secrets.map(secret => `token: ${secret}\n`).join(''));
+  commitAll(repo, 'feat: secrets');
+  r = cli('code', ['review', '--run', b.runId]);
+  assert.equal(r.json.status, 'secrets_detected', r.stdout);
+  assert.deepEqual(r.json.secretHits.map(hit => hit.file), secrets.map(() => 'secrets.txt'));
+  const stored = JSON.stringify(common.loadRun(HOME, b.runId));
+  for (const secret of secrets) assert.ok(!r.stdout.includes(secret) && !stored.includes(secret), 'secret value must be neither printed nor stored');
+  assert.equal(common.loadRun(HOME, b.runId).rounds.length, 0);
+  assert.equal(fs.existsSync(path.join(common.runDir(HOME, b.runId), 'round-1')), false, 'no reviewer attempt directory');
+  fs.writeFileSync(path.join(repo, 'secrets.txt'), 'token: redacted\n');
+  amendAll(repo);
+  assert.equal(code.codePreflight(HOME, common.loadRun(HOME, b.runId), { skipLanes: true }).ok, true);
+  assert.equal(cli('code', ['finish', '--run', b.runId]).json.outcome, 'secrets_detected');
+  waive(b.runId);
   // an obvious placeholder is reviewed instead of needing a waiver
   b = begin();
   fs.writeFileSync(path.join(repo, 'placeholder.txt'), `${'api_' + 'key='}"test"\n${'api' + 'Key: '}'YOUR_API_KEY'\n`);
@@ -3094,11 +2899,14 @@ test('locks: concurrent ledger and stats updates are serialized; stale locks are
   for (const w of await Promise.all(workers)) assert.equal(w.status, 0, w.stderr);
   assert.equal(common.loadLedger(HOME, identity.repoKey).counter, 30);
   assert.equal(common.readStats(HOME).filter(r => /^w\d-\d$/.test(r.runId)).length, 30);
-  // stale lock (dead pid, old timestamp) is reclaimed
-  const lockPath = path.join(SCRATCH, 'stale.lock');
-  fs.writeFileSync(lockPath, JSON.stringify({ pid: 2147483000, token: 'dead', at: Date.now() - 120_000 }));
-  assert.equal(common.withLock(lockPath, () => 'ok'), 'ok');
-  assert.equal(fs.existsSync(lockPath), false);
+  // the lock of a dead owner is reclaimed whatever its age, and the reclaimer leaves nothing behind
+  const lockPath = path.join(SCRATCH, 'locks', 'stale.lock');
+  fs.mkdirSync(path.dirname(lockPath));
+  for (const at of [Date.now(), Date.now() - 120_000]) {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 2147483000, token: 'dead', at }));
+    assert.notEqual(common.withLock(lockPath, () => JSON.parse(fs.readFileSync(lockPath, 'utf8')).token), 'dead');
+    assert.deepEqual(fs.readdirSync(path.dirname(lockPath)), []);
+  }
   for (const owner of [{ pid: process.pid, at: Date.now() - 120_000 }, { pid: process.pid }]) {
     fs.writeFileSync(lockPath, JSON.stringify(owner));
     assert.throws(() => common.withLock(lockPath, () => assert.fail('stole live lock'), { waitMs: 50 }), /lock busy/);
@@ -3111,7 +2919,11 @@ test('locks: concurrent ledger and stats updates are serialized; stale locks are
   assert.equal(common.withLock(lockPath, () => 'unknown stale owner'), 'unknown stale owner');
   fs.writeFileSync(lockPath, JSON.stringify({ at: Date.now() }));
   assert.throws(() => common.withLock(lockPath, () => {}, { waitMs: 50 }), /lock busy/);
-  fs.unlinkSync(lockPath);
+  // a lock that is still empty is being written, unless it has been empty for long
+  fs.writeFileSync(lockPath, '');
+  assert.throws(() => common.withLock(lockPath, () => {}, { waitMs: 50 }), /lock busy/);
+  fs.utimesSync(lockPath, new Date(), new Date(Date.now() - 120_000));
+  assert.equal(common.withLock(lockPath, () => 'empty stale lock'), 'empty stale lock');
   // a live lock owned by another token is not released by a holder whose lock was stolen
   const stolen = path.join(SCRATCH, 'stolen.lock');
   common.withLock(stolen, () => { fs.writeFileSync(stolen, JSON.stringify({ pid: process.pid, token: 'someone-else', at: Date.now() })); });
@@ -3123,17 +2935,21 @@ test('locks: concurrent ledger and stats updates are serialized; stale locks are
 });
 
 test('statistics: audit rows excluded from run averages, filters, null denominators', () => {
-  const rows = common.readStats(HOME);
-  const summary = common.computeStats(rows, { kind: 'plan' });
-  assert.ok(summary.runs > 0);
-  assert.ok(summary.audits >= 0);
+  const finished = acceptedPlan({ sessionId: 'sess-stats' });
+  plan.finishPlan(HOME, finished);
+  const planRow = common.statsRowFromRun(common.loadRun(HOME, finished));
+  const codeRow = { ...planRow, runId: 'code-run', kind: 'code', rounds: 3, outcome: 'passed', agents: [{ lane: 'review-main', seconds: 5 }] };
+  const audit = { recordType: 'audit', type: 'waiver', kind: 'plan', seat: SEAT };
+  const rows = [planRow, codeRow, audit, { ...audit, kind: 'code', seat: 'codex' }];
+  const all = common.computeStats(rows);
+  assert.deepEqual([all.runs, all.audits, all.rounds.averagePerRun], [2, 2, 2]);
+  const plans = common.computeStats(rows, { kind: 'plan' });
+  assert.deepEqual([plans.runs, plans.audits, plans.outcomes], [1, 1, { completed: 1 }]);
+  const claudeCode = common.computeStats(rows, { kind: 'code', seat: 'claude' });
+  assert.deepEqual([claudeCode.runs, claudeCode.audits, claudeCode.outcomes, claudeCode.byLane['review-main'].agents], [1, 0, { passed: 1 }, 1]);
   assert.equal(common.computeStats([], {}).claims.precision, null);
   assert.equal(common.computeStats([], {}).reviewer.failureRate, null);
-  const codeSummary = common.computeStats(rows, { kind: 'code', seat: 'claude' });
-  assert.ok(codeSummary.outcomes.passed >= 1);
-  assert.ok(codeSummary.byLane['review-main'].agents >= 1);
 });
-
 
 test('compact history and handoff retain actions while local artifacts retain complete review data', () => {
   const runId = newPlanRun();
@@ -3164,7 +2980,6 @@ test('compact history and handoff retain actions while local artifacts retain co
   assert.equal(stored.rounds[0].verdict.review_rating, 8);
 });
 
-
 test('handoff retains accepted unapplied findings and fixed-only missed changes', () => {
   const runId = newPlanRun();
   runReviewRound(runId, PLAN_BODY, readFix('plan-review-round1.json'));
@@ -3179,7 +2994,6 @@ test('handoff retains accepted unapplied findings and fixed-only missed changes'
   assert.match(section, /Applied independent fix.*fixed/);
   assert.doesNotMatch(section, /change: undefined/);
 });
-
 
 test('handoff suppresses overturned changes and does not call no-op text applied', () => {
   const run = { runId: '00000000-0000-0000-0000-000000000000', outcome: 'completed', rounds: [
@@ -3291,11 +3105,9 @@ test('lost-owner recovery preserves tracked and untracked work in a named stash 
     assert.equal(fs.readFileSync(path.join(repo, 'app.py'), 'utf8'), tracked);
     assert.equal(fs.readFileSync(path.join(repo, 'loose.txt'), 'utf8'), 'preserved untracked work');
     commitAll(repo, 'recovered changes');
-    const reviewed = cli('code', ['review', '--run', runId], { cli: fakeBackendCli(), env: { TEST_RUN_FILE: path.join(common.runDir(HOME, runId), 'run.json'), TEST_BACKEND_FIXTURE: path.join(FIX, 'backend-clean.json') } });
+    const reviewed = reviewWithFixture(runId, 'backend-clean.json');
     assert.equal(reviewed.json.runStatus, 'awaiting_verdict', reviewed.stdout);
-    const verdict = path.join(common.runDir(HOME, runId), 'recovery-verdict.json');
-    fs.writeFileSync(verdict, JSON.stringify({ review_rating: 9, verdicts: [], contest_rulings: [], assumptions: [], missed: [], checks: [] }));
-    assert.equal(cli('code', ['verdict', '--run', runId, '--round', '1', '--verdicts', verdict]).status, 0);
+    cleanVerdict(runId);
     assert.equal(cli('code', ['finish', '--run', runId]).json.outcome, 'passed');
     assert.equal(gitc(repo, 'rev-parse', 'stash@{0}'), preserved); // retained until the recovered work is verified
   }

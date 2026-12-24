@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './helpers/repo.mjs';
 
 const cli = fileURLToPath(new URL('../scripts/history-report.mjs', import.meta.url));
 const secret = 'PRIVATE_SENTINEL_9c247e';
 function fixture(t) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `${secret}-`)));
+  const root = makeTmp(`${secret}-`);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, 'home'), cache = path.join(root, '.cache/debate-review');
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };

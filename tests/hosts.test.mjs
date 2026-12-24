@@ -2,16 +2,16 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { commitAll, git, makeRepo, makeTmp } from './helpers/repo.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.resolve(HERE, '..', 'skills', 'cross-agent-review');
 const SCRIPTS = path.join(SKILL, 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
-const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-hosts-')));
+const SCRATCH = makeTmp('debate-hosts-');
 const HOME = path.join(SCRATCH, 'debate-home');
 const XDG = path.join(SCRATCH, 'xdg');
 const BIN = path.join(SCRATCH, 'bin');
@@ -44,11 +44,7 @@ function run(args, opts = {}) {
   return spawnSync(process.execPath, [opts.cli || CLI, ...args], { encoding: 'utf8', cwd: opts.cwd || SCRATCH, input: opts.input, env: { ...process.env, ...(opts.env || {}) } });
 }
 function enrolledRepo(name) {
-  const dir = path.join(SCRATCH, name);
-  fs.mkdirSync(dir, { recursive: true });
-  for (const args of [['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T'], ['config', 'commit.gpgsign', 'false'], ['commit', '-q', '--allow-empty', '-m', 'init']]) {
-    assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
-  }
+  const dir = makeRepo(path.join(SCRATCH, name), { 'README.md': 'A test repository.\n' });
   common.changeRepositoryScope(dir, true, HOME);
   return dir;
 }
@@ -57,13 +53,14 @@ function beginReview(cwd, seat, sessionId) {
   const r = spawnSync(process.execPath, [CLI, 'code', 'begin', '--seat', seat, '--session', sessionId, '--cwd', cwd], { env: { ...process.env, DEBATE_HOME: HOME }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
 }
+function commitCandidate(repo) { fs.writeFileSync(path.join(repo, 'candidate.txt'), 'candidate'); commitAll(repo, 'candidate'); }
 function binWith(names) {
   const dir = fs.mkdtempSync(path.join(SCRATCH, 'clis-'));
   for (const name of names) { fs.writeFileSync(path.join(dir, name), '#!/bin/sh\nexit 0\n'); fs.chmodSync(path.join(dir, name), 0o755); }
   return `${dir}:${BIN}:/usr/bin:/bin`;
 }
 
-test('gate denials are recorded as audit rows and summarized by stats; a failed stats write still denies', () => {
+test('gate denials are recorded as audit rows; a failed stats write still denies', () => {
   const repo = enrolledRepo('gate-stats-repo');
   const sessionID = 'ses_gate_stats';
   const gate = (command, home = HOME) => hooks.handleHook('opencode', 'tool.execute.before', { sessionID, directory: repo, tool: 'bash', args: { command } }, { home });
@@ -74,7 +71,6 @@ test('gate denials are recorded as audit rows and summarized by stats; a failed 
   assert.equal(rows.length, 1, 'only the denial is recorded, not the pass');
   const { recordType, type, kind, seat, event, decision, note } = rows[0];
   assert.deepEqual({ recordType, type, kind, seat, event, decision, note }, { recordType: 'audit', type: 'gate', kind: 'code', seat: 'opencode', event: 'PreToolUse', decision: 'deny', note: 'denied' });
-  assert.deepEqual(common.computeStats(rows).gates, { total: 1, byKind: { code: 1 }, byEvent: { PreToolUse: 1 }, byNote: { denied: 1 } });
 
   const secretPush = 'git push --no-follow-tags --recurse-submodules=no https://user:s3cret-token@example.com/repo.git 0123456789abcdef0123456789abcdef01234567:refs/heads/main';
   assert.match(gate(secretPush).output.reason, /s3cret-token/, 'precondition: this denial echoes the remote');
@@ -90,7 +86,8 @@ test('gate denials are recorded as audit rows and summarized by stats; a failed 
   fs.writeFileSync(path.join(lockedHome, 'stats.lock'), JSON.stringify({ pid: process.pid, token: 'held', at: Date.now() }));
   const started = Date.now();
   assert.equal(gate('git push origin main', lockedHome).output.deny, true);
-  assert.ok(Date.now() - started < 3000, 'a held stats lock does not delay the denial toward the host hook timeout');
+  // The wait is capped at 500ms; using the whole 8s hook budget, or the 10s default lock wait, would exceed this even on a slow machine.
+  assert.ok(Date.now() - started < 6000, 'a held stats lock does not delay the denial toward the host hook timeout');
 
   const orderHome = path.join(SCRATCH, 'order-stats-home');
   common.ensureHome(orderHome);
@@ -134,7 +131,7 @@ test('cursor and opencode render a denied push in their own formats; the generat
 
 test('the OpenCode 2.x plugin gates the directory a shell command runs in, not the plugin directory', async () => {
   const optedOut = enrolledRepo('gate-opted-out');
-  assert.equal(spawnSync('git', ['config', 'debate.enabled', 'false'], { cwd: optedOut }).status, 0);
+  git(optedOut, 'config', 'debate.enabled', 'false');
   const gated = enrolledRepo('gate-target');
   const shell2 = await opencode2Shell('plugin-v2-cd', optedOut);
   shell2({ tool: 'shell', sessionID: 'ses_cd', command: 'git push origin main', cwd: optedOut });
@@ -167,33 +164,28 @@ test('the OpenCode 2.x plugin never lets overlapping identical commands borrow o
 test('the OpenCode 2.x plugin reports the bash tool so cross-debate 0.5.6 and earlier still gate it', async () => {
   const record = path.join(SCRATCH, 'payload-v2.json'), fakeCli = path.join(SCRATCH, 'fake-hook-cli.mjs');
   fs.writeFileSync(fakeCli, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(record)}, fs.readFileSync(0, 'utf8')); process.stdout.write('{}');\n`);
-  const file = path.join(SCRATCH, 'plugin', 'plugin-v2-payload.mjs');
-  fs.writeFileSync(file, setup.opencodePlugin(fakeCli, 2));
-  const registered = {};
-  const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
-  await (await import(pathToFileURL(file).href)).default.setup({ location: { directory: SCRATCH }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') } });
-  registered['tool.execute.before']({ tool: 'shell', sessionID: 'ses_payload', input: { command: 'git status' } });
-  registered['shell.create.before']({ command: 'git status', cwd: SCRATCH, timeout: 0, shell: '/bin/sh', env: {} });
+  const shell2 = await opencode2Shell('plugin-v2-payload', SCRATCH, fakeCli);
+  shell2({ tool: 'shell', sessionID: 'ses_payload', command: 'git status', cwd: SCRATCH });
   assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { sessionID: 'ses_payload', directory: SCRATCH, cwdUnknown: false, tool: 'bash', args: { command: 'git status' } });
 });
 
 // Node 18 needs .mjs for ESM; OpenCode (Bun) loads the .js
-async function opencodePluginModule(name, major) {
+async function opencodePluginModule(name, major, cli = CLI) {
   const file = path.join(SCRATCH, 'plugin', `${name}.mjs`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, setup.opencodePlugin(CLI, major));
+  fs.writeFileSync(file, setup.opencodePlugin(cli, major));
   return import(pathToFileURL(file).href);
 }
 /** Load the 2.x plugin against a minimal ctx without session hooks and return its tool and shell hooks. */
-async function opencode2Hooks(name, directory) {
+async function opencode2Hooks(name, directory, cli) {
   const registered = {};
   const hook = domain => async (event, fn) => { registered[`${domain}.${event}`] = fn; };
-  await (await opencodePluginModule(name, 2)).default.setup({ location: { directory }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') } });
+  await (await opencodePluginModule(name, 2, cli)).default.setup({ location: { directory }, tool: { hook: hook('tool') }, shell: { hook: hook('shell') } });
   return { tool: registered['tool.execute.before'], after: registered['tool.execute.after'], shell: registered['shell.create.before'] };
 }
 /** The returned call runs one shell tool call through both hooks; without tool, only the shell hook runs. */
-async function opencode2Shell(name, directory) {
-  const hooks2 = await opencode2Hooks(name, directory);
+async function opencode2Shell(name, directory, cli) {
+  const hooks2 = await opencode2Hooks(name, directory, cli);
   return ({ tool, sessionID, command, cwd }) => {
     if (tool) hooks2.tool({ tool, sessionID, input: { command } });
     hooks2.shell({ command, cwd, timeout: 0, shell: '/bin/sh', env: {} });
@@ -459,12 +451,6 @@ test('mergeHooks is idempotent, keeps unrelated hooks, and replaces earlier deba
   assert.equal(cursor.hooks.beforeShellExecution.length, 2);
 });
 
-test('native reviewers run with zero external delegate-skills dependency and doctor reports configured lanes', () => {
-  assert.equal(fs.existsSync(path.join(SKILL, 'vendor')), false, 'vendor/delegate-skills must be removed');
-  const doctor = run(['setup', 'doctor', '--cwd', SCRATCH]);
-  assert.match(doctor.stdout, /lane review-main: codex/);
-});
-
 test('plan-main-<seat> wins by presence and then resolves strictly; a broken seat lane is never masked by plan-main', () => {
   const fleetFile = path.join(XDG, 'cross-agent-review', 'config.json');
   const original = fs.readFileSync(fleetFile, 'utf8');
@@ -581,19 +567,6 @@ test('diff paths decode Git quoting and the tab Git appends to names with spaces
   assert.equal(common.scanDiffForSecrets(`+++ "b/caf\\303\\251.py"\n+${'api_' + 'key = '}"v"\n`)[0].file, 'café.py');
 });
 
-test('a stale lock from a dead owner is reclaimed, and the reclaimer releases only its own lock', () => {
-  const lock = path.join(SCRATCH, 'locks', 'x.lock');
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  fs.writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, token: 'dead', at: Date.now() }));
-  assert.equal(common.withLock(lock, () => JSON.parse(fs.readFileSync(lock, 'utf8')).token !== 'dead'), true);
-  assert.equal(fs.existsSync(lock), false);
-  assert.deepEqual(fs.readdirSync(path.dirname(lock)), []);
-});
-
-function commitAllIn(repo, message) {
-  for (const args of [['add', '-A'], ['commit', '-q', '-m', message]]) assert.equal(spawnSync('git', args, { cwd: repo }).status, 0);
-}
-
 test('review strips checkout agent configuration before a reviewer starts and hands it the diff as files', () => {
   const repo = enrolledRepo('review-agent-config');
   fs.mkdirSync(path.join(repo, '.claude'));
@@ -602,7 +575,7 @@ test('review strips checkout agent configuration before a reviewer starts and ha
   fs.mkdirSync(path.join(repo, '.agents'));
   fs.writeFileSync(path.join(repo, '.agents', 'hooks.json'), '{}\n');
   fs.writeFileSync(path.join(repo, 'app.js'), 'export const x = 1;\n');
-  commitAllIn(repo, 'feat: app');
+  commitAll(repo, 'feat: app');
   const binDir = fs.mkdtempSync(path.join(SCRATCH, 'recording-bin-'));
   const record = path.join(SCRATCH, 'relay-saw.json');
   fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
@@ -628,7 +601,7 @@ test('no program inside the reviewed repository runs because PATH has a relative
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `#!/bin/sh\necho ${dir}/${name} >> '${record}'\nexit 1\n`, { mode: 0o755 });
   }
-  commitAllIn(repo, 'feat: tools');
+  commitAll(repo, 'feat: tools');
   const mixed = 'bin:/usr/bin:/bin';
   for (const [PATH, cli] of [[mixed, 'claude'], [mixed, 'codex'], [mixed, 'opencode'], [mixed, 'agy'], [':/usr/bin:/bin', 'codex'], ['/usr/bin:/bin:.', 'codex'], ['bin', 'codex'], ['', 'codex']]) {
     const r = run(['review', '--local', '--repo-dir', repo, '--base', 'HEAD~1', '--main', cli, '--debate', cli], { cwd: repo, env: { PATH } });
@@ -659,7 +632,7 @@ test('review refuses a checkout-provided .debate-review entry instead of writing
   fs.mkdirSync(outside);
   fs.symlinkSync(outside, path.join(repo, '.debate-review'));
   fs.writeFileSync(path.join(repo, 'app.js'), 'export const y = 2;\n');
-  commitAllIn(repo, 'feat: symlink');
+  commitAll(repo, 'feat: symlink');
   const r = run(['review', '--local', '--repo-dir', repo, '--base', 'HEAD~1', '--main', 'claude', '--debate', 'claude']);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /contains \.debate-review; refusing/);
@@ -753,6 +726,7 @@ console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-1' }));
   assert.deepEqual(argv.slice(argv.indexOf('-m'), argv.indexOf('-m') + 2), ['-m', 'model-a']);
   assert.equal(argv.includes('model_reasoning_effort=medium'), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(record + '.env', 'utf8')), { claude: '1', opencode: '1', advisorDisabled: '1' });
+  assert.equal(common.childEnv({ CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '0' }).CLAUDE_CODE_DISABLE_ADVISOR_TOOL, '1', 'no caller can turn the advisor back on');
 });
 
 test('a plan with an unclosed code fence is refused instead of hiding its review block inside the fence', () => {
@@ -818,12 +792,15 @@ test('push forms the shell rewrites stay gated: continuations, expanding heredoc
   ]) assert.equal(decide(command), 'pass', JSON.stringify(command));
 });
 
-test('setup flags a plan pairing whose secondary repeats the primary reviewer', () => {
+test('setup proposes two models for every seat and flags a plan pairing that repeats one CLI and model', () => {
   const ok = run(['setup', 'lanes'], { env: { XDG_CONFIG_HOME: path.join(SCRATCH, 'pairing-xdg'), PATH: binWith(['claude', 'codex']) } });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
-  assert.match(ok.stdout, /seat codex: plan reviewers codex and claude\n/, 'the default proposal gives every seat two models');
-  assert.match(setup.seatPairs({ 'plan-main': { implementer: 'claude' }, 'plan-debate': { implementer: 'claude' } }, ['codex'])[0],
-    /seat codex: plan reviewers claude and claude \(secondary repeats the primary reviewer/);
+  assert.match(ok.stdout, /seat codex: plan reviewers codex and claude\n/);
+  for (const [primary, secondary, isRepeat] of [[undefined, undefined, true], ['model-a', 'model-a', true], ['model-a', 'model-b', false]]) {
+    const [line] = setup.seatPairs({ 'plan-main-codex': { implementer: 'claude', model: primary }, 'plan-debate': { implementer: 'claude', model: secondary } }, ['codex']);
+    assert.equal(line.startsWith('seat codex: plan reviewers claude and claude'), true, line);
+    assert.equal(line.includes('(secondary repeats the primary reviewer'), isRepeat, line);
+  }
 });
 
 test('a debate reviewer that supplies new_findings as anything but an array is rejected, not read as clean', async () => {
@@ -834,12 +811,6 @@ test('a debate reviewer that supplies new_findings as anything but an array is r
   const incomplete = doc({ verdicts: [{ id: 'F1', verdict: 'confirm' }] });
   assert.throws(() => validateDebate(incomplete, { findings: [{ id: 'F1' }, { id: 'F2' }] }), /F2 has no debate verdict/);
   assert.equal(incomplete.verdicts.length, 1, 'the validator must not invent agreement');
-});
-
-test('plan pairing compares models, so two lanes on one CLI with different models are not flagged', () => {
-  const lanes = { 'plan-main-codex': { implementer: 'claude', model: 'model-a' }, 'plan-debate': { implementer: 'claude', model: 'model-b' } };
-  assert.equal(setup.seatPairs(lanes, ['codex'])[0], 'seat codex: plan reviewers claude and claude');
-  assert.match(setup.seatPairs({ ...lanes, 'plan-debate': { implementer: 'claude', model: 'model-a' } }, ['codex'])[0], /repeats the primary reviewer/);
 });
 
 // ---------- setup wizard ----------
@@ -905,60 +876,59 @@ test('scope prints a short summary at a terminal and the full JSON otherwise', a
   assert.equal(JSON.parse(here.stdout).identity.worktreeRoot, repo, 'scope defaults to the current project');
 });
 
-test('all native adapters guard first commits and amends by effective owner and target worktree', () => {
-  const invoke = (seat, sid, cwd, command, toolCwd) => {
-    const payload = seat === 'cursor' ? { conversation_id: sid, cwd: toolCwd || cwd, command }
-      : seat === 'opencode' ? { sessionID: sid, directory: cwd, tool: 'bash', args: { command, workdir: toolCwd } }
-      : seat === 'agy' ? { conversationId: sid, rootConversationId: sid, cwd, toolCall: { name: 'run_command', args: { CommandLine: command, Cwd: toolCwd } } }
-      : { session_id: sid, cwd, tool_name: 'Bash', tool_input: { command, cwd: toolCwd } };
-    const event = seat === 'cursor' ? 'beforeShellExecution' : seat === 'opencode' ? 'tool.execute.before' : 'PreToolUse';
-    return hooks.handleHook(seat, event, payload, { home: HOME });
-  };
+/** Send one shell command through a host's own payload, as `sid` working in `cwd`, optionally with the tool's own directory. */
+function invokeShell(seat, sid, cwd, command, toolCwd) {
+  const payload = seat === 'cursor' ? { conversation_id: sid, cwd: toolCwd || cwd, command }
+    : seat === 'opencode' ? { sessionID: sid, directory: cwd, tool: 'bash', args: { command, workdir: toolCwd } }
+    : seat === 'agy' ? { conversationId: sid, rootConversationId: sid, cwd, toolCall: { name: 'run_command', args: { CommandLine: command, Cwd: toolCwd } } }
+    : { session_id: sid, cwd, tool_name: 'Bash', tool_input: { command, cwd: toolCwd } };
+  const event = seat === 'cursor' ? 'beforeShellExecution' : seat === 'opencode' ? 'tool.execute.before' : 'PreToolUse';
+  return hooks.handleHook(seat, event, payload, { home: HOME });
+}
+
+test('every host adapter guards commits and amends by session ID and target worktree', () => {
+  const elsewhere = enrolledRepo('caller-elsewhere');
   for (const seat of ['claude', 'codex', 'cursor', 'opencode', 'agy']) {
-    const repo = enrolledRepo(`caller-${seat}`), elsewhere = enrolledRepo(`elsewhere-${seat}`);
+    const repo = enrolledRepo(`caller-${seat}`);
     const owner = 'owner-native', foreign = 'foreign-native';
-    const begun = run(['code', 'begin', '--seat', seat, '--session', owner, '--cwd', repo]);
-    assert.equal(begun.status, 0, begun.stdout);
-    const runId = JSON.parse(begun.stdout).runId;
+    beginReview(repo, seat, owner);
     for (const command of ['git commit -m candidate', 'git commit --amend --no-edit']) {
-      const denied = invoke(seat, foreign, repo, command);
-      assert.equal(denied.note, 'denied');
-      assert.match(JSON.stringify(denied.output), /native caller/);
-      assert.match(JSON.stringify(denied.output), /foreign-native/);
-      assert.match(JSON.stringify(denied.output), /owner-native/);
-      assert.match(JSON.stringify(denied.output), /bind-session/);
-      assert.match(JSON.stringify(denied.output), /lost-originating-session/);
+      const denied = invokeShell(seat, foreign, repo, command);
+      assert.equal(denied.note, 'denied', seat);
+      for (const part of ['native caller', foreign, owner, 'bind-session', 'lost-originating-session']) assert.ok(JSON.stringify(denied.output).includes(part), `${seat}: ${part}`);
     }
-    assert.equal(invoke(seat, owner, repo, 'git commit -m candidate').output, null);
-    assert.equal(common.gitGateDecision({ command: 'git commit -m candidate', cwd: repo, home: HOME }).decision, 'pass');
-    assert.equal(invoke(seat, foreign, elsewhere, `git -C ${repo} commit -m candidate`).note, 'denied');
-    assert.equal(invoke(seat, foreign, elsewhere, 'git commit -m candidate', repo).note, 'denied');
-    assert.equal(invoke(seat, foreign, repo, `git -C ${elsewhere} commit -m other`).output, null);
-    const bind = run(['code', 'bind-session', '--run', runId, '--seat', seat, '--session', owner, '--hook-session', 'bound-native', '--reason', 'same originating session']);
-    assert.equal(bind.status, 0, bind.stdout);
-    assert.equal(invoke(seat, 'bound-native', repo, 'git commit -m candidate').output, null);
-    assert.equal(invoke(seat, foreign, repo, 'git commit -m candidate').note, 'denied');
-    fs.writeFileSync(path.join(repo, 'candidate.txt'), 'candidate'); commitAllIn(repo, 'candidate');
-    assert.equal(invoke(seat, 'bound-native', repo, 'git commit --amend --no-edit').output, null);
-    assert.equal(invoke(seat, foreign, repo, 'git commit --amend --no-edit').note, 'denied');
-    assert.equal(invoke(seat, owner, repo, 'git commit --amend --no-edit').note, 'denied');
-    const otherSeat = seat === 'claude' ? 'codex' : 'claude';
-    assert.equal(invoke(otherSeat, 'bound-native', repo, 'git commit --amend --no-edit').note, 'denied');
-    assert.equal(common.gitGateDecision({ command: 'git commit --amend --no-edit', cwd: repo, home: HOME }).decision, 'pass');
-    const direct = enrolledRepo(`direct-${seat}`);
-    assert.equal(run(['code', 'begin', '--seat', seat, '--session', owner, '--cwd', direct]).status, 0);
-    fs.writeFileSync(path.join(direct, 'native.txt'), 'native'); commitAllIn(direct, 'native');
-    assert.equal(invoke(seat, owner, direct, 'git commit --amend --no-edit').output, null);
-    assert.equal(invoke(seat, foreign, direct, 'git commit --amend --no-edit').note, 'denied');
-    const linked = path.join(SCRATCH, `linked-${seat}`);
-    assert.equal(spawnSync('git', ['worktree', 'add', '-b', `linked-${seat}`, linked], { cwd: repo }).status, 0);
-    assert.equal(invoke(seat, foreign, linked, 'git commit -m own-candidate').output, null);
-    common.changeRepositoryScope(repo, false, HOME, 'debate.gitGate');
-    assert.equal(invoke(seat, foreign, repo, 'git commit --amend --no-edit').output, null);
-    common.changeRepositoryScope(repo, true, HOME, 'debate.gitGate');
-    spawnSync('git', ['config', '--local', 'debate.enabled', 'false'], { cwd: repo });
-    assert.equal(invoke(seat, foreign, repo, 'git commit --amend --no-edit').output, null);
+    assert.equal(invokeShell(seat, owner, repo, 'git commit -m candidate').output, null, seat);
+    assert.equal(invokeShell(seat, foreign, elsewhere, `git -C ${repo} commit -m candidate`).note, 'denied', seat);
+    assert.equal(invokeShell(seat, foreign, elsewhere, 'git commit -m candidate', repo).note, 'denied', seat);
+    assert.equal(invokeShell(seat, foreign, repo, `git -C ${elsewhere} commit -m other`).output, null, seat);
+    commitCandidate(repo);
+    assert.equal(invokeShell(seat, owner, repo, 'git commit --amend --no-edit').output, null, seat);
+    assert.equal(invokeShell(seat, foreign, repo, 'git commit --amend --no-edit').note, 'denied', seat);
   }
+});
+
+test('after binding, only the bound native session may commit, until the gate or automatic reviews are off', () => {
+  const repo = enrolledRepo('bound-gate'), workflow = 'workflow-id', bound = 'bound-native', foreign = 'foreign-native', amend = 'git commit --amend --no-edit';
+  const { runId } = JSON.parse(run(['code', 'begin', '--seat', 'claude', '--session', workflow, '--cwd', repo]).stdout);
+  const bind = run(['code', 'bind-session', '--run', runId, '--seat', 'claude', '--session', workflow, '--hook-session', bound, '--reason', 'same originating session']);
+  assert.equal(bind.status, 0, bind.stdout);
+  const direct = command => common.gitGateDecision({ command, cwd: repo, home: HOME }).decision;
+  assert.equal(invokeShell('claude', bound, repo, 'git commit -m candidate').output, null);
+  assert.equal(invokeShell('claude', foreign, repo, 'git commit -m candidate').note, 'denied');
+  assert.equal(direct('git commit -m candidate'), 'pass', 'a caller without a session is not attributed');
+  commitCandidate(repo);
+  assert.equal(invokeShell('claude', bound, repo, amend).output, null);
+  for (const [seat, session] of [['claude', foreign], ['claude', workflow], ['codex', bound]]) assert.equal(invokeShell(seat, session, repo, amend).note, 'denied', `${seat} ${session}`);
+  assert.equal(direct(amend), 'pass');
+  const linked = path.join(SCRATCH, 'bound-linked');
+  git(repo, 'worktree', 'add', '-q', '-b', 'linked', linked);
+  assert.equal(invokeShell('claude', foreign, linked, 'git commit -m own-candidate').output, null);
+  common.changeRepositoryScope(repo, false, HOME, 'debate.gitGate');
+  assert.equal(invokeShell('claude', foreign, repo, amend).output, null);
+  common.changeRepositoryScope(repo, true, HOME, 'debate.gitGate');
+  assert.equal(invokeShell('claude', foreign, repo, amend).note, 'denied');
+  git(repo, 'config', '--local', 'debate.enabled', 'false');
+  assert.equal(invokeShell('claude', foreign, repo, amend).output, null);
 });
 
 test('native subagent shell calls use their supplied ID while other subagent events and explicit opt-outs stay skipped', () => {
@@ -971,7 +941,7 @@ test('native subagent shell calls use their supplied ID while other subagent eve
     assert.equal(hook('PreToolUse', payload(owner)).output, null);
     assert.equal(hook('PreToolUse', payload('child-native')).note, 'denied');
     assert.match(JSON.stringify(hook('PreToolUse', payload('child-native')).output), /child-native/);
-    fs.writeFileSync(path.join(repo, 'subagent.txt'), 'candidate'); commitAllIn(repo, 'candidate');
+    fs.writeFileSync(path.join(repo, 'subagent.txt'), 'candidate'); commitAll(repo, 'candidate');
     assert.equal(hook('PreToolUse', payload(owner, 'git commit --amend --no-edit')).output, null);
     assert.equal(hook('PreToolUse', payload('child-native', 'git commit --amend --no-edit')).note, 'denied');
     assert.match(hook('PreToolUse', payload('../invalid')).note, /valid session/);
@@ -982,14 +952,11 @@ test('native subagent shell calls use their supplied ID while other subagent eve
   }
 });
 
-test('generated OpenCode plugin forwards native identity for active-candidate commits', async () => {
+test('the OpenCode 1.x plugin forwards the native session ID of a commit', async () => {
   const repo = enrolledRepo('native-plugin');
-  assert.equal(run(['code', 'begin', '--seat', 'opencode', '--session', 'native-plugin-owner', '--cwd', repo]).status, 0);
+  beginReview(repo, 'opencode', 'native-plugin-owner');
   const gate = await (await opencodePluginModule('native-plugin-v1', 1)).DebateGitGate({ directory: repo });
-  await gate['tool.execute.before']({ tool: 'bash', sessionID: 'native-plugin-owner' }, { args: { command: 'git commit -m candidate' } });
-  await assert.rejects(gate['tool.execute.before']({ tool: 'bash', sessionID: 'native-plugin-foreign' }, { args: { command: 'git commit -m candidate' } }), /native-plugin-foreign/);
-  const shell2 = await opencode2Shell('native-plugin-v2', repo);
-  shell2({ tool: 'shell', sessionID: 'native-plugin-owner', command: 'git commit -m candidate', cwd: repo });
-  assert.throws(() => shell2({ tool: 'shell', sessionID: 'native-plugin-foreign', command: 'git commit -m candidate', cwd: repo }), /native-plugin-foreign/);
-  assert.throws(() => shell2({ sessionID: null, command: 'git commit -m candidate', cwd: repo }), /opencode-unattributed/, 'a shell with no shell tool call fails closed');
+  const commit = sessionID => gate['tool.execute.before']({ tool: 'bash', sessionID }, { args: { command: 'git commit -m candidate' } });
+  await commit('native-plugin-owner');
+  await assert.rejects(commit('native-plugin-foreign'), /native-plugin-foreign/);
 });

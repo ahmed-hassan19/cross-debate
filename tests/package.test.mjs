@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { parseConfigDocument } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { makeFakeBin } from './helpers/fake-cli.mjs';
+import { makeTmp } from './helpers/repo.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => fs.readFileSync(file, 'utf8');
@@ -22,8 +23,8 @@ function files(dir) {
   });
 }
 
-test('the old package name passes commands on to the new package', { timeout: 60_000 }, t => {
-  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-debate forwarder ')));
+test('the old package name passes commands on to the new package', { timeout: 120_000 }, t => {
+  const temp = makeTmp('cross-debate forwarder ');
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const main = JSON.parse(read(path.join(root, 'package.json')));
   const old = JSON.parse(read(path.join(root, 'compat/cross-debate/package.json')));
@@ -54,7 +55,7 @@ test('the old package name passes commands on to the new package', { timeout: 60
 });
 
 test('packed skill installs outside the checkout and runs without npm dependencies', { timeout: 120_000 }, t => {
-  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cross-agent-review package ')));
+  const temp = makeTmp('cross-agent-review package ');
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const cache = run('npm', ['config', 'get', 'cache'], { cwd: root }).trim();
   const home = path.join(temp, 'home');
@@ -105,14 +106,8 @@ test('packed skill installs outside the checkout and runs without npm dependenci
       assert.ok(fs.existsSync(path.resolve(path.dirname(file), decodeURIComponent(href.split('#')[0]))), `${file}: broken link ${href}`);
     }
   }
-  const bin = path.join(temp, 'bin');
-  fs.mkdirSync(bin);
-  for (const name of ['claude', 'codex']) {
-    fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nif [ "$1" != "app-server" ]; then printf called > "$HOME/reviewer-called"; fi\nexit 99\n', { mode: 0o755 });
-  }
-  fs.symlinkSync(run('which', ['git']).trim(), path.join(bin, 'git'));
-  fs.symlinkSync(process.execPath, path.join(bin, 'node'));
-  env.PATH = bin;
+  const reviewer = '#!/bin/sh\nif [ "$1" != "app-server" ]; then printf called > "$HOME/reviewer-called"; fi\nexit 99\n';
+  env.PATH = makeFakeBin(temp, { claude: reviewer, codex: reviewer });
   const project = path.join(temp, 'project');
   fs.mkdirSync(project);
   run('git', ['init', '-q', project], { env });

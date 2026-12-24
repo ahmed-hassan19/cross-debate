@@ -1,21 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import {
   DEFAULT_INLINE_INPUT_BYTES,
   resolveInlineMaxBytes,
   buildInlinedInputs,
 } from '../skills/cross-agent-review/scripts/review.mjs';
 import { buildBrief } from '../skills/cross-agent-review/scripts/lib/briefs.mjs';
+import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { commitAll, makeRepo, makeTmp } from './helpers/repo.mjs';
 
 const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
-
-function makeTmp(prefix) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-}
+for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|CODEX_|CLAUDE_|OPENCODE_)/.test(name)) delete process.env[name];
+Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
 
 test('resolveInlineMaxBytes returns default when unset, honors 0 and valid caps, and rejects invalid values', () => {
   assert.equal(resolveInlineMaxBytes({}), DEFAULT_INLINE_INPUT_BYTES);
@@ -85,165 +84,148 @@ test('buildInlinedInputs prioritizes diff and commits over large standards, skip
   assert.equal(hostile.text.split(`</${tagMatch[1]}>`).length - 1, 1);
 });
 
-test('buildBrief accepts optional INLINED_INPUTS without expanding template placeholders inside untrusted diffs', () => {
-  const baseInput = {
-    BASE: 'base-sha',
-    HEAD: 'head-sha',
-    PR_TITLE: 'title',
-    PR_BODY: 'body',
-    SPEC: 'none',
-    STANDARDS: 'none',
-    FINDINGS_JSON: '{"findings":[]}',
-    DEBATE_JSON: '{"verdicts":[],"new_findings":[]}',
-    INLINED_INPUTS: '## Inlined Inputs\n<untrusted-review-input-1111222233334444 path=".debate-review/diff.patch">\n+literal {{HEAD}} and {{SCHEMA_FINDINGS}}\n</untrusted-review-input-1111222233334444>',
+test('buildBrief adds the inlined inputs and the context index as literal text, and leaves no trace of them when omitted', () => {
+  const base = {
+    BASE: 'base-sha', HEAD: 'head-sha', PR_TITLE: 'title', PR_BODY: 'body', SPEC: 'none',
+    STANDARDS: 'none', FINDINGS_JSON: '{"findings":[]}', DEBATE_JSON: '{"verdicts":[],"new_findings":[]}',
   };
-
   for (const role of ['main', 'debate', 'final']) {
-    const brief = buildBrief(role, baseInput);
-    assert.ok(brief.includes('+literal {{HEAD}} and {{SCHEMA_FINDINGS}}'), `${role} must preserve literal placeholders`);
-    assert.ok(brief.includes('## Inlined Inputs'), `${role} must include inlined section`);
+    const plain = buildBrief(role, base);
+    for (const [name, trace, text] of [
+      ['INLINED_INPUTS', '## Inlined Inputs', '## Inlined Inputs\n<untrusted-review-input-1111222233334444 path=".debate-review/diff.patch">\n+literal {{HEAD}} and {{SCHEMA_FINDINGS}}\n</untrusted-review-input-1111222233334444>'],
+      ['CONTEXT_INDEX', 'context-index.txt', '- Precomputed context index: `.debate-review/context-index.txt` (literal {{HEAD}}).'],
+    ]) {
+      assert.equal(plain.includes(trace) || plain.includes(name), false, `${role} without ${name}`);
+      assert.ok(buildBrief(role, { ...base, [name]: text }).includes(text), `${role} with ${name}`);
+    }
   }
 });
 
-test('review --local inlines small diff/commits/standards under cap, keeps all .debate-review files on disk, and isolates commits to main', () => {
-  const dir = makeTmp('debate-inline-e2e-');
-  const repo = path.join(dir, 'repo');
-  const fakeSkills = path.join(dir, 'skills');
-  const home = path.join(dir, 'home');
-  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
-  try {
-    fs.mkdirSync(repo, { recursive: true });
-    execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main'], { env: gitEnv });
-    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'], { env: gitEnv });
-    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { env: gitEnv });
-    fs.writeFileSync(path.join(repo, 'CLAUDE.md'), 'base rule: never mutate inputs\n');
-    fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'huge standard\n'.repeat(4000));
-    fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 1;\n');
-    execFileSync('git', ['-C', repo, 'add', '-A'], { env: gitEnv });
-    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'chore: base'], { env: gitEnv });
-    const baseSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8', env: gitEnv }).trim();
-    fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
-    execFileSync('git', ['-C', repo, 'add', '-A'], { env: gitEnv });
-    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'feat: secret commit sentinel'], { env: gitEnv });
-    const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8', env: gitEnv }).trim();
-
-    const binDir = path.join(dir, 'bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    for (const tool of ['git', 'sh', 'env']) {
-      const r = spawnSync('which', [tool], { encoding: 'utf8' });
-      if (r.status === 0) fs.symlinkSync(r.stdout.trim(), path.join(binDir, tool));
-    }
-    fs.symlinkSync(process.execPath, path.join(binDir, 'node'));
-
-    fs.writeFileSync(path.join(binDir, 'codex'), `#!${process.execPath}
+/** One stub for all three CLIs. It logs the brief and the files it was given; a model called `limited` is out of quota. */
+const stub = dir => `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('codex-cli 0.99.0'); process.exit(0); }
-const outFile = args[args.indexOf('-o') + 1];
-const outDir = path.dirname(outFile);
+const args = process.argv.slice(2), cli = path.basename(process.argv[1]);
+if (args[0] === '--version') { console.log({ codex: 'codex-cli 0.99.0', claude: '2.1.0 (Claude Code)', opencode: '1.17.13' }[cli]); process.exit(0); }
+const model = args[args.indexOf(cli === 'codex' ? '-m' : '--model') + 1];
 const brief = fs.readFileSync(0, 'utf8');
 const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
-fs.writeFileSync(path.join(outDir, 'captured-brief.md'), brief);
-fs.writeFileSync(path.join(outDir, 'disk-check.json'), JSON.stringify({
-  diffExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'diff.patch')),
-  commitsExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'commits.txt')),
-  claudeStdExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'standards', 'CLAUDE.md.txt')),
-  agentsStdExists: fs.existsSync(path.join(process.cwd(), '.debate-review', 'standards', 'AGENTS.md.txt')),
-}));
-const payloads = JSON.parse(fs.readFileSync(process.env.PAYLOADS_FILE, 'utf8'));
-fs.writeFileSync(outFile, '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`\\n');
-console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-' + stage }));
-console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } }));
-`, { mode: 0o755 });
+const read = name => { try { return fs.readFileSync(path.join('.debate-review', name), 'utf8'); } catch { return null; } };
+const files = ['diff.patch', 'commits.txt', 'standards/CLAUDE.md.txt', 'standards/AGENTS.md.txt', 'context-index.txt'].filter(name => read(name) !== null);
+fs.appendFileSync(${JSON.stringify(path.join(dir, 'calls.jsonl'))}, JSON.stringify({ cli, stage, brief, files, index: read('context-index.txt') }) + '\\n');
+if (model.includes('limited')) { process.stderr.write('HTTP 429 Too Many Requests; retry-after 30s\\n'); process.exit(1); }
+const answer = '\`\`\`json\\n' + JSON.stringify(JSON.parse(fs.readFileSync(${JSON.stringify(path.join(dir, 'answers.json'))}, 'utf8'))[stage]) + '\\n\`\`\`';
+const print = event => console.log(JSON.stringify(event));
+if (cli === 'codex') {
+  fs.writeFileSync(args[args.indexOf('-o') + 1], answer);
+  print({ type: 'thread.started', thread_id: 'thr-' + stage });
+  print({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } });
+} else if (cli === 'claude') {
+  print({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-' + stage, result: answer });
+} else {
+  print({ type: 'text', sessionID: 'ses-' + stage, part: { id: 'p1', type: 'text', text: answer } });
+  print({ type: 'step_finish', sessionID: 'ses-' + stage, part: { tokens: { input: 50, output: 10 }, cost: 0.01 } });
+}
+`;
 
-    fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
-const fs = require('node:fs'), path = require('node:path');
-const args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }
-const outDir = path.dirname(args[args.indexOf('--settings') + 1]);
-const brief = fs.readFileSync(0, 'utf8');
-const stage = brief.includes('debate-review.final.v1') ? 'final' : brief.includes('debate-review.debate.v1') ? 'debate' : 'main';
-fs.writeFileSync(path.join(outDir, 'captured-brief.md'), brief);
-const payloads = JSON.parse(fs.readFileSync(process.env.PAYLOADS_FILE, 'utf8'));
-console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-' + stage, result: '\`\`\`json\\n' + JSON.stringify(payloads[stage]) + '\\n\`\`\`' }));
-`, { mode: 0o755 });
+const FINDING = {
+  id: 'F1', axis: 'correctness', severity: 'blocking', confidence: 0.9, file: 'src/tax.mjs', line_start: 2, line_end: 2,
+  claim: 'Negative amount returns 0', evidence: 'src/tax.mjs:2', recommendation: 'Throw',
+};
+const tax = guard => `export function calculateVatRate(amount) {\n${guard}  return amount * 0.2;\n}\n`;
 
-    const xdgDir = path.join(dir, 'xdg');
-    fs.mkdirSync(path.join(xdgDir, 'cross-agent-review'), { recursive: true });
-    fs.writeFileSync(path.join(xdgDir, 'cross-agent-review', 'config.json'), JSON.stringify({
-      version: 'cross-agent-review.config.v1',
-      lead: { cli: 'codex', model: 'm-main' },
-      challenger: { cli: 'claude', model: 'm-debate' },
-    }));
-
-    const finding = {
-      id: 'F1', axis: 'correctness', severity: 'blocking', confidence: 0.9,
-      file: 'app.js', line_start: 1, line_end: 1,
-      claim: 'Changed exported constant', evidence: 'app.js:1', recommendation: 'Keep 1',
-    };
-    const payFile = path.join(dir, 'payloads.json');
-    fs.writeFileSync(payFile, JSON.stringify({
-      main: { schema: 'debate-review.findings.v1', head, verdict: 'needs-attention', summary: 'One blocker', findings: [finding] },
-      debate: { schema: 'debate-review.debate.v1', head, verdicts: [{ id: 'F1', verdict: 'confirm', reason: 'Confirmed' }], new_findings: [] },
-      final: { schema: 'debate-review.final.v1', head, summary: 'One blocker', findings: [{ ...finding, status: 'agreed', debate_note: 'Confirmed' }] },
-    }));
-
-    const outOn = path.join(dir, 'out-on');
-    const resOn = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outOn], {
+/** A committed change to src/tax.mjs, which src/checkout.mjs calls, with a small and an oversized standards file. */
+function setup(t, { config = { lead: { cli: 'codex', model: 'm-main' }, challenger: { cli: 'claude', model: 'm-debate' } }, findings = [FINDING] } = {}) {
+  const dir = makeTmp('debate-inline-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = (...parts) => path.join(dir, ...parts);
+  const repo = makeRepo(at('repo'), { 'CLAUDE.md': 'base rule: never mutate inputs\n', 'AGENTS.md': 'huge standard\n'.repeat(4000) });
+  for (const folder of ['src', 'tests']) fs.mkdirSync(path.join(repo, folder));
+  fs.writeFileSync(path.join(repo, 'src', 'tax.mjs'), tax(''));
+  fs.writeFileSync(path.join(repo, 'src', 'checkout.mjs'), "import { calculateVatRate } from './tax.mjs';\nexport function price(x) { return calculateVatRate(x); }\n");
+  fs.writeFileSync(path.join(repo, 'tests', 'tax.test.mjs'), "import { calculateVatRate } from '../src/tax.mjs';\ncalculateVatRate(10);\n");
+  const base = commitAll(repo, 'chore: base');
+  fs.writeFileSync(path.join(repo, 'src', 'tax.mjs'), tax('  if (amount < 0) return 0;\n'));
+  const head = commitAll(repo, 'feat: commit message sentinel');
+  makeFakeBin(dir, { codex: stub(dir), claude: stub(dir), opencode: stub(dir) });
+  writeCrossDebateConfig(at('xdg'), config);
+  fs.writeFileSync(at('answers.json'), JSON.stringify({
+    main: { schema: 'debate-review.findings.v1', head, verdict: findings.length ? 'needs-attention' : 'approve', summary: 'Checked', findings },
+    debate: { schema: 'debate-review.debate.v1', head, verdicts: findings.map(f => ({ id: f.id, verdict: 'refute', reason: 'Intended' })), new_findings: [] },
+    final: { schema: 'debate-review.final.v1', head, summary: 'Checked', findings: findings.map(f => ({ ...f, status: 'withdrawn', debate_note: 'Intended' })) },
+  }));
+  /** Review the change and return every reviewer call with the record of the run. */
+  return (env = {}) => {
+    const res = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', at('out')], {
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin`, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '32768', DEBATE_CODEX_ISOLATE: '0' },
+      env: { ...process.env, PATH: `${at('bin')}:/usr/bin:/bin`, HOME: dir, DEBATE_HOME: at('home'), XDG_CONFIG_HOME: at('xdg'), DEBATE_CODEX_ISOLATE: '0', ...env },
     });
-    assert.equal(resOn.status, 0, resOn.stderr + resOn.stdout);
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const calls = fs.readFileSync(at('calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    return { calls, run: JSON.parse(fs.readFileSync(at('out', 'run.json'), 'utf8')) };
+  };
+}
+const STAGES = ['main', 'debate', 'final'];
+const CHANGE = '+  if (amount < 0) return 0;';
 
-    const mainBrief = fs.readFileSync(path.join(outOn, 'main', 'captured-brief.md'), 'utf8');
-    const debateBrief = fs.readFileSync(path.join(outOn, 'debate', 'captured-brief.md'), 'utf8');
-    const finalBrief = fs.readFileSync(path.join(outOn, 'final', 'captured-brief.md'), 'utf8');
-    const diskCheck = JSON.parse(fs.readFileSync(path.join(outOn, 'main', 'disk-check.json'), 'utf8'));
-    assert.deepEqual(diskCheck, { diffExists: true, commitsExists: true, claudeStdExists: true, agentsStdExists: true });
-
-    // main gets diff, commits, and small CLAUDE.md, NOT oversized AGENTS.md
-    assert.ok(mainBrief.includes('+export const value = 2;'));
-    assert.ok(mainBrief.includes('feat: secret commit sentinel'));
-    assert.ok(mainBrief.includes('base rule: never mutate inputs'));
-    assert.ok(!mainBrief.includes('huge standard\nhuge standard'));
-
-    // debate gets diff and small CLAUDE.md, NEVER commits.txt; final skips standards when no standards-axis finding exists
-    assert.ok(debateBrief.includes('+export const value = 2;'), 'debate should inline diff');
-    assert.ok(debateBrief.includes('base rule: never mutate inputs'), 'debate should inline small standards');
-    assert.ok(!debateBrief.includes('feat: secret commit sentinel'), 'debate must not inline commits.txt');
-    assert.ok(finalBrief.includes('+export const value = 2;'), 'final should inline diff');
-    assert.ok(!finalBrief.includes('base rule: never mutate inputs'), 'final skips standards when no standards-axis finding exists');
-    assert.ok(!finalBrief.includes('feat: secret commit sentinel'), 'final must not inline commits.txt');
-
-    const runLogOn = JSON.parse(fs.readFileSync(path.join(outOn, 'run.json'), 'utf8'));
-    assert.equal(runLogOn.inlinedInputs.maxBytes, 32768);
-    assert.deepEqual(runLogOn.inlinedInputs.main.files.map(f => f.path), [
-      '.debate-review/diff.patch',
-      '.debate-review/commits.txt',
-      '.debate-review/context-index.txt',
-      '.debate-review/standards/CLAUDE.md.txt',
-    ]);
-    assert.deepEqual(runLogOn.inlinedInputs.debate.files.map(f => f.path), [
-      '.debate-review/diff.patch',
-      '.debate-review/context-index.txt',
-      '.debate-review/standards/CLAUDE.md.txt',
-    ]);
-    assert.deepEqual(runLogOn.inlinedInputs.final.files.map(f => f.path), [
-      '.debate-review/diff.patch',
-      '.debate-review/context-index.txt',
-    ]);
-
-    // With DEBATE_INLINE_INPUT_BYTES=0, nothing is inlined and files stay on disk.
-    const outOff = path.join(dir, 'out-off');
-    const resOff = spawnSync(process.execPath, [CLI, 'review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outOff], {
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin`, DEBATE_HOME: home, XDG_CONFIG_HOME: xdgDir, PAYLOADS_FILE: payFile, DEBATE_INLINE_INPUT_BYTES: '0', DEBATE_CODEX_ISOLATE: '0' },
-    });
-    assert.equal(resOff.status, 0, resOff.stderr + resOff.stdout);
-    const mainBriefOff = fs.readFileSync(path.join(outOff, 'main', 'captured-brief.md'), 'utf8');
-    assert.ok(!mainBriefOff.includes('## Inlined Inputs'));
-    assert.ok(!mainBriefOff.includes('+export const value = 2;'));
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+test('review --local inlines the small inputs under the cap, keeps every file on disk, and shows the commits only to main', (t) => {
+  const { calls, run } = setup(t)({ DEBATE_INLINE_INPUT_BYTES: '40000' });
+  assert.deepEqual(calls.map(c => c.stage), STAGES);
+  assert.deepEqual(calls[0].files, ['diff.patch', 'commits.txt', 'standards/CLAUDE.md.txt', 'standards/AGENTS.md.txt', 'context-index.txt']);
+  assert.equal(run.inlinedInputs.maxBytes, 40000);
+  // The final stage gets the standards only for a finding on the standards axis.
+  for (const [i, [inlined, brief]] of [
+    [['diff.patch', 'commits.txt', 'context-index.txt', 'standards/CLAUDE.md.txt'], { commits: true, standards: true }],
+    [['diff.patch', 'context-index.txt', 'standards/CLAUDE.md.txt'], { commits: false, standards: true }],
+    [['diff.patch', 'context-index.txt'], { commits: false, standards: false }],
+  ].entries()) {
+    const call = calls[i];
+    assert.deepEqual(run.inlinedInputs[call.stage].files.map(f => f.path), inlined.map(name => `.debate-review/${name}`), call.stage);
+    assert.ok(call.brief.includes(CHANGE), `${call.stage}: diff`);
+    assert.equal(call.brief.includes('feat: commit message sentinel'), brief.commits, `${call.stage}: commits`);
+    assert.equal(call.brief.includes('base rule: never mutate inputs'), brief.standards, `${call.stage}: small standards`);
+    assert.equal(call.brief.includes('huge standard\nhuge standard'), false, `${call.stage}: oversized standards`);
+    for (const text of ['calculateVatRate', 'src/checkout.mjs:2', 'tests/tax.test.mjs']) assert.ok(call.index.includes(text), `${call.stage}: index has ${text}`);
+    assert.ok(call.brief.includes('src/checkout.mjs:2'), `${call.stage}: index`);
   }
+  assert.deepEqual(run.posted.withdrawn, ['F1']);
+  const { enabled, bytes, symbols, callers, testFiles } = run.contextIndex;
+  assert.equal(enabled, true);
+  assert.ok(bytes > 0 && symbols >= 1 && callers >= 1 && testFiles >= 1, JSON.stringify(run.contextIndex));
+});
+
+test('DEBATE_INLINE_INPUT_BYTES=0 inlines nothing, and the briefs point to the files on disk', (t) => {
+  const { calls } = setup(t)({ DEBATE_INLINE_INPUT_BYTES: '0' });
+  assert.deepEqual(calls.map(c => c.stage), STAGES);
+  for (const { stage, brief, files } of calls) {
+    assert.equal(brief.includes('## Inlined Inputs') || brief.includes(CHANGE), false, stage);
+    assert.ok(files.includes('context-index.txt') && brief.includes('.debate-review/context-index.txt'), stage);
+  }
+});
+
+test('DEBATE_REVIEW_CONTEXT_INDEX=0 leaves the index out of the briefs, the disk and the record, and the default cap still inlines the diff', (t) => {
+  const { calls, run } = setup(t)({ DEBATE_REVIEW_CONTEXT_INDEX: '0' });
+  assert.deepEqual(calls.map(c => c.stage), STAGES);
+  for (const { stage, brief, files } of calls) {
+    assert.equal(files.includes('context-index.txt') || brief.includes('context-index.txt'), false, stage);
+    assert.ok(brief.includes(CHANGE), stage);
+  }
+  assert.deepEqual([run.contextIndex, run.inlinedInputs.maxBytes], [undefined, DEFAULT_INLINE_INPUT_BYTES]);
+});
+
+test('inlining follows the reviewer that runs after a failover: Codex gets the inputs in its brief, OpenCode only pointers to the files', (t) => {
+  const { calls, run } = setup(t, {
+    findings: [],
+    config: {
+      lead: { cli: 'codex', model: 'm-limited', fallbacks: ['backup-opencode'] },
+      challenger: { cli: 'opencode', model: 'p/m-limited', fallbacks: ['backup-codex'] },
+      lanes: { 'backup-opencode': { cli: 'opencode', model: 'p/m-backup' }, 'backup-codex': { cli: 'codex', model: 'm-backup' } },
+    },
+  })();
+  assert.deepEqual(calls.map(c => [c.stage, c.cli, c.brief.includes('## Inlined Inputs')]), [
+    ['main', 'codex', true], ['main', 'opencode', false], ['debate', 'opencode', false], ['debate', 'codex', true],
+  ]);
+  for (const { stage, cli, files, brief } of calls) assert.ok(files.includes('context-index.txt') && brief.includes('.debate-review/context-index.txt'), `${stage} on ${cli}`);
+  // The record describes the reviewer that answered.
+  const { inlineOpencode, main, debate } = run.inlinedInputs;
+  assert.deepEqual([inlineOpencode, main.totalBytes === 0, debate.totalBytes > 0], [false, true, true]);
 });

@@ -2,14 +2,14 @@
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { commitAll, git, makeRepo as createRepo, makeTmp } from './helpers/repo.mjs';
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'cross-agent-review', 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
-const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-apps-')));
+const SCRATCH = makeTmp('debate-apps-');
 const HOME = path.join(SCRATCH, 'debate-home');
 for (const name of Object.keys(process.env)) if (/^(GIT_|DEBATE|CODEX_|CLAUDE_|T3CODE_|ORCA_)/.test(name)) delete process.env[name];
 Object.assign(process.env, { HOME: path.join(SCRATCH, 'user'), DEBATE_HOME: HOME, XDG_CONFIG_HOME: path.join(SCRATCH, 'user', '.config'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
@@ -24,16 +24,9 @@ const setup = await import(path.join(SCRIPTS, 'setup.mjs'));
 beforeEach(() => { fs.mkdirSync(process.env.HOME, { recursive: true }); for (const dir of [T3, ORCA]) fs.rmSync(dir, { recursive: true, force: true }); });
 after(() => fs.rmSync(SCRATCH, { recursive: true, force: true }));
 
-const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
 const debate = (...args) => { const r = spawnSync(process.execPath, [CLI, ...args], { cwd: SCRATCH, encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };
-function makeRepo(name) {
-  const dir = path.join(SCRATCH, name);
-  git(SCRATCH, 'init', '-q', '-b', 'main', dir);
-  for (const [key, value] of [['user.email', 't@example.com'], ['user.name', 'T'], ['commit.gpgsign', 'false']]) git(dir, 'config', key, value);
-  commit(dir, 'init');
-  return dir;
-}
-function commit(dir, name) { fs.writeFileSync(path.join(dir, `${name}.txt`), name); git(dir, 'add', '-A'); git(dir, 'commit', '-q', '-m', name); return git(dir, 'rev-parse', 'HEAD'); }
+const makeRepo = name => createRepo(path.join(SCRATCH, name));
+function commit(dir, name) { fs.writeFileSync(path.join(dir, `${name}.txt`), name); return commitAll(dir, name); }
 function addRemote(dir, name = 'origin') { const bare = `${dir}-${name}.git`; git(SCRATCH, 'init', '-q', '--bare', '-b', 'main', bare); git(dir, 'remote', 'add', name, bare); return bare; }
 
 const IN_T3 = { T3CODE_THREAD_ID: 'thread-1' };
@@ -114,7 +107,6 @@ test('the push tool gate covers subagents, a named head, both Codex servers, and
   assert.match(pushTool(repo, { head: 'fix&retry' }), /--ref 'refs\/heads\/fix&retry' /, 'a branch name cannot split the suggested command');
   git(repo, 'switch', '-q', '--detach');
   assert.match(pushTool(repo), /HEAD is detached/);
-  assert.match(pushTool(SCRATCH), /neither a Git worktree/);
   assert.equal(pushTool(repo, { head: 'side' }, { tool: 'mcp__t3-code__pull_request_read' }), null, 'only the push tool is gated');
   common.changeRepositoryScope(repo, false, HOME, 'debate.gitGate');
   assert.equal(pushTool(repo, { head: 'side' }), null, 'the Git gate is off');

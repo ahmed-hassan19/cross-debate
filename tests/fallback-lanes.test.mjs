@@ -2,187 +2,74 @@
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
+import { commitAll, git, makeRepo, makeTmp } from './helpers/repo.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SKILL = path.resolve(HERE, '..', 'skills', 'cross-agent-review');
-const SCRIPTS = path.join(SKILL, 'scripts');
+const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'cross-agent-review', 'scripts');
 const CLI = path.join(SCRIPTS, 'debate.mjs');
-const SCRATCH = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'debate-fallback-')));
-const USER_HOME = path.join(SCRATCH, 'user-home');
-const XDG = path.join(SCRATCH, 'xdg');
-const HOME = path.join(SCRATCH, 'debate-home');
-const BIN = path.join(SCRATCH, 'bin');
+const SCRATCH = makeTmp('debate-fallback-');
+const at = (...names) => path.join(SCRATCH, ...names);
+const USER_HOME = at('user-home'), XDG = at('xdg'), HOME = at('debate-home');
+after(() => fs.rmSync(SCRATCH, { recursive: true, force: true }));
 
-fs.mkdirSync(USER_HOME, { recursive: true });
-fs.mkdirSync(path.join(XDG, 'cross-agent-review'), { recursive: true });
-fs.mkdirSync(BIN, { recursive: true });
-
-for (const name of ['DELEGATE_SKILLS_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'DEBATE', 'DEBATE_CHILD']) {
-  delete process.env[name];
-}
-process.env.HOME = USER_HOME;
-process.env.XDG_CONFIG_HOME = XDG;
-process.env.DEBATE_HOME = HOME;
-process.env.DEBATE_CODEX_ISOLATE = '0';
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_SYSTEM = '/dev/null';
-
-for (const tool of ['git', 'sh', 'env']) {
-  const r = spawnSync('which', [tool], { encoding: 'utf8' });
-  if (r.status === 0) fs.symlinkSync(r.stdout.trim(), path.join(BIN, tool));
-}
-fs.symlinkSync(process.execPath, path.join(BIN, 'node'));
-
-// Build scriptable fake native CLIs (`claude`, `codex`, `opencode`) on PATH.
-const FAKE_CLI_SRC = `#!${process.execPath}
+/** A scriptable CLI: it logs each call to the scenario's log, then plays the rule for its "cli:model". */
+const fakeCli = (cli, version) => `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
-
-const IMPL = __IMPL__;
 const argv = process.argv.slice(2);
-if (argv[0] === '--version' || argv.includes('--version')) {
-  if (IMPL === 'opencode') console.log('2.2.5');
-  else if (IMPL === 'codex') console.log('codex-cli 0.99.0');
-  else console.log('2.1.0 (Claude Code)');
-  process.exit(0);
-}
-if (IMPL === 'opencode' && argv[0] === 'models') {
-  console.log('provider/reachable-model');
-  process.exit(0);
-}
-const arg = (flag) => {
-  const i = argv.indexOf(flag);
-  return i !== -1 ? argv[i + 1] : null;
-};
-const cd = process.cwd();
-let model = 'default';
-let outFile = null;
-let outDir = null;
-if (IMPL === 'codex') {
-  model = arg('-m') || 'default';
-  outFile = arg('-o');
-  outDir = outFile ? path.dirname(outFile) : null;
-} else if (IMPL === 'claude') {
-  model = arg('--model') || 'default';
-  const settings = arg('--settings');
-  outDir = settings ? path.dirname(settings) : null;
-} else {
-  const rawModel = arg('--model') || 'default';
-  model = rawModel.split('#')[0];
-}
-const scenarioFile = process.env.FAKE_RELAY_SCENARIO;
-if (!scenarioFile || !fs.existsSync(scenarioFile)) {
-  console.error('FAKE_RELAY_SCENARIO missing');
-  process.exit(2);
-}
-const scenario = JSON.parse(fs.readFileSync(scenarioFile, 'utf8'));
-const logFile = scenario.logFile;
-let briefText = '';
-try { briefText = fs.readFileSync(0, 'utf8'); } catch {}
-const record = { impl: IMPL, model, outDir, briefPath: outDir ? path.join(outDir, 'brief.txt') : null, cd, briefHead: briefText.slice(0, 400), argv };
-if (logFile) fs.appendFileSync(logFile, JSON.stringify(record) + '\\n');
-
-// Match rule by impl:model, then impl, then default, supporting ordered queues.
-const counterFile = scenario.counterFile;
-let counts = {};
-if (counterFile && fs.existsSync(counterFile)) {
-  try { counts = JSON.parse(fs.readFileSync(counterFile, 'utf8')); } catch { counts = {}; }
-}
-const key = Object.hasOwn(scenario.rules || {}, IMPL + ':' + model)
-  ? IMPL + ':' + model
-  : (Object.hasOwn(scenario.rules || {}, IMPL) ? IMPL : '*');
-const rawRule = (scenario.rules || {})[key];
-let rule;
-if (Array.isArray(rawRule)) {
-  const idx = counts[key] || 0;
-  counts[key] = idx + 1;
-  if (counterFile) fs.writeFileSync(counterFile, JSON.stringify(counts));
-  rule = rawRule[Math.min(idx, rawRule.length - 1)];
-} else {
-  rule = rawRule || { status: 'completed', finalMessage: '{}' };
-}
-
-if (rule.delayMs) {
-  const end = Date.now() + rule.delayMs;
-  while (Date.now() < end) { /* busy wait short ms */ }
-}
-if (rule.status === 'timeout') {
-  setTimeout(() => process.exit(1), 30000);
-  return;
-}
-if (rule.checkWorktreeDir && cd) {
-  const walk = (dir, base = dir) => {
-    const out = {};
-    if (!fs.existsSync(dir)) return out;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      const rel = path.relative(base, full);
-      if (entry.isDirectory()) Object.assign(out, walk(full, base));
-      else if (entry.isFile()) out[rel] = fs.statSync(full).size;
+const arg = flag => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : null);
+const emit = doc => console.log(JSON.stringify(doc));
+function main() {
+  if (argv.includes('--version')) return console.log(${JSON.stringify(version)});
+  if (argv[0] === 'models') return console.log('provider/reachable-model');
+  fs.readFileSync(0);
+  const { logFile, rules } = JSON.parse(fs.readFileSync(process.env.FAKE_RELAY_SCENARIO, 'utf8'));
+  // Reviewers run in parallel, so the last line may still be empty or half written by another one.
+  const calls = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\\n').slice(0, -1).map(line => JSON.parse(line)) : []);
+  const who = '${cli}:' + (arg('-m') || arg('--model') || 'default');
+  const turn = calls().filter(call => call.who === who).length;
+  const outDir = path.dirname(arg('-o') || arg('--settings'));
+  fs.appendFileSync(logFile, JSON.stringify({ who, outDir, argv }) + '\\n');
+  const rule = Array.isArray(rules[who]) ? rules[who][turn] : rules[who];
+  if (!rule) throw new Error('no rule for call ' + (turn + 1) + ' of ' + who);
+  if (rule.after) {
+    // Waiting for the other reviewer's result, not for a time, keeps the order the same on any machine.
+    const isDone = () => calls().some(call => call.who === rule.after && fs.existsSync(path.join(call.outDir, 'result.json')));
+    for (const end = Date.now() + 60_000; !isDone();) {
+      if (Date.now() > end) throw new Error(rule.after + ' did not finish');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
-    return out;
-  };
-  if (rule.checkWorktreeOut) fs.writeFileSync(rule.checkWorktreeOut, JSON.stringify(walk(path.join(cd, rule.checkWorktreeDir))));
-}
-if (rule.readOnlyViolation) {
-  fs.writeFileSync(path.join(cd, '.ro-violation-probe'), 'mutated\\n');
-}
-if (Array.isArray(rule.stderrTail)) {
-  for (const line of rule.stderrTail) process.stderr.write(line + '\\n');
-} else if (typeof rule.stderrTail === 'string' && rule.stderrTail) {
-  process.stderr.write(rule.stderrTail + '\\n');
-}
-
-const finalMsg = typeof rule.finalMessage === 'string' ? rule.finalMessage : JSON.stringify(rule.finalMessage ?? {});
-const emit = (obj) => console.log(typeof obj === 'string' ? obj : JSON.stringify(obj));
-
-if (rule.events) {
-  for (const ev of rule.events) emit(ev);
-} else if (rule.writeDefaultInitEvent !== false) {
-  emit({ type: 'system', subtype: 'init', model: rule.servedModel || model });
-}
-
-const ok = (rule.status ?? 'completed') === 'completed';
-const sid = rule.sessionId ?? (IMPL + '-' + model + '-sess');
-
-if (IMPL === 'codex') {
-  emit({ type: 'thread.started', thread_id: sid });
-  if (ok) {
-    if (outFile) fs.writeFileSync(outFile, finalMsg);
-    emit({ type: 'turn.completed', usage: rule.usage || { input_tokens: 50, output_tokens: 10 } });
-  } else if (rule.error && !rule.events) {
-    process.stderr.write(rule.error + '\\n');
   }
-} else if (IMPL === 'claude') {
-  if (ok) {
-    emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: finalMsg, ...(rule.usage ? { usage: rule.usage } : {}) });
-  } else if (rule.error && rule.error.startsWith('claude returned an error result')) {
-    emit({ type: 'result', subtype: 'success', is_error: true, session_id: sid, result: finalMsg });
-  } else {
-    if (rule.error) process.stderr.write(rule.error + '\\n');
+  if (rule.observe) {
+    const files = fs.readdirSync(rule.observe.dir, { recursive: true });
+    const logBytes = files.filter(name => name.endsWith('worker.log')).map(name => fs.statSync(path.join(rule.observe.dir, name)).size);
+    fs.writeFileSync(rule.observe.out, JSON.stringify({ files, logBytes }));
   }
-} else {
-  if (ok) {
-    emit({ type: 'text', sessionID: sid, part: { id: 'p1', type: 'text', text: finalMsg } });
-    emit({ type: 'step_start', sessionID: sid, part: {} });
-    emit({ type: 'step_finish', sessionID: sid, part: { cost: 0.01 } });
-  } else if (rule.error && !rule.events) {
-    process.stderr.write(rule.error + '\\n');
-  }
+  if (rule.edits) fs.writeFileSync('.ro-violation-probe', 'mutated\\n');
+  for (const line of rule.stderr || []) console.error(line);
+  // The relay's watchdog ends a hanging reviewer; the timer only keeps a broken watchdog from leaving it behind.
+  if (rule.hangs) return setTimeout(() => {}, 120_000);
+  const isFailed = Boolean(rule.failed);
+  process.exitCode = isFailed ? 1 : 0;
+  if ('${cli}' === 'codex') {
+    emit({ type: 'thread.started', thread_id: who });
+    for (const event of rule.events || []) emit(event);
+    if (isFailed) return;
+    fs.writeFileSync(arg('-o'), rule.text);
+    emit({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 10 } });
+  } else emit({ type: 'result', subtype: 'success', is_error: isFailed, session_id: who.replace(':', '-'), result: rule.text });
 }
-process.exit(rule.processExit ?? (ok ? 0 : 1));
+main();
 `;
+const BIN = makeFakeBin(SCRATCH, { claude: fakeCli('claude', '2.1.0 (Claude Code)'), codex: fakeCli('codex', 'codex-cli 0.99.0'), opencode: fakeCli('opencode', '2.2.5') });
 
-for (const impl of ['claude', 'codex', 'opencode']) {
-  const target = path.join(BIN, impl);
-  fs.writeFileSync(target, FAKE_CLI_SRC.replace('__IMPL__', JSON.stringify(impl)), { mode: 0o755 });
-}
-process.env.PATH = `${BIN}:/usr/bin:/bin`;
+for (const name of Object.keys(process.env)) if (/^(DEBATE|DELEGATE_|CODEX_|CLAUDE|GIT_|OPENCODE_|ORCA_)/.test(name)) delete process.env[name];
+Object.assign(process.env, { HOME: USER_HOME, XDG_CONFIG_HOME: XDG, DEBATE_HOME: HOME, DEBATE_CODEX_ISOLATE: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', PATH: `${BIN}:/usr/bin:/bin` });
+fs.mkdirSync(USER_HOME);
 
 const common = await import(path.join(SCRIPTS, 'lib', 'common.mjs'));
 const recovery = await import(path.join(SCRIPTS, 'lib', 'recovery.mjs'));
@@ -191,514 +78,250 @@ const plan = await import(path.join(SCRIPTS, 'plan.mjs'));
 const code = await import(path.join(SCRIPTS, 'code.mjs'));
 const setup = await import(path.join(SCRIPTS, 'setup.mjs'));
 
-after(() => {
-  fs.rmSync(SCRATCH, { recursive: true, force: true });
-});
-
-let currentLanes = {};
-let currentExtra = {};
-
-function writeConfigFile() {
-  const file = path.join(XDG, 'cross-agent-review', 'config.json');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const lanes = Object.fromEntries(Object.entries(currentLanes).map(([k, v]) => {
-    const { implementer, ...rest } = v;
-    return [k, { cli: v.cli ?? implementer, ...rest }];
-  }));
-  const doc = { version: 'cross-agent-review.config.v1', lanes, ...currentExtra };
-  fs.writeFileSync(file, JSON.stringify(doc, null, 2));
-  return file;
-}
-
-function writeGlobalLanes(lanes) {
-  currentLanes = { ...lanes };
-  return writeConfigFile();
-}
-
-function writeSettings(doc) {
-  const file = path.join(XDG, 'cross-agent-review', 'config.json');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (doc === null) {
-    currentExtra = {};
-    return writeConfigFile();
-  }
-  if (typeof doc === 'string') {
-    fs.writeFileSync(file, doc);
-    return file;
-  }
-  const normalized = { ...doc };
-  if ('fallbackByImplementer' in normalized) {
-    normalized.fallbackByCli = normalized.fallbackByImplementer;
-    delete normalized.fallbackByImplementer;
-  }
-  currentExtra = normalized;
-  return writeConfigFile();
-}
-
-function makeRepo(name) {
-  const dir = path.join(SCRATCH, name);
-  fs.mkdirSync(dir, { recursive: true });
-  for (const args of [
-    ['init', '-q', '-b', 'main'],
-    ['config', 'user.email', 't@example.com'],
-    ['config', 'user.name', 'Test'],
-    ['config', 'commit.gpgsign', 'false'],
-  ]) {
-    assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
-  }
-  fs.writeFileSync(path.join(dir, 'app.js'), 'export const value = 1;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: dir }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'chore: init'], { cwd: dir }).status, 0);
-  return dir;
-}
-
-function writeProjectLanes(repo, lanes, { trust = false } = {}) {
-  const file = path.join(repo, '.delegate', 'config.json');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const text = JSON.stringify({ version: 'delegate-fleet.v1', lanes }, null, 2);
-  fs.writeFileSync(file, text);
-  if (trust) {
-    const trustFile = path.join(repo, '.git', 'delegate-skills', 'project-config.sha256');
-    fs.mkdirSync(path.dirname(trustFile), { recursive: true });
-    fs.writeFileSync(trustFile, createHash('sha256').update(text).digest('hex'));
-  }
-}
-
-function validPlanReview(summary = 'Looks solid.', rating = 9) {
-  return JSON.stringify({
-    schema: 'debate-plan.review.v1',
-    round: 1,
-    plan_rating: rating,
-    summary,
-    findings: [],
-    assumptions: [],
-    contests: [],
-  });
-}
-
-function cleanMainFindings(head, summary = 'No issues found.') {
-  return JSON.stringify({
-    schema: 'debate-review.findings.v1',
-    head,
-    verdict: 'approve',
-    summary,
-    findings: [],
-  });
-}
-
-function oneMainFinding(head) {
-  return JSON.stringify({
-    schema: 'debate-review.findings.v1',
-    head,
-    verdict: 'needs-attention',
-    summary: 'Found one issue.',
-    findings: [{
-      id: 'F1',
-      axis: 'correctness',
-      severity: 'non-blocking',
-      confidence: 0.9,
-      file: 'app.js',
-      line_start: 1,
-      line_end: 1,
-      claim: 'Return value changed without doc note',
-      evidence: 'app.js:1 exports value = 2',
-      fix: 'Add a short note or keep value documented',
-    }],
-  });
-}
-
-function debateAgree(head) {
-  return JSON.stringify({
-    schema: 'debate-review.debate.v1',
-    head,
-    verdicts: [{ id: 'F1', verdict: 'confirm', reason: 'Confirmed on app.js:1' }],
-    new_findings: [],
-  });
-}
-
-function debateDispute(head) {
-  return JSON.stringify({
-    schema: 'debate-review.debate.v1',
-    head,
-    verdicts: [{ id: 'F1', verdict: 'downgrade', reason: 'Borderline note on app.js:1; keep low priority' }],
-    new_findings: [],
-  });
-}
-
-function debateClean(head) {
-  return JSON.stringify({
-    schema: 'debate-review.debate.v1',
-    head,
-    verdicts: [],
-    new_findings: [],
-  });
-}
-
-function finalAgreed(head) {
-  return JSON.stringify({
-    schema: 'debate-review.final.v1',
-    head,
-    summary: 'One non-blocking finding agreed.',
-    findings: [{
-      id: 'F1',
-      status: 'agreed',
-      axis: 'correctness',
-      severity: 'non-blocking',
-      confidence: 0.9,
-      file: 'app.js',
-      line_start: 1,
-      line_end: 1,
-      claim: 'Return value changed without doc note',
-      evidence: 'app.js:1 exports value = 2',
-      fix: 'Add a short note or keep value documented',
-      debate_note: 'Agreed by debate reviewer.',
-    }],
-  });
-}
-
-function runCli(args, env = {}, input = undefined) {
-  return spawnSync(process.execPath, [CLI, ...args], {
-    encoding: 'utf8',
-    cwd: SCRATCH,
-    input,
-    env: { ...process.env, ...env },
-  });
-}
-
+const LANES = {
+  'review-main': { cli: 'codex', model: 'primary-codex' },
+  'review-debate': { cli: 'claude', model: 'primary-claude' },
+  'review-lite': { cli: 'claude', model: 'fallback-claude' },
+  'second-review-lite': { cli: 'codex', model: 'fallback-codex' },
+  'plan-main': { cli: 'codex', model: 'plan-codex' },
+  'plan-main-opencode': { cli: 'opencode', model: 'provider/reachable-model' },
+  'plan-debate': { cli: 'claude', model: 'plan-claude' },
+  'plan-alt-claude': { cli: 'claude', model: 'alt-claude' },
+  'plan-alt-codex': { cli: 'codex', model: 'alt-codex' },
+  'opencode-unreachable': { cli: 'opencode', model: 'provider/missing-model' },
+};
+const configure = (extra = {}, lanes = LANES) => writeCrossDebateConfig(XDG, { lanes, ...extra });
 beforeEach(() => {
   fs.rmSync(HOME, { recursive: true, force: true });
   common.ensureHome(HOME);
-  writeSettings(null);
-  writeGlobalLanes({
-    'review-main': { implementer: 'codex', model: 'primary-codex' },
-    'review-debate': { implementer: 'claude', model: 'primary-claude' },
-    'review-lite': { implementer: 'claude', model: 'fallback-claude' },
-    'second-review-lite': { implementer: 'codex', model: 'fallback-codex' },
-    'plan-main': { implementer: 'codex', model: 'plan-codex' },
-    'plan-main-opencode': { implementer: 'opencode', model: 'provider/reachable-model' },
-    'plan-debate': { implementer: 'claude', model: 'plan-claude' },
-    'plan-alt-claude': { implementer: 'claude', model: 'alt-claude' },
-    'plan-alt-codex': { implementer: 'codex', model: 'alt-codex' },
-    'opencode-unreachable': { implementer: 'opencode', model: 'provider/missing-model' },
-  });
+  configure();
 });
+
+/** A repository whose second commit is the candidate under review. */
+function candidate(name) {
+  const repo = makeRepo(at(name));
+  const base = git(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
+  return { repo, base, head: commitAll(repo, 'feat: update value') };
+}
+
+let scenarioCount = 0;
+/** Script the fake CLIs: `rules` maps "cli:model" to one answer, or to a list with an answer for each call. */
+function scenario(rules) {
+  const file = at(`scenario-${scenarioCount += 1}.json`), logFile = `${file}.calls`;
+  fs.writeFileSync(file, JSON.stringify({ logFile, rules }));
+  const calls = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  return { env: { FAKE_RELAY_SCENARIO: file }, calls, order: () => calls().map(call => call.who) };
+}
+const limited = when => ({ failed: true, events: [{ type: 'turn.failed', error: { message: `You have hit your usage limit; try again at ${when}.` } }] });
+
+const planReview = summary => ({ text: JSON.stringify({ schema: 'debate-plan.review.v1', round: 1, plan_rating: 9, summary, findings: [], assumptions: [], contests: [] }) });
+const FINDING = { id: 'F1', axis: 'correctness', severity: 'non-blocking', confidence: 0.9, file: 'app.js', line_start: 1, line_end: 1,
+  claim: 'Return value changed without doc note', evidence: 'app.js:1 exports value = 2', fix: 'Add a short note or keep value documented' };
+const mainReview = (head, findings = [FINDING]) => ({ text: JSON.stringify({ schema: 'debate-review.findings.v1', head, verdict: findings.length ? 'needs-attention' : 'approve', summary: 'Reviewed.', findings }) });
+/** The debate reviewer downgrades the finding, so that a final stage has to run. */
+const debateReview = (head, verdicts = [{ id: 'F1', verdict: 'downgrade', reason: 'Borderline note on app.js:1; keep low priority' }]) => ({ text: JSON.stringify({ schema: 'debate-review.debate.v1', head, verdicts, new_findings: [] }) });
+const finalDoc = head => ({ schema: 'debate-review.final.v1', head, summary: 'One non-blocking finding agreed.', findings: [{ ...FINDING, status: 'agreed', debate_note: 'Agreed by debate reviewer.' }] });
+const finalReview = head => ({ text: JSON.stringify(finalDoc(head)) });
+
+const runCli = (args, env = {}) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', cwd: SCRATCH, env: { ...process.env, ...env } });
+/** Run a command that must succeed and return the JSON document it prints. */
+function runJson(args, env) {
+  const r = runCli(args, env);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  return JSON.parse(r.stdout);
+}
+const beginCode = ({ repo, base }, session) => runJson(['code', 'begin', '--seat', 'codex', '--session', session, '--cwd', repo, '--adopt', '--base', base, '--reason', 'local']).runId;
 
 // ---------- 1. Settings & chain validation ----------
 
-test('config validation: valid fallbackLanes, inline fallbacks, max-5 cap, malformed JSON, and invalid lane names fail closed', () => {
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite', 'second-review-lite'] } });
-  const loaded = common.readSettings(HOME);
-  assert.deepEqual(loaded.fallbackLanes, { 'review-main': ['review-lite', 'second-review-lite'] });
-
-  writeSettings({ fallbackLanes: { 'review-main': [{ cli: 'claude', model: 'inline-claude', effort: 'medium' }] } });
-  assert.deepEqual(common.readSettings(HOME).fallbackLanes['review-main'], [{ cli: 'claude', model: 'inline-claude', effort: 'medium' }]);
-
-  writeSettings({ fallbackLanes: { 'review-main': ['a', 'b', 'c', 'd', 'e', 'f'] } });
-  assert.throws(() => common.readSettings(HOME), /at most 5/);
-
-  writeSettings({ fallbackLanes: { 'bad lane': ['review-lite'] } });
-  assert.throws(() => common.readSettings(HOME), /invalid lane name/);
-
-  writeSettings({ fallbackLanes: ['not-an-object'] });
-  assert.throws(() => common.readSettings(HOME), /must be an object/);
-
-  writeSettings('{ invalid json');
-  assert.throws(() => common.readSettings(HOME), /invalid JSON/);
+test('fallback lists are read from the config, and a malformed one fails closed', () => {
+  for (const extra of [
+    { fallbackLanes: { 'review-main': ['review-lite', 'second-review-lite'] } },
+    { fallbackLanes: { 'review-main': [{ cli: 'claude', model: 'inline-claude', effort: 'medium' }] } },
+    { fallbackByCli: { codex: ['review-lite', 'plan-alt-claude'], claude: [] } },
+  ]) {
+    configure(extra);
+    for (const [key, value] of Object.entries(extra)) assert.deepEqual(common.readSettings(HOME)[key], value);
+  }
+  const six = ['a', 'b', 'c', 'd', 'e', 'f'];
+  for (const [extra, error] of [
+    [{ fallbackLanes: { 'review-main': six } }, /at most 5/],
+    [{ fallbackByCli: { codex: six } }, /at most 5/],
+    [{ fallbackLanes: { 'bad lane': ['review-lite'] } }, /invalid lane name/],
+    [{ fallbackByCli: { codex: ['bad lane'] } }, /invalid lane name/],
+    [{ fallbackLanes: ['not-an-object'] }, /must be an object/],
+    [{ fallbackByCli: ['not-an-object'] }, /must be an object/],
+    [{ fallbackByCli: { codex: 'review-lite' } }, /must be an array/],
+    ...['claud', 'Claude', 'claude-code', 'openai', 'cursor', 'constructor', 'toString', 'valueOf'].map(cli => [{ fallbackByCli: { [cli]: ['review-lite'] } }, /invalid CLI/]),
+  ]) {
+    configure(extra);
+    assert.throws(() => common.readSettings(HOME), error, JSON.stringify(extra));
+  }
+  // JavaScript cannot spell an own "__proto__" key in a literal, so these two are raw text.
+  for (const [raw, error] of [['{"version":"cross-agent-review.config.v1","fallbackByCli":{"__proto__":["review-lite"]}}', /invalid CLI/], ['{ invalid json', /invalid JSON/]]) {
+    fs.writeFileSync(configure(), raw);
+    assert.throws(() => common.readSettings(HOME), error, raw);
+  }
 });
 
-test('chain resolution: seat inheritance, explicit [] opt-out, manual override no-inheritance, inline fallback objects, and dedupe/self-loop', () => {
-  const repo = makeRepo('repo-chain-validation');
-  // Project-local .delegate/config.json is ignored by native global-only config.
-  writeProjectLanes(repo, { 'proj-only-alt': { implementer: 'claude', model: 'proj-m' } }, { trust: true });
+test('a fallback list for the lane beats one for its base lane, which beats one for its CLI; an empty list at any level ends the search', () => {
+  const repo = makeRepo(at('repo-precedence'));
+  const byCli = { fallbackByCli: { opencode: ['plan-alt-codex'] } };
+  // The OpenCode seat reviews plans with plan-main-opencode, whose base lane is plan-main. Only an implicit lane inherits.
+  for (const [label, extra, override, expected] of [
+    ['lane beats CLI', { fallbackLanes: { 'plan-main-opencode': ['plan-alt-claude'] }, ...byCli }, null, ['plan-alt-claude']],
+    ['empty lane list', { fallbackLanes: { 'plan-main': ['plan-alt-claude'], 'plan-main-opencode': [] }, ...byCli }, null, undefined],
+    ['base lane beats CLI', { fallbackLanes: { 'plan-main': ['plan-alt-claude', 'plan-alt-codex'] }, ...byCli }, null, ['plan-alt-claude', 'plan-alt-codex']],
+    ['empty base lane list', { fallbackLanes: { 'plan-main': [] }, ...byCli }, null, undefined],
+    ['manual lane, no CLI list', { fallbackLanes: { 'plan-main': ['plan-alt-claude'] } }, 'plan-main-opencode', undefined],
+    ['manual lane skips even an empty base lane list', { fallbackLanes: { 'plan-main': [] }, ...byCli }, 'plan-main-opencode', ['plan-alt-codex']],
+  ]) {
+    configure(extra);
+    const pre = plan.planPreflight('opencode', repo, override, HOME);
+    assert.equal(pre.ok, true, `${label}: ${pre.reason}`);
+    assert.equal(pre.reviewers[0].lane, 'plan-main-opencode', label);
+    assert.deepEqual(pre.reviewers[0].fallbacks?.map(f => f.lane), expected, label);
+  }
+});
 
-  writeSettings({
-    fallbackLanes: {
-      'plan-main': ['plan-alt-claude', 'plan-main', 'plan-alt-claude', 'plan-alt-codex'],
-      'review-main': ['review-lite'],
-    },
-  });
+test('a fallback chain drops the lane itself and duplicates, and takes inline reviewers', () => {
+  const chain = extra => { configure(extra); return recovery.resolveFallbackChain(SCRATCH, 'plan-main', { settings: common.readSettings(HOME) }); };
+  const list = ['plan-alt-claude', 'plan-main', 'plan-alt-claude', 'plan-alt-codex'];
+  for (const extra of [{ fallbackLanes: { 'plan-main': list } }, { fallbackByCli: { codex: list } }]) {
+    assert.deepEqual(chain(extra).map(c => c.lane), ['plan-alt-claude', 'plan-alt-codex'], JSON.stringify(extra));
+  }
+  const inline = chain({ fallbackLanes: { 'plan-main': [{ cli: 'claude', model: 'inline-m', effort: 'high' }] } });
+  assert.deepEqual(inline.map(c => [c.implementer, c.model, c.effort]), [['claude', 'inline-m', 'high']]);
+});
 
-  // Self-loop and duplicate stripped in order.
-  const chainMain = recovery.resolveFallbackChain(repo, 'plan-main', { settings: common.readSettings(HOME) });
-  assert.deepEqual(chainMain.map(c => c.lane), ['plan-alt-claude', 'plan-alt-codex']);
+test('a review role takes the fallbacks of its CLI, for a manual lane and for a CLI named without a lane', () => {
+  const resolve = (explicit, lane = null) => dispatchMod.resolveRole('main', { explicit, lane, cwd: SCRATCH, home: HOME });
+  configure({ fallbackByCli: { codex: ['review-lite'] } });
+  assert.deepEqual(resolve(null, 'plan-alt-codex').fallbacks.map(f => f.lane), ['review-lite']);
+  const direct = resolve('codex');
+  assert.equal(direct.lane, null);
+  assert.deepEqual(direct.fallbacks.map(f => f.lane), ['review-lite']);
 
-  // Inline reviewer object in fallback list resolves directly without a named lane.
-  writeSettings({
-    fallbackLanes: {
-      'plan-main': [{ cli: 'claude', model: 'inline-m', effort: 'high' }],
-    },
-  });
-  const inlineChain = recovery.resolveFallbackChain(repo, 'plan-main', { settings: common.readSettings(HOME) });
-  assert.equal(inlineChain.length, 1);
-  assert.equal(inlineChain[0].implementer, 'claude');
-  assert.equal(inlineChain[0].model, 'inline-m');
-  assert.equal(inlineChain[0].effort, 'high');
+  fs.rmSync(configure());
+  const unconfigured = resolve('codex');
+  assert.equal(unconfigured.implementer, 'codex', 'a named CLI needs no config file');
+  assert.equal(unconfigured.fallbacks, undefined);
+});
 
-  // Seat lane inherits plan-main when allowInheritance is true.
-  writeSettings({ fallbackLanes: { 'plan-main': ['plan-alt-claude', 'plan-alt-codex'], 'review-main': ['review-lite'] } });
-  const seatPre = plan.planPreflight('opencode', repo, null, HOME);
-  assert.equal(seatPre.ok, true, seatPre.reason);
-  assert.equal(seatPre.reviewers[0].lane, 'plan-main-opencode');
-  assert.deepEqual(seatPre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-claude', 'plan-alt-codex']);
-
-  // Manual --reviewer-lane override must NOT inherit plan-main chain.
-  const overridePre = plan.planPreflight('opencode', repo, 'plan-main-opencode', HOME);
-  assert.equal(overridePre.ok, true, overridePre.reason);
-  assert.equal(overridePre.reviewers[0].fallbacks, undefined);
-
-  // Explicit [] disables seat-base inheritance.
-  writeSettings({
-    fallbackLanes: {
-      'plan-main': ['plan-alt-claude'],
-      'plan-main-opencode': [],
-    },
-  });
-  const optOutPre = plan.planPreflight('opencode', repo, null, HOME);
-  assert.equal(optOutPre.ok, true);
-  assert.equal(optOutPre.reviewers[0].fallbacks, undefined);
-
-  // A project-only lane is never visible to native global-only config, so referencing it fails closed as not configured.
-  writeSettings({
-    fallbackLanes: {
-      'plan-main': ['proj-only-alt'],
-      'review-main': ['proj-only-alt'],
-    },
-  });
-  const badPlan = plan.planPreflight('claude', repo, null, HOME);
-  assert.equal(badPlan.ok, false);
-  assert.match(badPlan.reason, /not configured/);
-  assert.throws(
-    () => dispatchMod.resolveRole('main', { explicit: null, lane: 'review-main', cwd: repo, home: HOME }),
-    /not configured/,
-  );
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: bump'], { cwd: repo }).status, 0);
-  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'bad-lane-sess', '--cwd', repo, '--adopt', '--base', baseSha, '--reason', 'local']);
-  assert.equal(begin.status, 0, begin.stderr + begin.stdout);
-  const badCodeLanes = code.codePreflight(HOME, common.loadRun(HOME, JSON.parse(begin.stdout).runId));
-  assert.equal(badCodeLanes.ok, false);
-  assert.equal(badCodeLanes.status, 'lane_config', badCodeLanes.reason);
-  assert.match(badCodeLanes.reason, /not configured/);
+test('a fallback lane that only the project defines is not configured, for plan, review and code', () => {
+  const change = candidate('repo-project-lane');
+  const { repo } = change;
+  // Even a project config that an earlier version trusted stays unread.
+  const project = JSON.stringify({ version: 'delegate-fleet.v1', lanes: { 'proj-only-alt': { implementer: 'claude', model: 'proj-m' } } });
+  for (const [file, text] of [['.delegate/config.json', project], ['.git/delegate-skills/project-config.sha256', createHash('sha256').update(project).digest('hex')]]) {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), text);
+  }
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '--amend', '--no-edit');
+  const runId = beginCode(change, 'project-lane-sess');
+  for (const extra of [{ fallbackLanes: { 'plan-main': ['proj-only-alt'], 'review-main': ['proj-only-alt'] } }, { fallbackByCli: { codex: ['proj-only-alt'] } }]) {
+    const [label] = Object.keys(extra);
+    configure(extra);
+    const badPlan = plan.planPreflight('claude', repo, null, HOME);
+    assert.equal(badPlan.ok, false, label);
+    assert.match(badPlan.reason, /not configured/, label);
+    assert.throws(() => dispatchMod.resolveRole('main', { explicit: null, lane: 'review-main', cwd: repo, home: HOME }), /not configured/, label);
+    if (extra.fallbackByCli) assert.throws(() => dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME }), /not configured/, label);
+    const badCode = code.codePreflight(HOME, common.loadRun(HOME, runId));
+    assert.equal(badCode.ok, false, label);
+    assert.equal(badCode.status, 'lane_config', badCode.reason);
+    assert.match(badCode.reason, /not configured/, label);
+  }
 });
 
 // ---------- 2. Rate-limit classification, tail-read, precedence, signal veto & injection guards ----------
 
-test('rate-limit detection: redacted Codex events.jsonl, >4 MiB tail-read, redacted Claude result, synthetic OpenCode events, and array stderrTail', () => {
-  const dir = path.join(SCRATCH, 'rl-fixtures');
-  fs.mkdirSync(dir, { recursive: true });
+let eventFileCount = 0;
+/** An events.jsonl with these events, as a relay leaves it behind. */
+function eventsFile(...events) {
+  const file = at(`events-${eventFileCount += 1}.jsonl`);
+  fs.writeFileSync(file, events.map(event => `${JSON.stringify(event)}\n`).join(''));
+  return file;
+}
+/** Classify a finished relay: its failure class, its reset hint, and whether a fallback may take over. */
+function classify(result, failure = 'relay') {
+  const full = { status: 'failed', signal: null, ...result };
+  const failureDetails = recovery.failureDetails(full, failure, '', 'main');
+  return { ...failureDetails, eligible: recovery.isRateLimitedFailoverEligible({ result: full, failure, failureDetails }) };
+}
 
-  // (a) Real redacted Codex events-only usage limit with empty finalMessage and array stderrTail.
-  const codexEvents = path.join(dir, 'codex-events.jsonl');
-  fs.writeFileSync(codexEvents, [
-    JSON.stringify({ type: 'thread.started', thread_id: 'th_1' }),
-    JSON.stringify({ type: 'turn.started' }),
-    JSON.stringify({ type: 'error', message: "You’ve hit your usage limit. Upgrade to Pro or try again at 6:18 PM." }),
-    JSON.stringify({ type: 'turn.failed', error: { message: "You’ve hit your usage limit. Upgrade to Pro or try again at 6:18 PM." } }),
-  ].join('\n') + '\n');
-  const codexDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    finalMessage: '',
-    stderrTail: ['[codex] starting', 'stderr line 2'],
-    eventsPath: codexEvents,
-  }, 'relay', '', 'main');
-  assert.equal(codexDetails.failureClass, 'rate_limited');
-  assert.match(codexDetails.resetHint, /try again at 6:18 PM/);
-  assert.equal(recovery.isRateLimitedFailoverEligible({ result: { status: 'failed', signal: null }, failure: 'relay', failureDetails: codexDetails }), true);
-
-  // (b) Large Codex events.jsonl (>4 MiB of non-error progress lines before terminal error + turn.failed).
-  const largeEvents = path.join(dir, 'codex-large-events.jsonl');
-  const chunkLine = JSON.stringify({ type: 'item.completed', item: { text: 'x'.repeat(2000) } }) + '\n';
-  const padCount = Math.ceil((4.3 * 1024 * 1024) / Buffer.byteLength(chunkLine));
-  fs.writeFileSync(largeEvents, chunkLine.repeat(padCount)
-    + JSON.stringify({ type: 'error', message: 'You have hit your usage limit; try again at 9:45 PM.' }) + '\n'
-    + JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit; try again at 9:45 PM.' } }) + '\n');
-  assert.ok(fs.statSync(largeEvents).size > 4 * 1024 * 1024);
-  const largeDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    finalMessage: '',
-    eventsPath: largeEvents,
-  }, 'relay', '', 'main');
-  assert.equal(largeDetails.failureClass, 'rate_limited');
-  assert.match(largeDetails.resetHint, /try again at 9:45 PM/);
-
-  // (c) Real redacted Claude error result envelope.
-  const claudeDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    error: 'claude returned an error result (success)',
-    finalMessage: "You've hit your 5-hour limit · resets 2:20pm (Africa/Cairo)",
-    stderrTail: [],
-  }, 'relay', '', 'debate');
-  assert.equal(claudeDetails.failureClass, 'rate_limited');
-  assert.match(claudeDetails.resetHint, /resets 2:20pm \(Africa\/Cairo\)/);
-
-  // (d) Synthetic OpenCode events.jsonl fixture (explicitly marked synthetic, matching observed error envelope).
-  const opencodeSyntheticEvents = path.join(dir, 'opencode-synthetic-events.jsonl');
-  fs.writeFileSync(opencodeSyntheticEvents, [
-    JSON.stringify({ type: 'step_start', part: { type: 'step-start' } }),
-    JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'HTTP 429 Too Many Requests: quota exceeded; retry-after 120s' } }),
-  ].join('\n') + '\n');
-  const opencodeDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    finalMessage: '',
-    eventsPath: opencodeSyntheticEvents,
-  }, 'relay', '', 'primary');
-  assert.equal(opencodeDetails.failureClass, 'rate_limited');
-  assert.match(opencodeDetails.resetHint, /retry-after 120s/i);
-
-  // (e) Array stderrTail normalization preserves newlines so line-based resetHint does not flatten with commas.
-  const stderrArrayDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    stderrTail: ['HTTP 429 Too Many Requests', 'Please try again at 11:30 UTC', 'extra diagnostic tail'],
-  }, 'relay', '', 'main');
-  assert.equal(stderrArrayDetails.failureClass, 'rate_limited');
-  assert.equal(stderrArrayDetails.resetHint, 'Please try again at 11:30 UTC');
-});
-
-test('historical-error precedence, injection guards, terminal-status & signal vetoes prevent false rate_limited classification', () => {
-  const dir = path.join(SCRATCH, 'rl-guards');
-  fs.mkdirSync(dir, { recursive: true });
-
-  // (a) Early 429 error event -> normal progress -> terminal non-quota turn.failed -> NOT rate_limited.
-  const histEvents = path.join(dir, 'historical-429.jsonl');
-  fs.writeFileSync(histEvents, [
-    JSON.stringify({ type: 'error', message: 'HTTP 429 Too Many Requests; retry-after 5s' }),
-    JSON.stringify({ type: 'turn.started' }),
-    JSON.stringify({ type: 'item.completed', item: { type: 'message', text: 'continuing review' } }),
-    JSON.stringify({ type: 'turn.failed', error: { message: 'Invalid API credentials (401)' } }),
-  ].join('\n') + '\n');
-  const histDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    stderrTail: ['Retrying after HTTP 429 Too Many Requests (attempt 1)'],
-    eventsPath: histEvents,
-  }, 'relay', '', 'main');
-  assert.notEqual(histDetails.failureClass, 'rate_limited');
-  assert.equal(recovery.isRateLimitedFailoverEligible({ result: { status: 'failed', signal: null }, failure: 'relay', failureDetails: histDetails }), false);
-
-  // (b) Transient retry 429 in stderrTail + terminal non-quota turn.failed -> NOT rate_limited.
-  const retryEvents = path.join(dir, 'retry-then-fail.jsonl');
-  fs.writeFileSync(retryEvents, JSON.stringify({ type: 'turn.failed', error: { message: 'Upstream transport disconnected' } }) + '\n');
-  const retryDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    stderrTail: ['HTTP 429 Too Many Requests', 'Will retry in 2s'],
-    eventsPath: retryEvents,
-  }, 'relay', '', 'main');
-  assert.notEqual(retryDetails.failureClass, 'rate_limited');
-
-  // (c) Partial assistant output citing foo.py:429 and "rate limit" on failed OpenCode relay -> NOT rate_limited.
-  const injectDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    error: 'opencode exited 1',
-    finalMessage: 'Found bug at foo.py:429 where rate limit handling ignores quota headers.',
-    stderrTail: ['process failed unexpectedly'],
-  }, 'relay', '', 'main');
-  assert.notEqual(injectDetails.failureClass, 'rate_limited');
-
-  // (d) Tool output / non-error event in events.jsonl containing "429 rate limit" -> NOT rate_limited.
-  const toolEvents = path.join(dir, 'tool-output-429.jsonl');
-  fs.writeFileSync(toolEvents, [
-    JSON.stringify({ type: 'tool_use', output: 'HTTP 429 Too Many Requests: rate limit exceeded' }),
-    JSON.stringify({ type: 'text', text: 'diff line: + throw new Error("rate limit 429")' }),
-  ].join('\n') + '\n');
-  const toolDetails = recovery.failureDetails({
-    status: 'failed',
-    signal: null,
-    eventsPath: toolEvents,
-  }, 'relay', '', 'main');
-  assert.notEqual(toolDetails.failureClass, 'rate_limited');
-
-  // (e) Terminal-status & signal precedence vetoes.
-  const quotaEvents = path.join(dir, 'quota-events.jsonl');
-  fs.writeFileSync(quotaEvents, JSON.stringify({ type: 'error', message: 'You hit your usage limit; try again at 5:00 PM' }) + '\n');
-  for (const [label, res, failKind, expectedClass] of [
-    ['timeout + 429 event', { status: 'timeout', signal: null, eventsPath: quotaEvents }, 'timeout', 'timeout'],
-    ['stalled + quota text', { status: 'stalled', signal: null, error: 'rate limit exceeded' }, 'relay', 'timeout'],
-    ['codex_unavailable + quota', { status: 'codex_unavailable', signal: null, error: 'quota exceeded' }, 'relay', 'cli_unavailable'],
-    ['bad_output completed', { status: 'completed', signal: null, finalMessage: 'rate limit exceeded' }, 'bad_output', 'bad_output'],
-    ['SIGKILL + 429 event', { status: 'failed', signal: 'SIGKILL', eventsPath: quotaEvents }, 'relay', 'worker_died'],
-    ['SIGTERM + 429 event', { status: 'failed', signal: 'SIGTERM', eventsPath: quotaEvents }, 'relay', 'worker_died'],
+test('a rate limit is recognised, with its reset hint, in every form a CLI reports it', () => {
+  // The Codex and Claude texts are real, redacted output; the OpenCode events are synthetic, in the observed error envelope.
+  const codex = when => [{ type: 'error', message: `You’ve hit your usage limit. Upgrade to Pro or try again at ${when}.` }, { type: 'turn.failed', error: { message: `You’ve hit your usage limit. Upgrade to Pro or try again at ${when}.` } }];
+  const progress = { type: 'item.completed', item: { text: 'x'.repeat(2000) } };
+  const large = eventsFile(...Array(2300).fill(progress), ...codex('9:45 PM'));
+  assert.ok(fs.statSync(large).size > 4 * 1024 * 1024, 'larger than the tail that is read');
+  for (const [label, result, hint] of [
+    ['Codex events only', { finalMessage: '', stderrTail: ['[codex] starting', 'stderr line 2'], eventsPath: eventsFile({ type: 'thread.started', thread_id: 'th_1' }, { type: 'turn.started' }, ...codex('6:18 PM')) }, /try again at 6:18 PM/],
+    ['large Codex events', { finalMessage: '', eventsPath: large }, /try again at 9:45 PM/],
+    ['Claude error result', { error: 'claude returned an error result (success)', finalMessage: "You've hit your 5-hour limit · resets 2:20pm (Africa/Cairo)", stderrTail: [] }, /resets 2:20pm \(Africa\/Cairo\)/],
+    ['OpenCode events', { finalMessage: '', eventsPath: eventsFile({ type: 'step_start', part: { type: 'step-start' } }, { type: 'error', error: { type: 'rate_limit_error', message: 'HTTP 429 Too Many Requests: quota exceeded; retry-after 120s' } }) }, /retry-after 120s/i],
+    ['stderr lines stay separate', { stderrTail: ['HTTP 429 Too Many Requests', 'Please try again at 11:30 UTC', 'extra diagnostic tail'] }, /^Please try again at 11:30 UTC$/],
   ]) {
-    const det = recovery.failureDetails(res, failKind, '', 'main');
-    assert.equal(det.failureClass, expectedClass, label);
-    assert.equal(recovery.isRateLimitedFailoverEligible({ result: res, failure: failKind, failureDetails: det }), false, label);
+    const details = classify(result);
+    assert.equal(details.failureClass, 'rate_limited', label);
+    assert.match(details.resetHint, hint, label);
+    assert.equal(details.eligible, true, label);
   }
 });
 
-test('unconfigured installation classifies Codex events-only usage limit as rate_limited with zero automatic failover', () => {
-  const dir = path.join(SCRATCH, 'unconfigured-codex');
-  fs.mkdirSync(dir, { recursive: true });
-  const eventsPath = path.join(dir, 'events.jsonl');
-  fs.writeFileSync(eventsPath, [
-    JSON.stringify({ type: 'error', message: 'You have hit your usage limit. Try again at 7:00 PM.' }),
-    JSON.stringify({ type: 'turn.failed', error: { message: 'You have hit your usage limit. Try again at 7:00 PM.' } }),
-  ].join('\n') + '\n');
-  fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({
-    status: 'failed', signal: null, exitCode: 1, finalMessage: '', stderrTail: ['stderr info'], eventsPath,
-  }));
-
-  // No settings.json exists.
-  const run = common.createRun(HOME, {
-    schema: common.RUN_SCHEMA, runId: randomUUID(), kind: 'plan', seat: 'claude', sessionId: 'sess-unconf',
-    cwd: SCRATCH, status: 'new', createdAt: common.nowIso(), finishedAt: null, outcome: null, stopReason: null,
-    retryUsed: false, timeout: '20m', preflight: null,
-    plan: { sourcePath: null, origin: 'stdin', receipt: null, firstFinishedAt: null }, rounds: [], warnings: [],
-  });
-  plan.startRound(HOME, run.runId, '# Plan\n\nBody.\n');
-  plan.startAttempt(HOME, run.runId, [{ implementer: 'codex', lane: 'plan-main', model: 'plan-codex', role: 'primary' }]);
-  const ingested = plan.ingestPlanReview(HOME, run.runId, 1, 1, dir);
-  assert.equal(ingested.status, 'stopped');
-  assert.equal(ingested.retryUsed, true);
-  assert.equal(ingested.rounds[0].attempts[0].failovers, undefined);
-  assert.equal(ingested.rounds[0].attempts[0].failureDetails.failureClass, 'rate_limited');
-  assert.match(ingested.warnings.join('\n'), /7:00 PM/);
+test('an earlier, quoted or overruled rate limit is not the reason a reviewer failed', () => {
+  const quotaEvents = eventsFile({ type: 'error', message: 'You hit your usage limit; try again at 5:00 PM' });
+  for (const [label, result, failure, expected] of [
+    ['429, then progress, then another error', { stderrTail: ['Retrying after HTTP 429 Too Many Requests (attempt 1)'], eventsPath: eventsFile(
+      { type: 'error', message: 'HTTP 429 Too Many Requests; retry-after 5s' }, { type: 'turn.started' },
+      { type: 'item.completed', item: { type: 'message', text: 'continuing review' } }, { type: 'turn.failed', error: { message: 'Invalid API credentials (401)' } }) }, 'relay', 'service_error'],
+    ['retried 429 on stderr, then another error', { stderrTail: ['HTTP 429 Too Many Requests', 'Will retry in 2s'], eventsPath: eventsFile({ type: 'turn.failed', error: { message: 'Upstream transport disconnected' } }) }, 'relay', 'service_error'],
+    ['partial answer about foo.py:429', { error: 'opencode exited 1', finalMessage: 'Found bug at foo.py:429 where rate limit handling ignores quota headers.', stderrTail: ['process failed unexpectedly'] }, 'relay', 'service_error'],
+    ['tool output', { eventsPath: eventsFile({ type: 'tool_use', output: 'HTTP 429 Too Many Requests: rate limit exceeded' }, { type: 'text', text: 'diff line: + throw new Error("rate limit 429")' }) }, 'relay', 'service_error'],
+    ['timeout + 429 event', { status: 'timeout', eventsPath: quotaEvents }, 'timeout', 'timeout'],
+    ['stalled + quota text', { status: 'stalled', error: 'rate limit exceeded' }, 'relay', 'timeout'],
+    ['codex_unavailable + quota', { status: 'codex_unavailable', error: 'quota exceeded' }, 'relay', 'cli_unavailable'],
+    ['bad_output completed', { status: 'completed', finalMessage: 'rate limit exceeded' }, 'bad_output', 'bad_output'],
+    ['SIGKILL + 429 event', { signal: 'SIGKILL', eventsPath: quotaEvents }, 'relay', 'worker_died'],
+    ['SIGTERM + 429 event', { signal: 'SIGTERM', eventsPath: quotaEvents }, 'relay', 'worker_died'],
+  ]) {
+    const details = classify(result, failure);
+    assert.equal(details.failureClass, expected, label);
+    assert.equal(details.eligible, false, label);
+  }
 });
 
 // ---------- 3. dispatch.mjs / review.mjs / code.mjs ----------
 
 /** A pull request on a fake GitHub. `gh` is a script that answers reads, and saves a posted review to `postedFile`. */
 function fakePullRequest(name) {
-  const origin = makeRepo(`repo-pr-${name}`);
-  const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
-  const baseSha = git(origin, 'rev-parse', 'HEAD');
-  fs.writeFileSync(path.join(origin, 'app.js'), 'export const value = 2;\n');
-  git(origin, 'commit', '-qam', 'feat: update value');
-  const head = git(origin, 'rev-parse', 'HEAD');
+  const { repo: origin, base, head } = candidate(`repo-pr-${name}`);
   git(origin, 'update-ref', 'refs/pull/7/head', head);
   git(SCRATCH, 'clone', '-q', origin, path.join(USER_HOME, '.cache', 'debate-review', 'clones', `github__github.com__up__${name}`));
-  const url = `https://github.com/up/${name}/pull/7`, gh = path.join(BIN, 'gh'), postedFile = path.join(SCRATCH, `pr-${name}-posted.json`);
+  const url = `https://github.com/up/${name}/pull/7`, gh = path.join(BIN, 'gh'), postedFile = at(`pr-${name}-posted.json`);
   const pr = JSON.stringify({ title: 'feat: update value', body: '', url, headRefOid: head, headRefName: 'topic', baseRefName: 'main' });
-  fs.writeFileSync(gh, `#!/bin/sh\ncase "$*" in *"pr view"*) echo '${pr}';; *.base.sha*) echo ${baseSha};; *"--method POST"*) cat > '${postedFile}'; echo '{"id":1,"html_url":"${url}#review"}';; esac\n`, { mode: 0o755 });
-  writeGlobalLanes({ 'review-main': { implementer: 'claude', model: 'fallback-claude' }, 'review-debate': { implementer: 'claude', model: 'primary-claude' } });
-  const logFile = path.join(SCRATCH, `pr-${name}-calls.jsonl`), scenarioFile = path.join(SCRATCH, `pr-${name}-scenario.json`), outDir = path.join(SCRATCH, `pr-${name}-out`);
-  const review = ({ args = [], final = finalAgreed(head) } = {}) => {
-    fs.writeFileSync(scenarioFile, JSON.stringify({ logFile, counterFile: path.join(SCRATCH, `pr-${name}-${randomUUID()}.json`), rules: {
-      'claude:fallback-claude': [{ finalMessage: oneMainFinding(head) }, { finalMessage: final }],
-      'claude:primary-claude': { finalMessage: debateDispute(head) },
-    } }));
-    return runCli(['review', url, ...args, '--out-dir', outDir], { FAKE_RELAY_SCENARIO: scenarioFile });
+  fs.writeFileSync(gh, `#!/bin/sh\ncase "$*" in *"pr view"*) echo '${pr}';; *.base.sha*) echo ${base};; *"--method POST"*) cat > '${postedFile}'; echo '{"id":1,"html_url":"${url}#review"}';; esac\n`, { mode: 0o755 });
+  configure({}, { 'review-main': LANES['review-lite'], 'review-debate': LANES['review-debate'] });
+  const review = (args = [], final = finalDoc(head)) => {
+    const script = scenario({ 'claude:fallback-claude': [mainReview(head), { text: JSON.stringify(final) }], 'claude:primary-claude': debateReview(head) });
+    return { ...runCli(['review', url, ...args, '--out-dir', at(`pr-${name}-out`)], script.env), calls: script.calls };
   };
-  return { head, review, logFile, postedFile, outDir, remove: () => fs.rmSync(gh) };
+  return { head, review, postedFile, remove: () => fs.rmSync(gh) };
 }
 
 test('a GitHub pull request review gets web search only, in every role', () => {
   const pr = fakePullRequest('web');
   try {
-    const review = pr.review({ args: ['--dry-run'] });
+    const review = pr.review(['--dry-run']);
     assert.equal(review.status, 0, review.stderr + review.stdout);
     assert.equal(fs.existsSync(pr.postedFile), false, 'a dry run posts nothing');
+    const calls = review.calls();
+    assert.equal(calls.length, 3);
+    for (const call of calls) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch'), call.argv.join(' '));
   } finally { pr.remove(); }
-  const calls = fs.readFileSync(pr.logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.equal(calls.length, 3);
-  for (const call of calls) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch'), call.argv.join(' '));
 });
 
 test('the secret scan knows the tokens that command line tools keep in local files', () => {
@@ -766,17 +389,18 @@ test('a value that could be a real API key still trips the secret scan', () => {
   }
 });
 
+
 test('a pull request review that quotes a secret is not posted, wherever the secret is', () => {
   const pr = fakePullRequest('secret');
   const secret = `ghp_${'a1B2'.repeat(9)}`;
-  const quoting = (change) => { const doc = JSON.parse(finalAgreed(pr.head)); change(doc); return JSON.stringify(doc); };
+  const quoting = (change) => { const doc = finalDoc(pr.head); change(doc); return doc; };
   try {
     for (const [where, final] of [
       ['summary', quoting(doc => { doc.summary = `The notes file says ${secret}.`; })],
       ['inline comment', quoting(doc => { doc.findings[0].claim = `The value should be ${secret}`; })],
       ['finding without a line in the diff', quoting(doc => { Object.assign(doc.findings[0], { file: 'other.js', claim: `Found ${secret}` }); })],
     ]) {
-      const refused = pr.review({ final });
+      const refused = pr.review([], final);
       assert.notEqual(refused.status, 0, where);
       assert.equal(fs.existsSync(pr.postedFile), false, `${where}: nothing reached GitHub`);
       assert.match(refused.stderr, /nothing was posted.*GitHub PAT.*run\.json/s, where);
@@ -788,870 +412,280 @@ test('a pull request review that quotes a secret is not posted, wherever the sec
   } finally { pr.remove(); }
 });
 
-test('code + review failover: main fails over to fallback #1, final starts on winner, both agents ingested, and round 2 resets to primary', () => {
-  const repo = makeRepo('repo-code-failover');
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: update value'], { cwd: repo }).status, 0);
-  const head1 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'] }, options: { codeReviewJudge: true } });
-  const logFile = path.join(SCRATCH, 'code-failover-calls.jsonl');
-  const counterFile = path.join(SCRATCH, 'code-failover-counts.json');
-  const scenarioFile = path.join(SCRATCH, 'code-failover-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    logFile,
-    counterFile,
-    rules: {
-      'codex:primary-codex': {
-        status: 'failed',
-        events: [
-          { type: 'error', message: 'You have hit your usage limit; try again at 4:00 PM.' },
-          { type: 'turn.failed', error: { message: 'You have hit your usage limit; try again at 4:00 PM.' } },
-        ],
-        finalMessage: '',
-        stderrTail: ['codex stderr'],
-      },
-      'claude:fallback-claude': [
-        { status: 'completed', finalMessage: oneMainFinding(head1), servedModel: 'fallback-claude-served' },
-        { status: 'completed', finalMessage: finalAgreed(head1), servedModel: 'fallback-claude-served' },
-      ],
-      'claude:primary-claude': {
-        status: 'completed', finalMessage: debateDispute(head1).replace('downgrade', 'refute'), servedModel: 'primary-claude-served',
-      },
-    },
-  }));
-
-  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'cf-sess', '--cwd', repo, '--adopt', '--base', baseSha, '--reason', 'local test commit']);
-  assert.equal(begin.status, 0, begin.stderr);
-  const runId = JSON.parse(begin.stdout).runId;
-
-  const rev = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: scenarioFile });
-  assert.equal(rev.status, 0, rev.stderr + rev.stdout);
-  const doc = JSON.parse(rev.stdout);
+test('code: main fails over by its CLI, final starts on the winner, both agents are recorded, and round 2 starts with the primary again', () => {
+  const change = candidate('repo-code-failover');
+  const { repo, head } = change;
+  configure({ fallbackByCli: { codex: ['review-lite'] }, options: { codeReviewJudge: true } });
+  const script = scenario({
+    'codex:primary-codex': limited('4:00 PM'),
+    'claude:fallback-claude': [mainReview(head), finalReview(head)],
+    'claude:primary-claude': debateReview(head, [{ id: 'F1', verdict: 'refute', reason: 'Borderline note on app.js:1; keep low priority' }]),
+  });
+  const runId = beginCode(change, 'cf-sess');
+  const doc = runJson(['code', 'review', '--run', runId, '--timeout', '5m'], script.env);
   assert.equal(doc.runStatus, 'awaiting_verdict', JSON.stringify(doc));
-  assert.equal(doc.failovers.length, 1);
-  assert.equal(doc.failovers[0].stage, 'main');
-  assert.equal(doc.failovers[0].fromLane, 'review-main');
-  assert.equal(doc.failovers[0].toLane, 'review-lite');
+  assert.deepEqual(doc.failovers.map(f => [f.stage, f.fromLane, f.toLane]), [['main', 'review-main', 'review-lite']]);
   assert.match(doc.failovers[0].resetHint, /4:00 PM/);
   assert.ok(doc.warnings.some(w => /review-main hit rate limit.*fell back to review-lite/.test(w)));
 
-  // Check archived failover directory exists and final started directly on fallback-claude (never re-hit codex:primary-codex).
-  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepEqual(calls.map(c => `${c.impl}:${c.model}`), [
-    'codex:primary-codex',
-    'claude:fallback-claude',
-    'claude:primary-claude',
-    'claude:fallback-claude',
-  ]);
-  for (const call of calls.filter(c => c.impl === 'claude')) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch,WebFetch'), 'reviewers of a local commit may open pages');
+  assert.deepEqual(script.order(), ['codex:primary-codex', 'claude:fallback-claude', 'claude:primary-claude', 'claude:fallback-claude'], 'final never asks the limited reviewer again');
+  for (const { who, argv } of script.calls().slice(1)) assert.ok(argv.includes('Read,Glob,Grep,WebSearch,WebFetch'), `${who}: reviewers of a local commit may open pages`);
   const stored = common.loadRun(HOME, runId);
   const attempt = stored.rounds[0].attempts[0];
-  const superseded = attempt.agents.filter(a => a.supersededByFailover);
-  assert.equal(superseded.length, 1);
-  assert.equal(superseded[0].stage, 'main');
-  assert.equal(superseded[0].lane, 'review-main');
+  assert.deepEqual(attempt.agents.filter(a => a.supersededByFailover).map(a => [a.stage, a.lane]), [['main', 'review-main']]);
   assert.ok(fs.existsSync(path.join(attempt.backend.dir, 'main.failovers')));
   assert.equal(stored.rounds[0].review.findings[0].lane, 'review-lite');
 
-  // Record verdict with fix + amend, then run Round 2 to verify primary lane is tried first again (no cross-round stickiness).
   fs.writeFileSync(path.join(repo, 'app.js'), '// updated\nexport const value = 2;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '--amend', '--no-edit', '-q'], { cwd: repo }).status, 0);
-  const head2 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-  const verdictFile = path.join(SCRATCH, 'cf-verdict-r1.json');
-  fs.writeFileSync(verdictFile, JSON.stringify({
-    review_rating: 8,
-    no_further_review: false,
+  git(repo, 'commit', '-qa', '--amend', '--no-edit');
+  const head2 = git(repo, 'rev-parse', 'HEAD');
+  const verdicts = at('cf-verdict-r1.json');
+  fs.writeFileSync(verdicts, JSON.stringify({
+    review_rating: 8, no_further_review: false,
     verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'added comment', evidence: 'app.js:1', change: 'added doc note', fixed: true }],
-    contest_rulings: [],
-    assumptions: [],
-    missed: [],
-    checks: [{ command: 'npm test', result: 'passed' }],
+    contest_rulings: [], assumptions: [], missed: [], checks: [{ command: 'npm test', result: 'passed' }],
   }));
-  const vd = runCli(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', verdictFile]);
-  assert.equal(vd.status, 0, vd.stderr + vd.stdout);
-
-  const logFile2 = path.join(SCRATCH, 'code-failover-r2-calls.jsonl');
-  const scenarioFile2 = path.join(SCRATCH, 'code-failover-r2-scenario.json');
-  fs.writeFileSync(scenarioFile2, JSON.stringify({
-    logFile: logFile2,
-    rules: {
-      'codex:primary-codex': { status: 'completed', finalMessage: cleanMainFindings(head2) },
-      'claude:primary-claude': { status: 'completed', finalMessage: debateClean(head2) },
-    },
-  }));
-  const rev2 = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: scenarioFile2 });
-  assert.equal(rev2.status, 0, rev2.stderr + rev2.stdout);
-  const calls2 = fs.readFileSync(logFile2, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepEqual(calls2.map(c => `${c.impl}:${c.model}`), ['codex:primary-codex', 'claude:primary-claude']);
+  runJson(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', verdicts]);
+  const round2 = scenario({ 'codex:primary-codex': mainReview(head2, []), 'claude:primary-claude': debateReview(head2, []) });
+  runJson(['code', 'review', '--run', runId, '--timeout', '5m'], round2.env);
+  assert.deepEqual(round2.order(), ['codex:primary-codex', 'claude:primary-claude']);
 });
 
-test('code + review failover: fallback completes with malformed JSON retains stage who & failovers in runLog and ingests both agents', () => {
-  const repo = makeRepo('repo-bad-output-after-failover');
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 3;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v3'], { cwd: repo }).status, 0);
-  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'] } });
-  const scenarioFile = path.join(SCRATCH, 'bad-json-after-failover.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    rules: {
-      'codex:primary-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 8:00 PM' } }],
-        finalMessage: '',
-      },
-      'claude:fallback-claude': {
-        status: 'completed',
-        finalMessage: 'not valid json at all',
-      },
-    },
-  }));
-  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'bo-sess', '--cwd', repo, '--adopt', '--base', baseSha, '--reason', 'local']);
-  const runId = JSON.parse(begin.stdout).runId;
-  const rev = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: scenarioFile });
-  assert.equal(rev.status, 0, rev.stderr + rev.stdout);
-  const doc = JSON.parse(rev.stdout);
+test('code: a fallback that answers with malformed JSON fails as itself, and both agents and the failover stay recorded', () => {
+  const change = candidate('repo-bad-output-after-failover');
+  configure({ fallbackLanes: { 'review-main': ['review-lite'] } });
+  const script = scenario({ 'codex:primary-codex': limited('8:00 PM'), 'claude:fallback-claude': { text: 'not valid json at all' } });
+  const runId = beginCode(change, 'bo-sess');
+  const doc = runJson(['code', 'review', '--run', runId, '--timeout', '5m'], script.env);
   assert.equal(doc.runStatus, 'review_failed', JSON.stringify(doc));
   assert.equal(doc.failureDetails.failureClass, 'bad_output');
   assert.equal(doc.retryAvailable, true);
   assert.equal(doc.failovers.length, 1);
-  const stored = common.loadRun(HOME, runId);
-  const attempt = stored.rounds[0].attempts[0];
-  assert.equal(attempt.agents.length, 2);
-  assert.equal(attempt.agents[0].supersededByFailover, true);
-  assert.equal(attempt.agents[0].lane, 'review-main');
-  assert.equal(attempt.agents[1].supersededByFailover, undefined);
-  assert.equal(attempt.agents[1].lane, 'review-lite');
-  const backendRun = JSON.parse(fs.readFileSync(path.join(attempt.backend.dir, 'run.json'), 'utf8'));
-  assert.equal(backendRun.stages.main.who.lane, 'review-lite');
-  assert.equal(backendRun.stages.main.failed, true);
-  assert.equal(backendRun.stages.main.failovers.length, 1);
+  const attempt = common.loadRun(HOME, runId).rounds[0].attempts[0];
+  assert.deepEqual(attempt.agents.map(a => [a.lane, a.supersededByFailover]), [['review-main', true], ['review-lite', undefined]]);
+  const { main } = JSON.parse(fs.readFileSync(path.join(attempt.backend.dir, 'run.json'), 'utf8')).stages;
+  assert.equal(main.who.lane, 'review-lite');
+  assert.equal(main.failed, true);
+  assert.equal(main.failovers.length, 1);
 });
 
-test('review: stage 3 (final) fails over cleanly while renderBody names stage-1 main + debate winners with zero failover disclosure', () => {
-  const repo = makeRepo('repo-stage3-failover');
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 4;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v4'], { cwd: repo }).status, 0);
-  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'] } });
-  const outDir = path.join(SCRATCH, 'review-stage3-out');
-  const counterFile = path.join(SCRATCH, 'review-stage3-counts.json');
-  const scenarioFile = path.join(SCRATCH, 'review-stage3-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    counterFile,
-    rules: {
-      'codex:primary-codex': [
-        { status: 'completed', finalMessage: oneMainFinding(head) },
-        { status: 'failed', events: [{ type: 'turn.failed', error: { message: 'You hit your usage limit; try again at 5:30 PM' } }], finalMessage: '' },
-      ],
-      'claude:primary-claude': { status: 'completed', finalMessage: debateDispute(head) },
-      'claude:fallback-claude': { status: 'completed', finalMessage: finalAgreed(head) },
-    },
-  }));
-  const res = runCli(['review', '--local', '--repo-dir', repo, '--base', baseSha, '--out-dir', outDir],
-    { FAKE_RELAY_SCENARIO: scenarioFile });
-  assert.equal(res.status, 0, res.stderr + res.stdout);
-  assert.match(res.stdout, /<!-- debate-review head=[0-9a-f]+ main=codex debate=claude /);
-  assert.match(res.stdout, /main `codex`, second `claude`/);
-  assert.doesNotMatch(res.stdout, /failover|review-lite|5:30 PM|rate limit/i);
-
-  const runLog = JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8'));
-  assert.equal(runLog.stages.main.who.lane, 'review-main');
-  assert.equal(runLog.stages.final.who.lane, 'review-lite');
-  assert.equal(runLog.failovers.length, 1);
-  assert.equal(runLog.failovers[0].stage, 'final');
-});
-
-test('dispatchWithFallback: same-head rerun clears <role>.failovers without colliding or deleting unrelated sibling dirs; non-rate-limit failures never fail over', async () => {
-  const repo = makeRepo('repo-dispatch-rerun');
-  const outDir = path.join(SCRATCH, 'custom-dispatch-out');
-  const unrelatedDir = path.join(outDir, 'main-failover-notes');
-  fs.mkdirSync(unrelatedDir, { recursive: true });
-  fs.writeFileSync(path.join(unrelatedDir, 'keep.txt'), 'keep me');
-
-  const chain = [
-    { implementer: 'codex', lane: 'review-main', dials: { model: 'primary-codex' } },
-    { implementer: 'claude', lane: 'review-lite', dials: { model: 'fallback-claude' } },
-  ];
-  const scenarioFile = path.join(SCRATCH, 'dispatch-rerun-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    rules: {
-      'codex:primary-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'HTTP 429 Too Many Requests; retry-after 30s' } }],
-        finalMessage: '',
-      },
-      'claude:fallback-claude': { status: 'completed', finalMessage: '{"ok":true}' },
-    },
-  }));
-  const prevScenario = process.env.FAKE_RELAY_SCENARIO;
-  process.env.FAKE_RELAY_SCENARIO = scenarioFile;
-  try {
-    const first = await dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
-    assert.equal(first.who.lane, 'review-lite');
-    assert.equal(first.failovers.length, 1);
-    assert.ok(fs.existsSync(path.join(outDir, 'main.failovers', 'attempt-1-review-main', 'result.json')));
-
-    // Rerun on same outDir must not collide and must preserve unrelated sibling directory.
-    const second = await dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: repo, outDir, timeout: '5m' });
-    assert.equal(second.who.lane, 'review-lite');
-    assert.equal(fs.readFileSync(path.join(unrelatedDir, 'keep.txt'), 'utf8'), 'keep me');
-
-    // Non-rate-limit failures (read_only_violation, timeout, sandbox_denied) must NEVER fail over.
-    const claudeChain = [
-      { implementer: 'claude', lane: 'review-debate', dials: { model: 'primary-claude' } },
-      { implementer: 'codex', lane: 'second-review-lite', dials: { model: 'fallback-codex' } },
-    ];
-    for (const [label, useChain, key, rule, timeout] of [
-      ['read_only_violation', claudeChain, 'claude:primary-claude', { status: 'completed', readOnlyViolation: true, finalMessage: '{}' }, '1m'],
-      ['timeout', chain, 'codex:primary-codex', { status: 'timeout', error: 'rate limit timeout' }, '1s'],
-      ['sandbox_denied', chain, 'codex:primary-codex', { status: 'failed', stderrTail: ['permission requested: external_directory (/x); auto-rejecting'] }, '1m'],
-    ]) {
-      const logFile = path.join(SCRATCH, `no-failover-${label}.jsonl`);
-      fs.writeFileSync(scenarioFile, JSON.stringify({
-        logFile,
-        rules: {
-          [key]: rule,
-          'claude:fallback-claude': { status: 'completed', finalMessage: '{"shouldNotRun":true}' },
-          'codex:fallback-codex': { status: 'completed', finalMessage: '{"shouldNotRun":true}' },
-        },
-      }));
-      await assert.rejects(() => dispatchMod.dispatchWithFallback({ role: 'main', chain: useChain, brief: 'b', cwd: repo, outDir, timeout }), Error, label);
-      const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-      assert.equal(calls.length, 1, `${label} must not invoke fallback`);
-    }
-  } finally {
-    if (prevScenario === undefined) delete process.env.FAKE_RELAY_SCENARIO; else process.env.FAKE_RELAY_SCENARIO = prevScenario;
-  }
-});
-
-test('code: all fallbacks exhausted on rate_limited spends retry immediately and preserves all reset hints', () => {
-  const repo = makeRepo('repo-code-exhausted');
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 5;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v5'], { cwd: repo }).status, 0);
-  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'] } });
-  const scenarioFile = path.join(SCRATCH, 'code-exhausted.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    rules: {
-      'codex:primary-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 1:00 PM' } }],
-        finalMessage: '',
-      },
-      'claude:fallback-claude': {
-        status: 'failed',
-        error: 'claude returned an error result (success)',
-        finalMessage: "You've hit your 5-hour limit · resets 2:30pm (UTC)",
-      },
-    },
-  }));
-  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'ex-sess', '--cwd', repo, '--adopt', '--base', baseSha, '--reason', 'local']);
-  const runId = JSON.parse(begin.stdout).runId;
-  const rev = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: scenarioFile });
-  assert.equal(rev.status, 0, rev.stderr + rev.stdout);
-  const doc = JSON.parse(rev.stdout);
+test('code: when every fallback is rate limited, the retry is spent at once and every reset hint is kept', () => {
+  const change = candidate('repo-code-exhausted');
+  configure({ fallbackLanes: { 'review-main': ['review-lite'] } });
+  const script = scenario({ 'codex:primary-codex': limited('1:00 PM'), 'claude:fallback-claude': { failed: true, text: "You've hit your 5-hour limit · resets 2:30pm (UTC)" } });
+  const doc = runJson(['code', 'review', '--run', beginCode(change, 'ex-sess'), '--timeout', '5m'], script.env);
   assert.equal(doc.runStatus, 'stopped', JSON.stringify(doc));
   assert.equal(doc.retryAvailable, false);
   assert.equal(doc.needsUserDecision, true);
-  const allWarnings = doc.warnings.join('\n');
-  assert.match(allWarnings, /1:00 PM/);
-  assert.match(allWarnings, /2:30pm/);
+  assert.match(doc.warnings.join('\n'), /1:00 PM.*2:30pm/s);
 });
+
+/** Run `review --local` and return its output and run.json. The published text must not mention the failover. */
+function reviewLocal({ repo, base }, script, ...args) {
+  const outDir = at(`out-${path.basename(repo)}`);
+  const r = runCli(['review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', outDir, ...args], script.env);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.doesNotMatch(r.stdout, /failover|review-lite|\d:\d\d PM|rate limit/i);
+  return { outDir, stdout: r.stdout, runLog: JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8')) };
+}
+
+test('review: when only the final stage fails over, the published text still names the reviewers of the first two stages', () => {
+  const change = candidate('repo-limited-final');
+  configure({ fallbackLanes: { 'review-main': ['review-lite'] } });
+  const { stdout, runLog } = reviewLocal(change, scenario({
+    'codex:primary-codex': [mainReview(change.head), limited('5:30 PM')],
+    'claude:primary-claude': debateReview(change.head),
+    'claude:fallback-claude': finalReview(change.head),
+  }));
+  assert.match(stdout, /<!-- debate-review head=[0-9a-f]+ main=codex debate=claude /);
+  assert.match(stdout, /main `codex`, second `claude`/);
+  assert.equal(runLog.stages.main.who.lane, 'review-main');
+  assert.equal(runLog.stages.final.who.lane, 'review-lite');
+  assert.deepEqual(runLog.failovers.map(f => f.stage), ['final']);
+});
+
+test('review: a CLI named with --main fails over by its CLI, and is recorded without a lane', () => {
+  const change = candidate('repo-direct-main');
+  configure({ fallbackByCli: { codex: ['review-lite'] } });
+  const script = scenario({ 'codex:default': limited('3:15 PM'), 'claude:fallback-claude': [mainReview(change.head), finalReview(change.head)], 'claude:default': debateReview(change.head) });
+  const { outDir, runLog } = reviewLocal(change, script, '--main', 'codex', '--debate', 'claude');
+  assert.deepEqual(script.order(), ['codex:default', 'claude:fallback-claude', 'claude:default', 'claude:fallback-claude']);
+  assert.ok(fs.existsSync(path.join(outDir, 'main.failovers', 'attempt-1-codex', 'result.json')));
+  assert.deepEqual(runLog.failovers.map(f => [f.fromLane, f.fromImplementer, f.toLane]), [[null, 'codex', 'review-lite']]);
+});
+
+/** Run `body` with the fake CLIs of this process following `script`. */
+async function playing(script, body) {
+  Object.assign(process.env, script.env);
+  try { return await body(); } finally { delete process.env.FAKE_RELAY_SCENARIO; }
+}
+const CODEX_FIRST = [{ implementer: 'codex', lane: 'review-main', dials: { model: 'primary-codex' } }, { implementer: 'claude', lane: 'review-lite', dials: { model: 'fallback-claude' } }];
+const CLAUDE_FIRST = [{ implementer: 'claude', lane: 'review-debate', dials: { model: 'primary-claude' } }, { implementer: 'codex', lane: 'second-review-lite', dials: { model: 'fallback-codex' } }];
+
+test('dispatchWithFallback: a rerun in the same directory replaces <role>.failovers and keeps unrelated siblings', async () => {
+  const outDir = at('dispatch-rerun-out'), note = path.join(outDir, 'main-failover-notes', 'keep.txt');
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  fs.writeFileSync(note, 'keep me');
+  const cwd = makeRepo(at('repo-dispatch-rerun'));
+  await playing(scenario({ 'codex:primary-codex': limited('1:00 PM'), 'claude:fallback-claude': [{ text: '{}' }, { text: '{}' }] }), async () => {
+    for (const run of ['first', 'second']) {
+      const done = await dispatchMod.dispatchWithFallback({ role: 'main', chain: CODEX_FIRST, brief: 'b', cwd, outDir, timeout: '5m' });
+      assert.equal(done.who.lane, 'review-lite', run);
+      assert.equal(done.failovers.length, 1, run);
+      assert.deepEqual(fs.readdirSync(path.join(outDir, 'main.failovers')), ['attempt-1-review-main'], run);
+      assert.ok(fs.existsSync(path.join(outDir, 'main.failovers', 'attempt-1-review-main', 'result.json')), run);
+      assert.equal(fs.readFileSync(note, 'utf8'), 'keep me', run);
+    }
+  });
+});
+
+for (const [failureClass, chain, rule, timeout] of [
+  ['read_only_violation', CLAUDE_FIRST, { edits: true, text: '{}' }, '1m'],
+  // Long enough for the fake CLI to start on a busy machine: a version probe that is cut off never reaches the reviewer.
+  ['timeout', CODEX_FIRST, { hangs: true, stderr: ['HTTP 429 Too Many Requests'] }, '5s'],
+  ['sandbox_denied', CODEX_FIRST, { failed: true, stderr: ['permission requested: external_directory (/x); auto-rejecting'] }, '1m'],
+]) {
+  test(`dispatchWithFallback: a reviewer that ends with ${failureClass} never fails over`, async () => {
+    const [first] = chain, who = `${first.implementer}:${first.dials.model}`;
+    const script = scenario({ [who]: rule });
+    await playing(script, () => assert.rejects(
+      dispatchMod.dispatchWithFallback({ role: 'main', chain, brief: 'b', cwd: makeRepo(at(`repo-${failureClass}`)), outDir: at(`out-${failureClass}`), timeout }),
+      error => error.failureDetails.failureClass === failureClass,
+    ));
+    assert.deepEqual(script.order(), [who]);
+  });
+}
 
 // ---------- 4. plan.mjs ----------
 
-test('plan parallel failover: primary fails over independently without rerunning secondary, rebuilds brief tooling, preserves attribution & plan-file hygiene', () => {
-  const repo = makeRepo('repo-plan-failover');
-  writeSettings({ fallbackLanes: { 'plan-main': ['plan-alt-claude'] } });
-  const logFile = path.join(SCRATCH, 'plan-failover-calls.jsonl');
-  const scenarioFile = path.join(SCRATCH, 'plan-failover-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    logFile,
-    rules: {
-      'codex:plan-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'You hit your usage limit; try again at 6:18 PM.' } }],
-        finalMessage: '',
-      },
-      'claude:plan-claude': {
-        status: 'completed',
-        sessionId: 'sec-winner-sess',
-        servedModel: 'plan-claude-served',
-        finalMessage: validPlanReview('Secondary approves.', 9),
-      },
-      'claude:alt-claude': {
-        status: 'completed',
-        sessionId: 'pri-fallback-winner-sess',
-        servedModel: 'alt-claude-served',
-        finalMessage: validPlanReview('Fallback primary approves.', 8),
-      },
-    },
-  }));
+function reviewPlan(repo, name, script, ...args) {
+  const file = at(`${name}.md`);
+  fs.writeFileSync(file, `# ${name}\n\nExport the archived rows.\n`);
+  return { file, doc: runJson(['plan', 'review', '--new', '--seat', 'claude', '--session', name, '--cwd', repo, '--plan', file, ...args], script.env) };
+}
 
-  const planFile = path.join(SCRATCH, 'feature-plan.md');
-  fs.writeFileSync(planFile, '# Feature Plan\n\nImplement clean failover.\n');
-  const res = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'pf-sess', '--cwd', repo, '--plan', planFile], { FAKE_RELAY_SCENARIO: scenarioFile });
-  assert.equal(res.status, 0, res.stderr + res.stdout);
-  const doc = JSON.parse(res.stdout);
+test('plan: the primary fails over alone, with a brief for its new tools, and the finished plan does not mention it', () => {
+  configure({ fallbackByCli: { codex: ['plan-alt-claude'] } });
+  const script = scenario({ 'codex:plan-codex': limited('6:18 PM'), 'claude:plan-claude': planReview('Secondary approves.'), 'claude:alt-claude': planReview('Fallback primary approves.') });
+  const { file, doc } = reviewPlan(makeRepo(at('repo-limited-primary')), 'limited-primary', script);
   assert.equal(doc.runStatus, 'awaiting_verdict', JSON.stringify(doc));
   assert.equal(doc.reviewerCount, 2);
   assert.equal(doc.reviewer.lane, 'plan-alt-claude');
   assert.deepEqual(doc.reviewers.map(r => r.lane), ['plan-alt-claude', 'plan-debate']);
-  assert.equal(doc.failovers.length, 1);
-  assert.equal(doc.failovers[0].role, 'primary');
-  assert.equal(doc.failovers[0].fromLane, 'plan-main');
-  assert.equal(doc.failovers[0].toLane, 'plan-alt-claude');
-  assert.equal(doc.reviewerFailures.length, 1);
-  assert.equal(doc.reviewerFailures[0].supersededByFailover, true);
+  assert.deepEqual(doc.failovers.map(f => [f.role, f.fromLane, f.toLane]), [['primary', 'plan-main', 'plan-alt-claude']]);
+  assert.deepEqual(doc.reviewerFailures.map(f => [f.supersededByFailover, f.failureClass]), [[true, 'rate_limited']]);
 
-  // Secondary ran exactly once; fallback brief used Claude tooling instead of Codex tooling.
-  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.equal(calls.filter(c => c.model === 'plan-claude').length, 1);
-  const fallbackCall = calls.find(c => c.model === 'alt-claude');
-  assert.ok(fallbackCall);
-  assert.match(fs.readFileSync(fallbackCall.briefPath, 'utf8'), /Read, Glob, Grep, plus WebSearch and WebFetch when offered \(plan mode, no shell\)/);
-  for (const call of calls.filter(c => c.impl === 'claude')) assert.ok(call.argv.includes('Read,Glob,Grep,WebSearch,WebFetch'), 'plan reviewers may open pages');
+  const calls = script.calls();
+  assert.deepEqual(calls.map(c => c.who).sort(), ['claude:alt-claude', 'claude:plan-claude', 'codex:plan-codex'], 'the secondary runs once');
+  const fallback = calls.find(c => c.who === 'claude:alt-claude');
+  assert.match(fs.readFileSync(path.join(fallback.outDir, 'brief.txt'), 'utf8'), /Read, Glob, Grep, plus WebSearch and WebFetch when offered \(plan mode, no shell\)/);
+  for (const { who, argv } of calls.filter(c => c.who.startsWith('claude:'))) assert.ok(argv.includes('Read,Glob,Grep,WebSearch,WebFetch'), `${who}: plan reviewers may open pages`);
+  assert.equal(common.loadRun(HOME, doc.runId).rounds[0].attempts[0].reviewerSessionId, 'claude-alt-claude');
 
-  const stored = common.loadRun(HOME, doc.runId);
-  assert.equal(stored.rounds[0].attempts[0].reviewerSessionId, 'pri-fallback-winner-sess');
-
-  // Verdict + finish: finished plan handoff must NOT disclose failover, lane names, models, or reset hints.
-  const verdictFile = path.join(SCRATCH, 'pf-verdict.json');
-  fs.writeFileSync(verdictFile, JSON.stringify({
-    review_rating: 9, no_further_review: false, verdicts: [], contest_rulings: [], assumptions: [], missed: [],
-  }));
-  assert.equal(runCli(['plan', 'verdict', '--run', doc.runId, '--round', '1', '--plan', planFile, '--verdicts', verdictFile]).status, 0);
-  const fin = runCli(['plan', 'finish', '--run', doc.runId, '--plan', planFile]);
-  assert.equal(fin.status, 0, fin.stderr + fin.stdout);
-  const finDoc = JSON.parse(fin.stdout);
-  assert.doesNotMatch(finDoc.reviewSection, /plan-alt-claude|plan-main|alt-claude|6:18 PM|failover|fell back/i);
-  const finishedPlanText = fs.readFileSync(planFile, 'utf8');
-  assert.doesNotMatch(finishedPlanText, /plan-alt-claude|plan-main|alt-claude|6:18 PM|fell back/i);
+  const verdicts = at('limited-primary-verdict.json');
+  fs.writeFileSync(verdicts, JSON.stringify({ review_rating: 9, no_further_review: false, verdicts: [], contest_rulings: [], assumptions: [], missed: [] }));
+  runJson(['plan', 'verdict', '--run', doc.runId, '--round', '1', '--plan', file, '--verdicts', verdicts]);
+  const { reviewSection } = runJson(['plan', 'finish', '--run', doc.runId, '--plan', file]);
+  for (const text of [reviewSection, fs.readFileSync(file, 'utf8')]) assert.doesNotMatch(text, /plan-alt-claude|plan-main|alt-claude|6:18 PM|failover|fell back/i);
 });
 
-test('plan in-worktree DEBATE_HOME detached _worker keeps checkout untouched and worker.log byte-identical during parallel failover', () => {
-  const repo = makeRepo('repo-in-worktree-plan');
-  const inWorktreeHome = path.join(repo, '.debate-state');
-  common.ensureHome(inWorktreeHome);
-  writeSettings({ fallbackLanes: { 'plan-main': ['plan-alt-claude'] } }, inWorktreeHome);
-
-  const checkOut = path.join(SCRATCH, 'in-worktree-check.json');
-  const scenarioFile = path.join(SCRATCH, 'in-worktree-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    rules: {
-      'codex:plan-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 3:00 PM' } }],
-        finalMessage: '',
-      },
-      'claude:alt-claude': {
-        status: 'completed',
-        finalMessage: validPlanReview('Fallback ok.', 9),
-      },
-      'claude:plan-claude': {
-        status: 'completed',
-        delayMs: 250,
-        checkWorktreeDir: '.debate-state',
-        checkWorktreeOut: checkOut,
-        finalMessage: validPlanReview('Slow sibling ok.', 9),
-      },
-    },
-  }));
-
-  const planFile = path.join(SCRATCH, 'wt-plan.md');
-  fs.writeFileSync(planFile, '# In-Worktree Plan\n\nZero writes during Promise.all.\n');
-  const env = { DEBATE_HOME: inWorktreeHome, FAKE_RELAY_SCENARIO: scenarioFile };
-  const start = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'wt-sess', '--cwd', repo, '--plan', planFile, '--detach'], env);
-  assert.equal(start.status, 0, start.stderr + start.stdout);
-  const runId = JSON.parse(start.stdout).runId;
-
-  const wait = runCli(['plan', 'wait', '--run', runId, '--max-wait', '30s'], env);
-  assert.equal(wait.status, 0, wait.stderr + wait.stdout);
-  const waited = JSON.parse(wait.stdout);
+test('plan: with its state inside the checkout, a detached worker writes nothing there while a reviewer still runs', () => {
+  const repo = makeRepo(at('repo-in-worktree-plan')), home = path.join(repo, '.debate-state'), out = at('in-worktree-check.json');
+  common.ensureHome(home);
+  configure({ fallbackLanes: { 'plan-main': ['plan-alt-claude'] } });
+  const script = scenario({
+    'codex:plan-codex': limited('3:00 PM'),
+    'claude:alt-claude': planReview('Fallback ok.'),
+    'claude:plan-claude': { ...planReview('Slow sibling ok.'), after: 'claude:alt-claude', observe: { dir: home, out } },
+  });
+  script.env.DEBATE_HOME = home;
+  const { doc: { runId } } = reviewPlan(repo, 'in-worktree', script, '--detach');
+  const waited = runJson(['plan', 'wait', '--run', runId, '--max-wait', '2m'], script.env);
   assert.equal(waited.runStatus, 'awaiting_verdict', JSON.stringify(waited));
   assert.equal(waited.failovers.length, 1);
-  const compact = JSON.parse(runCli(['plan', 'wait', '--run', runId, '--compact'], env).stdout);
+  const compact = runJson(['plan', 'wait', '--run', runId, '--compact'], script.env);
   assert.deepEqual(compact.failovers, waited.failovers);
   assert.deepEqual(compact.reviewerFailures, waited.reviewerFailures);
   assert.deepEqual(compact.reviews.map(r => r.reviewer), waited.reviews.map(r => r.reviewer));
 
-  // During Promise.all (observed by the slow sibling after primary already failed over), no fallback files existed in-worktree and worker.log had 0 bytes.
-  const midFlight = JSON.parse(fs.readFileSync(checkOut, 'utf8'));
-  const attemptRel = `runs/${runId}/round-1/attempt-1`;
-  assert.equal(midFlight[`${attemptRel}/worker.log`], 0, 'worker.log must stay 0 bytes while Promise.all is in flight');
-  assert.equal(Object.keys(midFlight).some(k => k.includes('fallback')), false, 'no fallback brief or relay artifacts may be written inside the checkout during Promise.all');
+  // What the slow sibling saw after the fallback had finished.
+  const midFlight = JSON.parse(fs.readFileSync(out, 'utf8'));
+  assert.deepEqual(midFlight.logBytes, [0], 'worker.log stays empty');
+  assert.deepEqual(midFlight.files.filter(name => name.includes('fallback')), [], 'no fallback brief or relay artifacts yet');
 
-  const workerLogPath = path.join(inWorktreeHome, 'runs', runId, 'round-1', 'attempt-1', 'worker.log');
-  assert.equal(fs.readFileSync(workerLogPath, 'utf8'), '', 'worker.log must remain byte-identical after completion');
-  assert.ok(fs.existsSync(path.join(inWorktreeHome, 'runs', runId, 'round-1', 'attempt-1', 'brief-fallback-1.md')));
-  assert.ok(fs.existsSync(path.join(inWorktreeHome, 'runs', runId, 'round-1', 'attempt-1', 'relay-fallback-1', 'result.json')));
-
-  // Archive failure on a superseded or winning candidate invalidates the attempt cleanly.
-  const runArchiveFail = common.createRun(HOME, {
-    schema: common.RUN_SCHEMA, runId: randomUUID(), kind: 'plan', seat: 'claude', sessionId: 'af-sess',
-    cwd: repo, status: 'new', createdAt: common.nowIso(), finishedAt: null, outcome: null, stopReason: null,
-    retryUsed: false, timeout: '20m', preflight: null,
-    plan: { sourcePath: null, origin: 'stdin', receipt: null, firstFinishedAt: null }, rounds: [], warnings: [],
-  });
-  plan.startRound(HOME, runArchiveFail.runId, '# Archive Failure Plan\n\nBody.\n');
-  const r1 = { implementer: 'codex', lane: 'plan-main', model: 'plan-codex', role: 'primary' };
-  const r1Alt = { implementer: 'claude', lane: 'plan-alt-claude', model: 'alt-claude', role: 'primary' };
-  const r2 = { implementer: 'claude', lane: 'plan-debate', model: 'plan-claude', role: 'secondary-1' };
-  plan.startAttempt(HOME, runArchiveFail.runId, [r1, r2]);
-  const afBase = path.join(common.runDir(HOME, runArchiveFail.runId), 'round-1', 'attempt-1');
-  const afSup = path.join(afBase, 'relay');
-  const afWin = path.join(afBase, 'relay-fallback-1');
-  const afSec = path.join(afBase, 'relay-secondary-1');
-  fs.mkdirSync(afSup, { recursive: true });
-  fs.mkdirSync(afWin, { recursive: true });
-  fs.mkdirSync(afSec, { recursive: true });
-  fs.writeFileSync(path.join(afSup, 'result.json'), JSON.stringify({ status: 'failed', error: 'rate limit' }));
-  fs.writeFileSync(path.join(afWin, 'result.json'), JSON.stringify({ status: 'completed', readOnlyViolation: false, finalMessage: validPlanReview('win', 9) }));
-  fs.writeFileSync(path.join(afSec, 'result.json'), JSON.stringify({ status: 'completed', readOnlyViolation: false, finalMessage: validPlanReview('sec', 9) }));
-  const afIngested = plan.ingestPlanReview(HOME, runArchiveFail.runId, 1, 1, [
-    { role: 'primary', reviewer: r1, relayDir: afSup, supersededByFailover: true, archiveError: 'artifacts retained at /tmp/staged: EEXIST', exitCode: 1 },
-    { role: 'primary', reviewer: r1Alt, relayDir: afWin, exitCode: 0 },
-    { role: 'secondary-1', reviewer: r2, relayDir: afSec, exitCode: 0 },
-  ]);
-  assert.equal(afIngested.status, 'review_failed');
-  assert.equal(afIngested.rounds[0].attempts[0].failure, 'internal');
-  assert.equal(afIngested.rounds[0].review, null);
+  const attemptDir = path.join(home, 'runs', runId, 'round-1', 'attempt-1');
+  assert.equal(fs.readFileSync(path.join(attemptDir, 'worker.log'), 'utf8'), '');
+  for (const name of ['brief-fallback-1.md', 'relay-fallback-1/result.json']) assert.ok(fs.existsSync(path.join(attemptDir, name)), name);
 });
 
-test('plan: fallback timeout stops failover and preserves retry; superseded tamper & mixed read_only_violation take precedence over rate_limited', () => {
-  const repo = makeRepo('repo-plan-edge-cases');
-  writeSettings({ fallbackLanes: { 'plan-main': ['plan-alt-claude', 'plan-alt-codex'] } });
-
-  // (a) primary rate-limited -> fallback #1 times out -> stops failover (does not try fallback #2), preserves 1 automatic retry.
-  const logFile = path.join(SCRATCH, 'plan-timeout-calls.jsonl');
-  const scenarioFile = path.join(SCRATCH, 'plan-timeout-scenario.json');
-  fs.writeFileSync(scenarioFile, JSON.stringify({
-    logFile,
-    rules: {
-      'codex:plan-codex': { status: 'failed', events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 10:00 PM' } }], finalMessage: '' },
-      'claude:alt-claude': { status: 'timeout', error: 'relay timed out' },
-      'codex:alt-codex': { status: 'completed', finalMessage: validPlanReview('Should not run', 9) },
-      'claude:plan-claude': { status: 'completed', finalMessage: validPlanReview('Secondary ok', 9) },
-    },
-  }));
-  const planFile = path.join(SCRATCH, 'timeout-plan.md');
-  fs.writeFileSync(planFile, '# Timeout Plan\n\nBody.\n');
-  const res = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'to-sess', '--cwd', repo, '--plan', planFile, '--timeout', '1s'], { FAKE_RELAY_SCENARIO: scenarioFile });
-  assert.equal(res.status, 0, res.stderr + res.stdout);
-  const doc = JSON.parse(res.stdout);
+test('plan: a fallback that times out ends the chain and keeps the automatic retry', () => {
+  configure({ fallbackLanes: { 'plan-main': ['plan-alt-claude', 'plan-alt-codex'] } });
+  const script = scenario({ 'codex:plan-codex': limited('10:00 PM'), 'claude:alt-claude': { hangs: true }, 'codex:alt-codex': planReview('Should not run'), 'claude:plan-claude': planReview('Secondary ok') });
+  // The limit also applies to the reviewers that do answer, so it has to be long enough for them on a busy machine.
+  const { doc } = reviewPlan(makeRepo(at('repo-plan-timeout')), 'plan-timeout', script, '--timeout', '5s');
   assert.equal(doc.runStatus, 'review_failed', JSON.stringify(doc));
   assert.equal(doc.retryAvailable, true);
-  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.equal(calls.some(c => c.model === 'alt-codex'), false, 'must not try second fallback after timeout');
+  assert.deepEqual(script.order().sort(), ['claude:alt-claude', 'claude:plan-claude', 'codex:plan-codex'], 'the second fallback is not tried');
+});
 
-  // (b) Post-exit tampering of a superseded candidate's result.json rejects the entire attempt as read_only_violation even after fallback succeeded.
-  const runTamper = common.createRun(HOME, {
-    schema: common.RUN_SCHEMA, runId: randomUUID(), kind: 'plan', seat: 'claude', sessionId: 't-sess',
-    cwd: repo, status: 'new', createdAt: common.nowIso(), finishedAt: null, outcome: null, stopReason: null,
-    retryUsed: false, timeout: '20m', preflight: null,
-    plan: { sourcePath: null, origin: 'stdin', receipt: null, firstFinishedAt: null }, rounds: [], warnings: [],
-  });
-  plan.startRound(HOME, runTamper.runId, '# Plan\n\nBody.\n');
-  const r1 = { implementer: 'codex', lane: 'plan-main', model: 'plan-codex', role: 'primary' };
-  const r1Alt = { implementer: 'claude', lane: 'plan-alt-claude', model: 'alt-claude', role: 'primary' };
-  const r2 = { implementer: 'claude', lane: 'plan-debate', model: 'plan-claude', role: 'secondary-1' };
-  plan.startAttempt(HOME, runTamper.runId, [r1, r2]);
-  const baseDir = path.join(common.runDir(HOME, runTamper.runId), 'round-1', 'attempt-1');
-  const supDir = path.join(baseDir, 'relay');
-  const winDir = path.join(baseDir, 'relay-fallback-1');
-  const secDir = path.join(baseDir, 'relay-secondary-1');
-  fs.mkdirSync(supDir, { recursive: true });
-  fs.mkdirSync(winDir, { recursive: true });
-  fs.mkdirSync(secDir, { recursive: true });
-  const originalSup = JSON.stringify({ status: 'failed', error: 'rate limit' });
-  fs.writeFileSync(path.join(supDir, 'result.json'), JSON.stringify({ status: 'failed', error: 'tampered after exit' }));
-  fs.writeFileSync(path.join(winDir, 'result.json'), JSON.stringify({ status: 'completed', readOnlyViolation: false, finalMessage: validPlanReview('win', 9) }));
-  fs.writeFileSync(path.join(secDir, 'result.json'), JSON.stringify({ status: 'completed', readOnlyViolation: false, finalMessage: validPlanReview('sec', 9) }));
-  const tamperIngested = plan.ingestPlanReview(HOME, runTamper.runId, 1, 1, [
-    { role: 'primary', reviewer: r1, relayDir: supDir, supersededByFailover: true, resultAtExit: originalSup, exitCode: 1 },
-    { role: 'primary', reviewer: r1Alt, relayDir: winDir, exitCode: 0 },
-    { role: 'secondary-1', reviewer: r2, relayDir: secDir, exitCode: 0 },
-  ]);
-  assert.equal(tamperIngested.rounds[0].attempts[0].failure, 'read_only_violation');
-  assert.equal(tamperIngested.rounds[0].attempts[0].failureDetails.failureClass, 'read_only_violation');
+test('plan: a changed report, a lost archive or a read-only violation decides the attempt, whatever the other candidates did', () => {
+  const lane = name => ({ implementer: LANES[name].cli, lane: name, model: LANES[name].model });
+  const primary = { ...lane('plan-main'), role: 'primary' }, secondary = { ...lane('plan-debate'), role: 'secondary-1' };
+  const review = { status: 'completed', readOnlyViolation: false, finalMessage: planReview('ok').text };
+  const lost = { dir: 'relay', role: 'primary', reviewer: primary, supersededByFailover: true, result: { status: 'failed', error: 'rate limit' } };
+  const winners = [{ dir: 'relay-fallback-1', role: 'primary', reviewer: { ...lane('plan-alt-claude'), role: 'primary' }, result: review }, { dir: 'relay-secondary-1', role: 'secondary-1', reviewer: secondary, result: review }];
+  const ingest = (candidates) => {
+    const { runId } = common.createRun(HOME, plan.newPlanRun({ seat: 'claude', sessionId: 'ingest-sess', cwd: SCRATCH, sourcePath: null, origin: 'stdin', timeout: '20m' }));
+    plan.startRound(HOME, runId, '# Plan\n\nBody.\n');
+    plan.startAttempt(HOME, runId, [primary, secondary]);
+    return plan.ingestPlanReview(HOME, runId, 1, 1, candidates.map(({ dir, result, ...entry }) => {
+      const relayDir = path.join(common.runDir(HOME, runId), 'round-1', 'attempt-1', dir);
+      fs.mkdirSync(relayDir, { recursive: true });
+      fs.writeFileSync(path.join(relayDir, 'result.json'), JSON.stringify(result));
+      return { ...entry, relayDir, exitCode: result.status === 'completed' ? 0 : 1 };
+    }));
+  };
+  const archive = ingest([{ ...lost, archiveError: 'artifacts retained at /tmp/staged: EEXIST' }, ...winners]);
+  assert.equal(archive.status, 'review_failed');
+  assert.equal(archive.rounds[0].attempts[0].failure, 'internal');
+  assert.equal(archive.rounds[0].review, null);
 
-  // (c) Mixed failure precedence: primary exhausts rate_limited while secondary reports read_only_violation -> failure is read_only_violation (never masked as rate_limited).
-  const runMixed = common.createRun(HOME, {
-    schema: common.RUN_SCHEMA, runId: randomUUID(), kind: 'plan', seat: 'claude', sessionId: 'm-sess',
-    cwd: repo, status: 'new', createdAt: common.nowIso(), finishedAt: null, outcome: null, stopReason: null,
-    retryUsed: false, timeout: '20m', preflight: null,
-    plan: { sourcePath: null, origin: 'stdin', receipt: null, firstFinishedAt: null }, rounds: [], warnings: [],
-  });
-  plan.startRound(HOME, runMixed.runId, '# Plan\n\nBody.\n');
-  plan.startAttempt(HOME, runMixed.runId, [r1, r2]);
-  const mBase = path.join(common.runDir(HOME, runMixed.runId), 'round-1', 'attempt-1');
-  const mPri = path.join(mBase, 'relay');
-  const mSec = path.join(mBase, 'relay-secondary-1');
-  fs.mkdirSync(mPri, { recursive: true });
-  fs.mkdirSync(mSec, { recursive: true });
-  fs.writeFileSync(path.join(mPri, 'result.json'), JSON.stringify({ status: 'failed', error: 'claude returned an error result (success)', finalMessage: 'You hit your limit · resets 5pm' }));
-  fs.writeFileSync(path.join(mSec, 'result.json'), JSON.stringify({ status: 'completed', readOnlyViolation: true, finalMessage: '{}' }));
-  const mixedIngested = plan.ingestPlanReview(HOME, runMixed.runId, 1, 1, [
-    { role: 'primary', reviewer: r1, relayDir: mPri, exitCode: 1 },
-    { role: 'secondary-1', reviewer: r2, relayDir: mSec, exitCode: 0 },
+  const changed = ingest([{ ...lost, resultAtExit: JSON.stringify({ status: 'failed', error: 'before the change' }) }, ...winners]);
+  const mixed = ingest([
+    { dir: 'relay', role: 'primary', reviewer: primary, result: { status: 'failed', error: 'claude returned an error result (success)', finalMessage: 'You hit your limit · resets 5pm' } },
+    { dir: 'relay-secondary-1', role: 'secondary-1', reviewer: secondary, result: { status: 'completed', readOnlyViolation: true, finalMessage: '{}' } },
   ]);
-  assert.equal(mixedIngested.rounds[0].attempts[0].failure, 'read_only_violation');
-  assert.equal(mixedIngested.rounds[0].attempts[0].failureDetails.failureClass, 'read_only_violation');
-  assert.equal(mixedIngested.retryUsed, true);
-  assert.throws(
-    () => recovery.validateResume(mixedIngested, { seat: 'claude', session: 'm-sess', reason: 'user authorized: try again' }, HOME),
-    /remediate/,
-  );
+  for (const [label, run] of Object.entries({ changed, mixed })) {
+    const [attempt] = run.rounds[0].attempts;
+    assert.equal(attempt.failure, 'read_only_violation', label);
+    assert.equal(attempt.failureDetails.failureClass, 'read_only_violation', label);
+  }
+  assert.equal(mixed.retryUsed, true);
+  assert.throws(() => recovery.validateResume(mixed, { seat: 'claude', session: 'ingest-sess', reason: 'user authorized: try again' }, HOME), /remediate/);
 });
 
 // ---------- 5. setup.mjs ----------
 
-test('setup doctor reports healthy fallbacks, fails broken fallbacks, and warns on unreachable isolated OpenCode fallback models', async () => {
-  const repo = makeRepo('repo-setup-doctor');
-
-  // Healthy fallbacks -> exit 0.
-  writeSettings({ fallbackLanes: { 'review-main': ['review-lite'], 'plan-main': ['plan-alt-claude'] } });
-  const ok = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
-  assert.match(ok.stdout, /✓ fallback review-main -> review-lite:/);
-  assert.match(ok.stdout, /✓ fallback plan-main -> plan-alt-claude:/);
-
-  // Missing fallback lane -> doctor fails (exit 1), while reviewerReadiness().ok stays true for required checks so the installer never throws an empty error.
-  writeSettings({ fallbackLanes: { 'review-main': ['missing-lane'] } });
-  const ready = await setup.reviewerReadiness(repo, { seats: ['claude'] });
-  assert.equal(ready.ok, true);
-  assert.equal(ready.fallbackOk, false);
-  const missing = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(missing.status, 1, missing.stdout);
-  assert.match(missing.stdout, /✗ fallback review-main -> missing-lane:.*not configured/);
-  assert.match(missing.stdout, /repair fallbacks:/);
-
-  // Unreachable OpenCode isolated fallback model -> warn (not fail!) so doctor still exits 0.
-  writeSettings({ fallbackLanes: { 'review-main': ['opencode-unreachable'] } });
-  const ocWarn = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(ocWarn.status, 0, ocWarn.stderr + ocWarn.stdout);
-  assert.match(ocWarn.stdout, /✓ fallback review-main -> opencode-unreachable:/);
-  assert.match(ocWarn.stdout, /! isolated provider\/missing-model: not available to an isolated reviewer/);
-});
-
-// ---------- 6. CLI-level fallbacks (fallbackByCli) ----------
-
-test('config validation: fallbackByCli validates CLI keys, max-5 cap, lane names, and rejects prototype keys', () => {
-  writeSettings({ fallbackByCli: { codex: ['review-lite', 'plan-alt-claude'], claude: [] } });
-  const loaded = common.readSettings(HOME);
-  assert.deepEqual(loaded.fallbackByCli, { codex: ['review-lite', 'plan-alt-claude'], claude: [] });
-
-  writeSettings({ fallbackByCli: { codex: ['a', 'b', 'c', 'd', 'e', 'f'] } });
-  assert.throws(() => common.readSettings(HOME), /at most 5/);
-
-  for (const badKey of ['claud', 'Claude', 'claude-code', 'openai', 'cursor', 'constructor', 'toString', 'valueOf']) {
-    writeSettings({ fallbackByCli: { [badKey]: ['review-lite'] } });
-    assert.throws(() => common.readSettings(HOME), /invalid CLI/, badKey);
+test('setup doctor fails on a broken fallback, and only warns about one that shares the CLI or that OpenCode cannot reach', async () => {
+  const repo = makeRepo(at('repo-doctor'));
+  // `fallbackOk` is separate from `ok`, so that the installer does not refuse mandatory reviewers that work.
+  for (const [extra, status, fallbackOk, ...lines] of [
+    [{ fallbackLanes: { 'review-main': ['review-lite'], 'plan-main': ['plan-alt-claude'] }, fallbackByCli: { codex: ['review-lite'], claude: ['plan-main-opencode'] } }, 0, true,
+      /✓ fallback review-main -> review-lite:/, /✓ fallback plan-main -> plan-alt-claude:/, /✓ fallback cli codex -> review-lite:/, /✓ fallback cli claude -> plan-main-opencode:/],
+    [{ fallbackLanes: { 'review-main': ['missing-lane'] } }, 1, false, /✗ fallback review-main -> missing-lane:.*not configured/, /repair fallbacks:/],
+    [{ fallbackByCli: { codex: ['missing-lane'] } }, 1, false, /✗ fallback cli codex -> missing-lane:.*not configured/, /repair fallbacks:/],
+    [{ fallbackLanes: { 'review-main': ['opencode-unreachable'] } }, 0, true, /✓ fallback review-main -> opencode-unreachable:/, /! isolated provider\/missing-model: not available to an isolated reviewer/],
+    [{ fallbackByCli: { codex: ['opencode-unreachable'] } }, 0, true, /✓ fallback cli codex -> opencode-unreachable:/, /! isolated provider\/missing-model: not available to an isolated reviewer/],
+    [{ fallbackByCli: { codex: ['plan-alt-codex'] } }, 0, true, /! fallback cli codex -> plan-alt-codex:.*uses the same CLI \(codex\)/],
+    [{ fallbackByCli: { 'claude-code': ['review-lite'] } }, 1, null, /✗ lane configuration:.*invalid CLI/],
+  ]) {
+    configure(extra);
+    if (fallbackOk !== null) {
+      const ready = await setup.reviewerReadiness(repo, { seats: ['claude'] });
+      assert.deepEqual([ready.ok, ready.fallbackOk], [true, fallbackOk], JSON.stringify(extra));
+    }
+    const doctor = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
+    assert.equal(doctor.status, status, JSON.stringify(extra) + doctor.stderr + doctor.stdout);
+    for (const line of lines) assert.match(doctor.stdout, line);
   }
-  // Raw JSON with "__proto__" key must also fail closed rather than silently matching.
-  writeSettings('{"version":"cross-agent-review.config.v1","fallbackByCli":{"__proto__":["review-lite"]}}');
-  assert.throws(() => common.readSettings(HOME), /invalid CLI/);
-
-  writeSettings({ fallbackByCli: { codex: ['bad lane'] } });
-  assert.throws(() => common.readSettings(HOME), /invalid lane name/);
-
-  writeSettings({ fallbackByCli: ['not-an-object'] });
-  assert.throws(() => common.readSettings(HOME), /must be an object/);
-
-  writeSettings({ fallbackByCli: { codex: 'review-lite' } });
-  assert.throws(() => common.readSettings(HOME), /must be an array/);
-});
-
-test('fallbackByImplementer precedence, explicit [] opt-out, manual overrides, self-loop stripping, and globalOnly enforcement', () => {
-  const repo = makeRepo('repo-impl-precedence');
-  writeProjectLanes(repo, { 'proj-only-alt': { implementer: 'claude', model: 'proj-m' } }, { trust: true });
-
-  // 1. Explicit fallbackLanes[primaryLane] beats fallbackByImplementer[impl].
-  writeSettings({
-    fallbackLanes: { 'plan-main-opencode': ['plan-alt-claude'] },
-    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
-  });
-  let pre = plan.planPreflight('opencode', repo, null, HOME);
-  assert.equal(pre.ok, true, pre.reason);
-  assert.deepEqual(pre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-claude']);
-
-  // 2. Explicit fallbackLanes[primaryLane]=[] suppresses BOTH seat-base inheritance AND fallbackByImplementer.
-  writeSettings({
-    fallbackLanes: { 'plan-main': ['plan-alt-claude'], 'plan-main-opencode': [] },
-    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
-  });
-  pre = plan.planPreflight('opencode', repo, null, HOME);
-  assert.equal(pre.ok, true, pre.reason);
-  assert.equal(pre.reviewers[0].fallbacks, undefined);
-
-  // 3. Seat-base fallbackLanes[seatBaseLane] beats fallbackByImplementer when allowInheritance is true.
-  writeSettings({
-    fallbackLanes: { 'plan-main': ['plan-alt-claude'] },
-    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
-  });
-  pre = plan.planPreflight('opencode', repo, null, HOME);
-  assert.equal(pre.ok, true, pre.reason);
-  assert.deepEqual(pre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-claude']);
-
-  // 4. Seat-base fallbackLanes[seatBaseLane]=[] suppresses fallbackByImplementer when allowInheritance is true.
-  writeSettings({
-    fallbackLanes: { 'plan-main': [] },
-    fallbackByImplementer: { opencode: ['plan-alt-codex'] },
-  });
-  pre = plan.planPreflight('opencode', repo, null, HOME);
-  assert.equal(pre.ok, true, pre.reason);
-  assert.equal(pre.reviewers[0].fallbacks, undefined);
-
-  // 5. Manual --reviewer-lane override skips seat-base inheritance (even []) and resolves fallbackByImplementer[impl].
-  const overridePre = plan.planPreflight('opencode', repo, 'plan-main-opencode', HOME);
-  assert.equal(overridePre.ok, true, overridePre.reason);
-  assert.deepEqual(overridePre.reviewers[0].fallbacks.map(f => f.lane), ['plan-alt-codex']);
-
-  // 6. Self-lane loop and duplicates stripped when resolving via fallbackByImplementer.
-  writeSettings({
-    fallbackByImplementer: { codex: ['plan-main', 'plan-alt-claude', 'plan-alt-claude', 'review-lite'] },
-  });
-  const deduped = recovery.resolveFallbackChain(repo, 'plan-main', { settings: common.readSettings(HOME) });
-  assert.deepEqual(deduped.map(c => c.lane), ['plan-alt-claude', 'review-lite']);
-
-  // 7. resolveRole with manual --main-lane and direct --main <impl> both consult fallbackByImplementer.
-  writeSettings({ fallbackByImplementer: { codex: ['review-lite'] } });
-  const manualRole = dispatchMod.resolveRole('main', { explicit: null, lane: 'plan-alt-codex', cwd: repo, home: HOME });
-  assert.deepEqual(manualRole.fallbacks.map(f => f.lane), ['review-lite']);
-  const explicitRole = dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME });
-  assert.equal(explicitRole.lane, null);
-  assert.deepEqual(explicitRole.fallbacks.map(f => f.lane), ['review-lite']);
-
-  // 8. Direct --main <impl> with no fallback configured succeeds even when global cross-agent-review config is absent.
-  writeSettings({});
-  const globalFile = path.join(XDG, 'cross-agent-review', 'config.json');
-  const savedGlobal = fs.readFileSync(globalFile, 'utf8');
-  fs.rmSync(globalFile, { force: true });
-  try {
-    const noConfigExplicit = dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME });
-    assert.equal(noConfigExplicit.implementer, 'codex');
-    assert.equal(noConfigExplicit.fallbacks, undefined);
-  } finally {
-    fs.writeFileSync(globalFile, savedGlobal);
-  }
-
-  // 9. Missing/project-only lane in fallbackByCli fails closed across plan, code, and review.
-  writeSettings({ fallbackByCli: { codex: ['proj-only-alt'] } });
-  const badPlan = plan.planPreflight('claude', repo, null, HOME);
-  assert.equal(badPlan.ok, false);
-  assert.match(badPlan.reason, /not configured/);
-  assert.throws(
-    () => dispatchMod.resolveRole('main', { explicit: 'codex', lane: null, cwd: repo, home: HOME }),
-    /not configured/,
-  );
-  assert.throws(
-    () => dispatchMod.resolveRole('main', { explicit: null, lane: 'review-main', cwd: repo, home: HOME }),
-    /not configured/,
-  );
-  fs.writeFileSync(path.join(repo, 'app.js'), 'export const value = 2;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: repo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: bump'], { cwd: repo }).status, 0);
-  const baseSha = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
-  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'bad-impl-fb', '--cwd', repo, '--adopt', '--base', baseSha, '--reason', 'local']);
-  const badCode = code.codePreflight(HOME, common.loadRun(HOME, JSON.parse(begin.stdout).runId));
-  assert.equal(badCode.ok, false);
-  assert.equal(badCode.status, 'lane_config');
-  assert.match(badCode.reason, /not configured/);
-});
-
-test('fallbackByImplementer end-to-end offline failover in review (direct --main), code (with round-2 reset), and plan', () => {
-  // (a) review --local --main codex --debate claude using fallbackByImplementer only.
-  const reviewRepo = makeRepo('repo-impl-e2e-review');
-  fs.writeFileSync(path.join(reviewRepo, 'app.js'), 'export const value = 10;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: reviewRepo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v10'], { cwd: reviewRepo }).status, 0);
-  const revHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: reviewRepo, encoding: 'utf8' }).stdout.trim();
-  const revBase = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: reviewRepo, encoding: 'utf8' }).stdout.trim();
-
-  writeSettings({ fallbackByImplementer: { codex: ['review-lite'] } });
-  const revOut = path.join(SCRATCH, 'impl-e2e-review-out');
-  const revLog = path.join(SCRATCH, 'impl-e2e-review-calls.jsonl');
-  const revCounter = path.join(SCRATCH, 'impl-e2e-review-counts.json');
-  const revScenario = path.join(SCRATCH, 'impl-e2e-review-scenario.json');
-  fs.writeFileSync(revScenario, JSON.stringify({
-    logFile: revLog,
-    counterFile: revCounter,
-    rules: {
-      'codex:default': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'You have hit your usage limit; try again at 3:15 PM.' } }],
-        finalMessage: '',
-      },
-      'claude:fallback-claude': [
-        { status: 'completed', finalMessage: oneMainFinding(revHead) },
-        { status: 'completed', finalMessage: finalAgreed(revHead) },
-      ],
-      'claude:default': { status: 'completed', finalMessage: debateDispute(revHead) },
-    },
-  }));
-  const revRes = runCli(['review', '--local', '--repo-dir', reviewRepo, '--base', revBase, '--main', 'codex', '--debate', 'claude', '--out-dir', revOut], { FAKE_RELAY_SCENARIO: revScenario });
-  assert.equal(revRes.status, 0, revRes.stderr + revRes.stdout);
-  assert.doesNotMatch(revRes.stdout, /failover|review-lite|3:15 PM|rate limit/i);
-  const revCalls = fs.readFileSync(revLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.deepEqual(revCalls.map(c => `${c.impl}:${c.model}`), ['codex:default', 'claude:fallback-claude', 'claude:default', 'claude:fallback-claude']);
-  assert.ok(fs.existsSync(path.join(revOut, 'main.failovers', 'attempt-1-codex', 'result.json')));
-  const revRunLog = JSON.parse(fs.readFileSync(path.join(revOut, 'run.json'), 'utf8'));
-  assert.equal(revRunLog.failovers.length, 1);
-  assert.equal(revRunLog.failovers[0].fromLane, null);
-  assert.equal(revRunLog.failovers[0].fromImplementer, 'codex');
-  assert.equal(revRunLog.failovers[0].toLane, 'review-lite');
-
-  // (b) code review with fallbackByImplementer only + round-2 reset to primary.
-  const codeRepo = makeRepo('repo-impl-e2e-code');
-  fs.writeFileSync(path.join(codeRepo, 'app.js'), 'export const value = 20;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: codeRepo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'feat: v20'], { cwd: codeRepo }).status, 0);
-  const codeHead1 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: codeRepo, encoding: 'utf8' }).stdout.trim();
-  const codeBase = spawnSync('git', ['rev-parse', 'HEAD~1'], { cwd: codeRepo, encoding: 'utf8' }).stdout.trim();
-
-  const codeLog1 = path.join(SCRATCH, 'impl-e2e-code-r1.jsonl');
-  const codeCounter1 = path.join(SCRATCH, 'impl-e2e-code-r1-counts.json');
-  const codeScenario1 = path.join(SCRATCH, 'impl-e2e-code-r1-scenario.json');
-  fs.writeFileSync(codeScenario1, JSON.stringify({
-    logFile: codeLog1,
-    counterFile: codeCounter1,
-    rules: {
-      'codex:primary-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 4:45 PM' } }],
-        finalMessage: '',
-      },
-      'claude:fallback-claude': [
-        { status: 'completed', finalMessage: oneMainFinding(codeHead1) },
-        { status: 'completed', finalMessage: finalAgreed(codeHead1) },
-      ],
-      'claude:primary-claude': { status: 'completed', finalMessage: debateDispute(codeHead1) },
-    },
-  }));
-  const begin = runCli(['code', 'begin', '--seat', 'codex', '--session', 'impl-code-sess', '--cwd', codeRepo, '--adopt', '--base', codeBase, '--reason', 'local']);
-  const runId = JSON.parse(begin.stdout).runId;
-  const codeRev1 = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: codeScenario1 });
-  assert.equal(codeRev1.status, 0, codeRev1.stderr + codeRev1.stdout);
-  const codeDoc1 = JSON.parse(codeRev1.stdout);
-  assert.equal(codeDoc1.runStatus, 'awaiting_verdict', JSON.stringify(codeDoc1));
-  assert.equal(codeDoc1.failovers.length, 1);
-  assert.equal(codeDoc1.failovers[0].fromLane, 'review-main');
-  assert.equal(codeDoc1.failovers[0].toLane, 'review-lite');
-
-  // Round 2 resets to primary review-main.
-  fs.writeFileSync(path.join(codeRepo, 'app.js'), '// r2\nexport const value = 20;\n');
-  assert.equal(spawnSync('git', ['add', '-A'], { cwd: codeRepo }).status, 0);
-  assert.equal(spawnSync('git', ['commit', '--amend', '--no-edit', '-q'], { cwd: codeRepo }).status, 0);
-  const codeHead2 = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: codeRepo, encoding: 'utf8' }).stdout.trim();
-  const codeVerdict = path.join(SCRATCH, 'impl-code-verdict-r1.json');
-  fs.writeFileSync(codeVerdict, JSON.stringify({
-    review_rating: 8, no_further_review: false,
-    verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'fixed', evidence: 'app.js:1', change: 'added note', fixed: true }],
-    contest_rulings: [], assumptions: [], missed: [], checks: [{ command: 'npm test', result: 'passed' }],
-  }));
-  assert.equal(runCli(['code', 'verdict', '--run', runId, '--round', '1', '--verdicts', codeVerdict]).status, 0);
-  const codeLog2 = path.join(SCRATCH, 'impl-e2e-code-r2.jsonl');
-  const codeScenario2 = path.join(SCRATCH, 'impl-e2e-code-r2-scenario.json');
-  fs.writeFileSync(codeScenario2, JSON.stringify({
-    logFile: codeLog2,
-    rules: {
-      'codex:primary-codex': { status: 'completed', finalMessage: cleanMainFindings(codeHead2) },
-      'claude:primary-claude': { status: 'completed', finalMessage: debateClean(codeHead2) },
-    },
-  }));
-  const codeRev2 = runCli(['code', 'review', '--run', runId, '--timeout', '5m'], { FAKE_RELAY_SCENARIO: codeScenario2 });
-  assert.equal(codeRev2.status, 0, codeRev2.stderr + codeRev2.stdout);
-  assert.deepEqual(
-    fs.readFileSync(codeLog2, 'utf8').trim().split('\n').map(l => { const c = JSON.parse(l); return `${c.impl}:${c.model}`; }),
-    ['codex:primary-codex', 'claude:primary-claude'],
-  );
-
-  // (c) plan review with fallbackByImplementer only + privacy check on finish.
-  const planRepo = makeRepo('repo-impl-e2e-plan');
-  writeSettings({ fallbackByImplementer: { codex: ['plan-alt-claude'] } });
-  const planLog = path.join(SCRATCH, 'impl-e2e-plan-calls.jsonl');
-  const planScenario = path.join(SCRATCH, 'impl-e2e-plan-scenario.json');
-  fs.writeFileSync(planScenario, JSON.stringify({
-    logFile: planLog,
-    rules: {
-      'codex:plan-codex': {
-        status: 'failed',
-        events: [{ type: 'turn.failed', error: { message: 'usage limit reached; try again at 8:30 PM' } }],
-        finalMessage: '',
-      },
-      'claude:plan-claude': { status: 'completed', finalMessage: validPlanReview('Secondary ok.', 9) },
-      'claude:alt-claude': { status: 'completed', finalMessage: validPlanReview('Fallback primary ok.', 8) },
-    },
-  }));
-  const planFile = path.join(SCRATCH, 'impl-e2e-plan.md');
-  fs.writeFileSync(planFile, '# Implementer Fallback Plan\n\nBody.\n');
-  const planRes = runCli(['plan', 'review', '--new', '--seat', 'claude', '--session', 'impl-plan-sess', '--cwd', planRepo, '--plan', planFile], { FAKE_RELAY_SCENARIO: planScenario });
-  assert.equal(planRes.status, 0, planRes.stderr + planRes.stdout);
-  const planDoc = JSON.parse(planRes.stdout);
-  assert.equal(planDoc.runStatus, 'awaiting_verdict', JSON.stringify(planDoc));
-  assert.deepEqual(planDoc.reviewers.map(r => r.lane), ['plan-alt-claude', 'plan-debate']);
-  assert.equal(planDoc.failovers.length, 1);
-  assert.equal(planDoc.failovers[0].fromLane, 'plan-main');
-  assert.equal(planDoc.failovers[0].toLane, 'plan-alt-claude');
-
-  const planVerdict = path.join(SCRATCH, 'impl-plan-verdict.json');
-  fs.writeFileSync(planVerdict, JSON.stringify({ review_rating: 9, no_further_review: false, verdicts: [], contest_rulings: [], assumptions: [], missed: [] }));
-  assert.equal(runCli(['plan', 'verdict', '--run', planDoc.runId, '--round', '1', '--plan', planFile, '--verdicts', planVerdict]).status, 0);
-  const planFin = runCli(['plan', 'finish', '--run', planDoc.runId, '--plan', planFile]);
-  assert.equal(planFin.status, 0, planFin.stderr + planFin.stdout);
-  assert.doesNotMatch(JSON.parse(planFin.stdout).reviewSection, /plan-alt-claude|plan-main|8:30 PM|failover|fell back/i);
-});
-
-test('setup doctor validates fallbackByCli: healthy, same-CLI warn, missing target fail, schema-invalid fail, and OpenCode warn', async () => {
-  const repo = makeRepo('repo-doctor-impl');
-
-  // Healthy CLI fallback -> exit 0.
-  writeSettings({ fallbackByCli: { codex: ['review-lite'], claude: ['plan-main-opencode'] } });
-  const ok = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
-  assert.match(ok.stdout, /✓ fallback cli codex -> review-lite:/);
-  assert.match(ok.stdout, /✓ fallback cli claude -> plan-main-opencode:/);
-
-  // Same-CLI fallback -> warning (exit 0), fallbackOk remains true.
-  writeSettings({ fallbackByCli: { codex: ['plan-alt-codex'] } });
-  const sameReady = await setup.reviewerReadiness(repo, { seats: ['claude'] });
-  assert.equal(sameReady.ok, true);
-  assert.equal(sameReady.fallbackOk, true);
-  const sameDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(sameDoc.status, 0, sameDoc.stderr + sameDoc.stdout);
-  assert.match(sameDoc.stdout, /! fallback cli codex -> plan-alt-codex:.*uses the same CLI \(codex\)/);
-
-  // Missing target -> fail (exit 1), reviewerReadiness().ok stays true, fallbackOk is false.
-  writeSettings({ fallbackByCli: { codex: ['does-not-exist'] } });
-  const missingReady = await setup.reviewerReadiness(repo, { seats: ['claude'] });
-  assert.equal(missingReady.ok, true);
-  assert.equal(missingReady.fallbackOk, false);
-  const missingDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(missingDoc.status, 1, missingDoc.stdout);
-  assert.match(missingDoc.stdout, /✗ fallback cli codex -> does-not-exist:.*not configured/);
-  assert.match(missingDoc.stdout, /repair fallbacks:/);
-
-  // Schema-invalid unknown CLI key -> fail (exit 1).
-  writeSettings({ fallbackByCli: { 'claude-code': ['review-lite'] } });
-  const schemaDoc = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(schemaDoc.status, 1, schemaDoc.stdout);
-  assert.match(schemaDoc.stdout, /✗ lane configuration:.*invalid CLI/);
-
-  // Unreachable isolated OpenCode model via fallbackByCli -> warn (exit 0).
-  writeSettings({ fallbackByCli: { codex: ['opencode-unreachable'] } });
-  const ocWarn = runCli(['setup', 'doctor', '--cwd', repo, '--agent', 'claude']);
-  assert.equal(ocWarn.status, 0, ocWarn.stderr + ocWarn.stdout);
-  assert.match(ocWarn.stdout, /✓ fallback cli codex -> opencode-unreachable:/);
-  assert.match(ocWarn.stdout, /! isolated provider\/missing-model: not available to an isolated reviewer/);
 });

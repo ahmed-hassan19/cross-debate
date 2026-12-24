@@ -11,38 +11,23 @@ const input = {
   TELEMETRY: 'telemetry sentinel', REVIEWER: 'identity sentinel',
 };
 
-test('main keeps PR and Spec context while substitution preserves literal input', () => {
-  const brief = buildBrief('main', input);
-  for (const field of ['PR_TITLE', 'PR_BODY', 'SPEC', 'STANDARDS']) assert.ok(brief.includes(input[field]));
-  assert.ok(brief.includes('debate-review.findings.v1'));
-  assert.ok(!brief.includes(input.TELEMETRY));
-  assert.ok(!brief.includes(input.REVIEWER));
-});
-
-for (const role of ['debate', 'final']) {
-  test(`${role} receives code references and arguments without unrelated context`, () => {
+test('each role receives its own inputs, literally, and none that it does not need', () => {
+  for (const [role, schema, received, withheld] of [
+    ['main', 'findings', ['PR_TITLE', 'PR_BODY', 'SPEC', 'STANDARDS'], ['TELEMETRY', 'REVIEWER']],
+    ['debate', 'debate', ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON'], ['PR_TITLE', 'PR_BODY', 'SPEC', 'TELEMETRY', 'REVIEWER']],
+    ['final', 'final', ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON', 'DEBATE_JSON'], ['PR_TITLE', 'PR_BODY', 'SPEC', 'TELEMETRY', 'REVIEWER']],
+  ]) {
     const brief = buildBrief(role, input);
-    for (const field of ['BASE', 'HEAD', 'STANDARDS', 'FINDINGS_JSON']) assert.ok(brief.includes(input[field]));
-    if (role === 'final') assert.ok(brief.includes(input.DEBATE_JSON));
-    for (const field of ['PR_TITLE', 'PR_BODY', 'SPEC', 'TELEMETRY', 'REVIEWER']) {
-      assert.ok(!brief.includes(input[field]), `${field} must not reach ${role}`);
-    }
-    assert.ok(brief.includes(`debate-review.${role}.v1`));
-  });
-}
+    for (const field of received) assert.ok(brief.includes(input[field]), `${field} must reach ${role}`);
+    for (const field of withheld) assert.ok(!brief.includes(input[field]), `${field} must not reach ${role}`);
+    assert.ok(brief.includes(`debate-review.${schema}.v1`), role);
+  }
+});
 
 test('role input contracts reject missing required arguments', () => {
   assert.throws(() => buildBrief('debate', { BASE: 'base', HEAD: 'head', STANDARDS: 'none' }), /missing FINDINGS_JSON/);
   assert.throws(() => buildBrief('final', { BASE: 'base', HEAD: 'head', FINDINGS_JSON: '{}', DEBATE_JSON: '{}' }), /missing STANDARDS/);
   assert.throws(() => buildBrief('unknown', input), /unknown review brief role/);
-});
-
-test('packaged templates resolve inside the skill directory: the plan brief and the review schema and prompts', async () => {
-  const { TEMPLATE_PATH } = await import('../skills/cross-agent-review/scripts/plan.mjs');
-  const skill = new URL('../skills/cross-agent-review/', import.meta.url);
-  assert.equal(TEMPLATE_PATH, fs.realpathSync(new URL('assets/review-brief.md', skill)));
-  assert.ok(fs.existsSync(new URL('references/schema.md', skill)));
-  for (const role of ['main', 'debate', 'final']) assert.ok(buildBrief(role, input).length > 0);
 });
 
 const blockingDefinition = [
@@ -52,20 +37,18 @@ const blockingDefinition = [
 ].join(' ');
 const prose = value => value.replace(/\s+/g, ' ');
 
-for (const role of ['main', 'debate', 'final']) {
-  for (const empty of [false, true]) {
-    test(`${role} receives the full blocking policy with ${empty ? 'empty' : 'populated'} findings`, () => {
-      const brief = prose(buildBrief(role, empty ? {
-        ...input, FINDINGS_JSON: '{"findings":[]}', DEBATE_JSON: '{"verdicts":[],"new_findings":[]}',
-      } : input));
-      assert.ok(brief.includes(blockingDefinition));
-      assert.ok(brief.includes('Apply the blocking definition supplied in the schema below'));
-      assert.equal(brief.split('Blocking requires').length - 1, 1, 'definition comes from the role schema once');
-      assert.ok(!brief.includes('Blocking means it ships a defect'));
-      assert.ok(!brief.includes('It materially affects one of the axes above'));
-    });
+test('every role receives the full blocking policy once, with or without findings', () => {
+  for (const role of ['main', 'debate', 'final']) {
+    for (const findings of [{}, { FINDINGS_JSON: '{"findings":[]}', DEBATE_JSON: '{"verdicts":[],"new_findings":[]}' }]) {
+      const brief = prose(buildBrief(role, { ...input, ...findings }));
+      assert.ok(brief.includes(blockingDefinition), role);
+      assert.ok(brief.includes('Apply the blocking definition supplied in the schema below'), role);
+      assert.equal(brief.split('Blocking requires').length - 1, 1, `${role}: definition comes from the role schema once`);
+      assert.ok(!brief.includes('Blocking means it ships a defect'), role);
+      assert.ok(!brief.includes('It materially affects one of the axes above'), role);
+    }
   }
-}
+});
 
 test('debate distinguishes severity, confidence, guards, and suggestion corrections', () => {
   const brief = prose(buildBrief('debate', input));
@@ -100,13 +83,13 @@ test('debate judges but never adds sibling-caller findings, and final does not w
   assert.ok(final.includes('or an unchanged caller broken by a changed contract). It is discrete.'));
 });
 
-for (const role of ['main', 'final']) {
-  test(`${role} keeps posted text free of restated code and stock contrasts`, () => {
+test('main and final keep posted text free of restated code and stock contrasts', () => {
+  for (const role of ['main', 'final']) {
     const brief = prose(buildBrief(role, input));
-    assert.ok(brief.includes('the author knows the code, so do not restate it'));
-    assert.ok(brief.includes('No not-X-but-Y contrasts, closing restatements, bold labels, or run-up phrases.'));
-  });
-}
+    assert.ok(brief.includes('the author knows the code, so do not restate it'), role);
+    assert.ok(brief.includes('No not-X-but-Y contrasts, closing restatements, bold labels, or run-up phrases.'), role);
+  }
+});
 
 test('final prompt and its schema keep downgrade disputes agreed and reserve contested for refutations', () => {
   const brief = prose(buildBrief('final', input));
@@ -144,7 +127,8 @@ test('rendered code examples pass the three production validators together', asy
 });
 
 test('rendered plan examples use allowed axes, fresh IDs and a valid contest', async () => {
-  const { buildBrief, newPlanRun } = await import('../skills/cross-agent-review/scripts/plan.mjs');
+  const { TEMPLATE_PATH, buildBrief, newPlanRun } = await import('../skills/cross-agent-review/scripts/plan.mjs');
+  assert.equal(TEMPLATE_PATH, fs.realpathSync(new URL('../skills/cross-agent-review/assets/review-brief.md', import.meta.url)), 'the template ships with the skill');
   const { validatePlanReview } = await import('../skills/cross-agent-review/scripts/lib/common.mjs');
   const run = newPlanRun({ cwd: '.', seat: 'codex', sessionId: 'test' });
   const render = round => buildBrief(run, round, 'Review this plan.', { implementer: 'codex' });

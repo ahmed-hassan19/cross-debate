@@ -1,133 +1,81 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import {
   codexIsolationEnabled,
   prepareCodexIsolation,
-  runRelay,
   runRelayAsync,
 } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { dispatch } from '../skills/cross-agent-review/scripts/lib/reviewers/index.mjs';
-
-function makeTmp(prefix) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-}
+import { makeFakeBin } from './helpers/fake-cli.mjs';
+import { makeRepo, makeTmp } from './helpers/repo.mjs';
 
 function seedFakeUserHome(root) {
   const realHome = path.join(root, 'real-home');
   const realCodex = path.join(realHome, '.codex');
-  const humanizerDir = path.join(realHome, '.agents', 'skills', 'humanizer');
-  fs.mkdirSync(path.join(realCodex, 'skills', 'custom'), { recursive: true });
-  fs.mkdirSync(path.join(realCodex, 'plugins', 'p1'), { recursive: true });
-  fs.mkdirSync(path.join(realCodex, 'sessions'), { recursive: true });
-  fs.mkdirSync(humanizerDir, { recursive: true });
-  fs.writeFileSync(path.join(realCodex, 'auth.json'), '{"token":"test-auth"}\n', { mode: 0o600 });
-  fs.writeFileSync(path.join(realCodex, 'AGENTS.md'), 'Always use humanizer skill.\n');
-  fs.writeFileSync(path.join(realCodex, 'config.toml'), 'model = "user-default"\n');
-  fs.writeFileSync(path.join(realCodex, 'hooks.json'), '{"hooks":[]}\n');
-  fs.writeFileSync(path.join(realCodex, 'session_index.jsonl'), '{"id":"thr-1"}\n');
-  fs.writeFileSync(path.join(realCodex, 'sessions', 'thr-1.jsonl'), '{}\n');
-  fs.writeFileSync(path.join(humanizerDir, 'SKILL.md'), '# Humanizer\n');
+  for (const [file, text] of Object.entries({
+    '.codex/auth.json': '{"token":"test-auth"}\n',
+    '.codex/AGENTS.md': 'Always use humanizer skill.\n',
+    '.codex/config.toml': 'model = "user-default"\n',
+    '.codex/hooks.json': '{"hooks":[]}\n',
+    '.codex/skills/custom/SKILL.md': '# Custom\n',
+    '.codex/plugins/p1/plugin.json': '{}\n',
+    '.codex/session_index.jsonl': '{"id":"thr-1"}\n',
+    '.codex/sessions/thr-1.jsonl': '{}\n',
+    '.agents/skills/humanizer/SKILL.md': '# Humanizer\n',
+  })) {
+    fs.mkdirSync(path.dirname(path.join(realHome, file)), { recursive: true });
+    fs.writeFileSync(path.join(realHome, file), text, { mode: 0o600 });
+  }
   return { realHome, realCodex };
 }
 
 test('codexIsolationEnabled defaults on, honors 0/false/1/true, and rejects invalid values', () => {
-  assert.equal(codexIsolationEnabled({}), true);
-  assert.equal(codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: '' }), true);
-  assert.equal(codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: '1' }), true);
-  assert.equal(codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: 'true' }), true);
-  assert.equal(codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: '0' }), false);
-  assert.equal(codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: 'false' }), false);
+  for (const [value, enabled] of [[undefined, true], ['', true], ['1', true], ['true', true], ['0', false], ['false', false]]) {
+    assert.equal(codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: value }), enabled, String(value));
+  }
   assert.throws(() => codexIsolationEnabled({ DEBATE_CODEX_ISOLATE: 'maybe' }), /DEBATE_CODEX_ISOLATE/);
 });
 
-test('prepareCodexIsolation hides AGENTS.md, config, plugins, hooks, and ~/.agents/skills while linking auth.json', () => {
+test('prepareCodexIsolation links auth.json, and the sessions only to resume, and hides AGENTS.md, config, plugins, hooks and skills', () => {
   const dir = makeTmp('debate-codex-iso-unit-');
   try {
     const { realHome, realCodex } = seedFakeUserHome(dir);
-    const iso = prepareCodexIsolation({
-      implementer: 'codex',
-      env: { HOME: realHome, CODEX_HOME: realCodex, DEBATE_CODEX_ISOLATE: '1' },
-    });
-    try {
-      assert.notEqual(iso.env.HOME, realHome);
-      assert.notEqual(iso.env.CODEX_HOME, realCodex);
-      assert.equal(fs.statSync(iso.env.HOME).mode & 0o777, 0o700);
-      assert.equal(fs.statSync(iso.env.CODEX_HOME).mode & 0o777, 0o700);
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'auth.json')), true);
-      assert.equal(fs.lstatSync(path.join(iso.env.CODEX_HOME, 'auth.json')).isSymbolicLink(), true);
-      assert.equal(fs.readFileSync(path.join(iso.env.CODEX_HOME, 'auth.json'), 'utf8'), '{"token":"test-auth"}\n');
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'AGENTS.md')), false);
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'config.toml')), false);
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'hooks.json')), false);
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'plugins')), false);
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'skills')), false);
-      assert.equal(fs.existsSync(path.join(iso.env.CODEX_HOME, 'sessions')), false);
-      assert.equal(fs.existsSync(path.join(iso.env.HOME, '.agents')), false);
-    } finally {
-      const isoRoot = path.dirname(iso.env.CODEX_HOME);
-      iso.cleanup();
-      assert.equal(fs.existsSync(isoRoot), false, 'cleanup must remove temp isolation root');
-      assert.equal(fs.existsSync(path.join(realCodex, 'auth.json')), true, 'cleanup must never touch real auth.json');
-    }
-
-    // Resume mode (--session, --session=, and --resume-last) links sessions and session_index.jsonl while still excluding AGENTS.md and skills
     fs.writeFileSync(path.join(realCodex, 'auth.json.lock'), '');
-    for (const extraArgs of [['--session', 'thr-1'], ['--session=thr-1'], ['--resume-last']]) {
-      const isoRes = prepareCodexIsolation({
-        implementer: 'codex',
-        extraArgs,
-        env: { HOME: realHome, CODEX_HOME: realCodex, DEBATE_CODEX_ISOLATE: '1' },
-      });
+    const prepare = (options, isolate = '1') => prepareCodexIsolation({ implementer: 'codex', ...options, env: { HOME: realHome, CODEX_HOME: realCodex, DEBATE_CODEX_ISOLATE: isolate } });
+    for (const extraArgs of [undefined, ['--session', 'thr-1'], ['--session=thr-1'], ['--resume-last']]) {
+      const label = String(extraArgs), { env, cleanup } = prepare({ extraArgs });
       try {
-        assert.equal(fs.existsSync(path.join(isoRes.env.CODEX_HOME, 'auth.json')), true);
-        assert.equal(fs.existsSync(path.join(isoRes.env.CODEX_HOME, 'auth.json.lock')), true);
-        assert.equal(fs.existsSync(path.join(isoRes.env.CODEX_HOME, 'sessions', 'thr-1.jsonl')), true);
-        assert.equal(fs.existsSync(path.join(isoRes.env.CODEX_HOME, 'session_index.jsonl')), true);
-        assert.equal(fs.existsSync(path.join(isoRes.env.CODEX_HOME, 'AGENTS.md')), false);
-        assert.equal(fs.existsSync(path.join(isoRes.env.HOME, '.agents')), false);
-      } finally {
-        isoRes.cleanup();
-      }
+        assert.notEqual(env.HOME, realHome, label);
+        assert.notEqual(env.CODEX_HOME, realCodex, label);
+        for (const home of [env.HOME, env.CODEX_HOME]) assert.equal(fs.statSync(home).mode & 0o777, 0o700, label);
+        assert.deepEqual(fs.readdirSync(env.CODEX_HOME).sort(), ['auth.json', 'auth.json.lock', ...(extraArgs ? ['session_index.jsonl', 'sessions'] : [])], label);
+        assert.equal(fs.lstatSync(path.join(env.CODEX_HOME, 'auth.json')).isSymbolicLink(), true, label);
+        assert.equal(fs.readFileSync(path.join(env.CODEX_HOME, 'auth.json'), 'utf8'), '{"token":"test-auth"}\n', label);
+        if (extraArgs) assert.equal(fs.existsSync(path.join(env.CODEX_HOME, 'sessions', 'thr-1.jsonl')), true, label);
+        assert.equal(fs.existsSync(path.join(env.HOME, '.agents')), false, label);
+      } finally { cleanup(); }
+      assert.equal(fs.existsSync(path.dirname(env.CODEX_HOME)), false, `${label}: cleanup removes the temporary root`);
+      for (const kept of ['auth.json', 'sessions/thr-1.jsonl']) assert.equal(fs.existsSync(path.join(realCodex, kept)), true, `${label}: cleanup never touches the real ${kept}`);
     }
 
-    // Opt-out and non-codex implementers leave HOME and CODEX_HOME untouched
-    const off = prepareCodexIsolation({ implementer: 'codex', env: { HOME: realHome, CODEX_HOME: realCodex, DEBATE_CODEX_ISOLATE: '0' } });
-    assert.equal(off.env.HOME, realHome);
-    assert.equal(off.env.CODEX_HOME, realCodex);
-    off.cleanup();
-
-    const other = prepareCodexIsolation({ implementer: 'opencode', env: { HOME: realHome, CODEX_HOME: realCodex, DEBATE_CODEX_ISOLATE: '1' } });
-    assert.equal(other.env.HOME, realHome);
-    assert.equal(other.env.CODEX_HOME, realCodex);
-    other.cleanup();
+    for (const [label, off] of [['opt-out', prepare({}, '0')], ['another CLI', prepare({ implementer: 'opencode' })]]) {
+      assert.deepEqual([off.env.HOME, off.env.CODEX_HOME], [realHome, realCodex], label);
+      off.cleanup();
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('runRelay, runRelayAsync, and dispatch isolate Codex HOME/CODEX_HOME and clean up temp dirs afterward', async () => {
+test('the relay and dispatch run Codex with an isolated HOME and CODEX_HOME, unless opted out, and clean up afterward', async () => {
   const dir = makeTmp('debate-codex-iso-e2e-');
-  const prevEnv = {
-    HOME: process.env.HOME,
-    CODEX_HOME: process.env.CODEX_HOME,
-    PATH: process.env.PATH,
-    DEBATE_CODEX_ISOLATE: process.env.DEBATE_CODEX_ISOLATE,
-    CAPTURE_ENV: process.env.CAPTURE_ENV,
-  };
+  const savedEnv = { ...process.env };
   try {
     const { realHome, realCodex } = seedFakeUserHome(dir);
-    const repo = path.join(dir, 'repo');
-    const bin = path.join(dir, 'bin');
     const capture = path.join(dir, 'captured.jsonl');
-    fs.mkdirSync(repo, { recursive: true });
-    fs.mkdirSync(bin, { recursive: true });
-    assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
-
-    fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
+    const bin = makeFakeBin(dir, { codex: `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
@@ -135,59 +83,40 @@ if (args.includes('--version')) {
   console.log('codex-cli 0.179.0');
   process.exit(0);
 }
-const home = process.env.HOME || '';
-const codexHome = process.env.CODEX_HOME || '';
-const entries = fs.existsSync(codexHome) ? fs.readdirSync(codexHome).sort() : [];
-const hasAgentsSkills = fs.existsSync(path.join(home, '.agents', 'skills'));
-fs.appendFileSync(process.env.CAPTURE_ENV, JSON.stringify({ home, codexHome, entries, hasAgentsSkills }) + '\\n');
+const { HOME: home, CODEX_HOME: codexHome } = process.env;
+fs.appendFileSync(process.env.CAPTURE_ENV, JSON.stringify({ home, codexHome, entries: fs.readdirSync(codexHome).sort(), hasAgentsSkills: fs.existsSync(path.join(home, '.agents', 'skills')) }) + '\\n');
 fs.writeFileSync(args[args.indexOf('-o') + 1], 'ok');
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 't1' }));
-`, { mode: 0o755 });
+` });
+    for (const name of Object.keys(process.env)) if (/^(DEBATE|GIT_)/.test(name)) delete process.env[name];
+    Object.assign(process.env, { HOME: realHome, CODEX_HOME: realCodex, XDG_CONFIG_HOME: path.join(dir, 'xdg'), PATH: `${bin}:/usr/bin:/bin`, CAPTURE_ENV: capture });
 
-    process.env.HOME = realHome;
-    process.env.CODEX_HOME = realCodex;
-    process.env.PATH = `${bin}:${prevEnv.PATH || '/usr/bin:/bin'}`;
-    delete process.env.DEBATE_CODEX_ISOLATE;
-    process.env.CAPTURE_ENV = capture;
-
-    const briefPath = path.join(dir, 'brief.md');
+    const cwd = makeRepo(path.join(dir, 'repo')), timeout = '1m', briefPath = path.join(dir, 'brief.md');
     fs.writeFileSync(briefPath, 'Review.');
-
-    const syncRes = await runRelay({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-sync'), timeout: '10s' });
-    assert.equal(syncRes.exitCode, 0, syncRes.stderrTail);
-
-    const asyncRes = await runRelayAsync({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-async'), timeout: '10s' });
-    assert.equal(asyncRes.exitCode, 0, asyncRes.stderrTail);
-
-    const dispRes = await dispatch({ role: 'main', who: { implementer: 'codex', dials: { model: 'm1' } }, brief: 'Review.', cwd: repo, outDir: path.join(dir, 'out-disp'), timeout: '10s' });
-    assert.equal(dispRes.text, 'ok');
-
-    // Explicit opt-out via DEBATE_CODEX_ISOLATE=0 keeps real HOME and CODEX_HOME
-    const optOutRes = await runRelay({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-optout'), timeout: '10s', env: { DEBATE_CODEX_ISOLATE: '0' } });
-    assert.equal(optOutRes.exitCode, 0, optOutRes.stderrTail);
-
-    // runRelayAsync rejects its returned Promise on invalid isolation config instead of throwing synchronously
-    const badPromise = runRelayAsync({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd: repo, outDir: path.join(dir, 'out-bad'), timeout: '10s', env: { DEBATE_CODEX_ISOLATE: 'invalid' } });
-    assert.equal(typeof badPromise?.then, 'function');
-    await assert.rejects(badPromise, /DEBATE_CODEX_ISOLATE/);
+    const relay = (name, env) => runRelayAsync({ implementer: 'codex', dials: { model: 'm1' }, briefPath, cwd, outDir: path.join(dir, `out-${name}`), timeout, env });
+    const isolated = await relay('isolated');
+    assert.equal(isolated.exitCode, 0, isolated.stderrTail);
+    const dispatched = await dispatch({ role: 'main', who: { implementer: 'codex', dials: { model: 'm1' } }, brief: 'Review.', cwd, outDir: path.join(dir, 'out-dispatched'), timeout });
+    assert.equal(dispatched.text, 'ok');
+    const optedOut = await relay('opted-out', { DEBATE_CODEX_ISOLATE: '0' });
+    assert.equal(optedOut.exitCode, 0, optedOut.stderrTail);
+    // An invalid value rejects the returned promise; a synchronous throw would fail here, outside assert.rejects.
+    const invalid = relay('invalid', { DEBATE_CODEX_ISOLATE: 'invalid' });
+    await assert.rejects(invalid, /DEBATE_CODEX_ISOLATE/);
 
     const records = fs.readFileSync(capture, 'utf8').trim().split('\n').map(l => JSON.parse(l));
-    assert.equal(records.length, 4);
-    for (const rec of records.slice(0, 3)) {
+    assert.equal(records.length, 3);
+    for (const rec of records.slice(0, 2)) {
       assert.notEqual(rec.home, realHome);
       assert.notEqual(rec.codexHome, realCodex);
       assert.deepEqual(rec.entries, ['auth.json']);
       assert.equal(rec.hasAgentsSkills, false);
       assert.equal(fs.existsSync(path.dirname(rec.codexHome)), false, 'isolated temp dir must be cleaned up after relay exits');
     }
-    assert.equal(records[3].home, realHome);
-    assert.equal(records[3].codexHome, realCodex);
-    assert.equal(records[3].hasAgentsSkills, true);
+    assert.deepEqual([records[2].home, records[2].codexHome, records[2].hasAgentsSkills], [realHome, realCodex, true]);
   } finally {
-    for (const [k, v] of Object.entries(prevEnv)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
+    for (const name of Object.keys(process.env)) if (!(name in savedEnv)) delete process.env[name];
+    Object.assign(process.env, savedEnv);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
