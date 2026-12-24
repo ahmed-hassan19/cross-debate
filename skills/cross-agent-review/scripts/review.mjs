@@ -455,8 +455,8 @@ const listFiles = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e
 /** Digest of every file under `dir`, by relative path. */
 const digestFiles = dir => sha256(JSON.stringify(listFiles(dir).sort().map(file => [path.relative(dir, file), sha256(fs.readFileSync(file))])));
 
-/** Drop the random part of the inlined-input tags, the only part of a brief that differs between identical runs. */
-const withoutNonce = brief => brief.replace(/untrusted-review-input-[0-9a-f]{16}/g, 'untrusted-review-input');
+/** Drop the random part of the untrusted-text tags, the only part of a brief that differs between identical runs. */
+const withoutNonce = brief => brief.replace(/\b(untrusted-review-input|author-intent)-[0-9a-f]{16}\b/g, '$1');
 
 /**
  * Find a finished `stage` with the same input key in earlier attempts, newest first. An attempt counts only when a

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { loadRun, statsRowFromRun } from '../skills/cross-agent-review/scripts/lib/common.mjs';
+import { createRun, loadRun, statsRowFromRun } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { findReusableStage } from '../skills/cross-agent-review/scripts/review.mjs';
 
 const CLI = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
@@ -180,6 +180,19 @@ test('a retry never reuses a stale stage', async (t) => {
   await t.test('when the inputs changed', (t) => {
     const s = failFinal(t);
     assert.deepEqual(s.review(['--retry'], { DEBATE_REVIEW_CONTEXT_INDEX: '0' }).calls, all);
+  });
+  await t.test('when the stated intent changed, but reuses it when the intent is the same', (t) => {
+    const s = setup(t);
+    const plan = (runId, finalBody) => { createRun(s.home, { schema: 'debate.run.v1', kind: 'plan', runId, status: 'finished', rounds: [], plan: { finalBody } }); return runId; };
+    const [first, second] = [plan('11111111-1111-4111-8111-111111111111', '# Return zero for zero'), plan('22222222-2222-4222-8222-222222222222', '# Throw for zero')];
+    s.rules({ payloads: payloads(BLOCKER), crash: ['final'] });
+    assert.deepEqual(s.review(['--plan-run', first]).calls, all);
+    assert.deepEqual(s.review(['--retry']).calls, ['final:lead'], 'the random tag around the intent does not count');
+    // The plan of the run changes between the attempts, as --plan-run would do on a retry.
+    const file = path.join(s.home, 'runs', s.runId, 'run.json');
+    fs.writeFileSync(file, JSON.stringify({ ...s.run(), code: { ...s.run().code, planRunId: second } }));
+    s.rules({ payloads: payloads(BLOCKER) });
+    assert.deepEqual(s.review(['resume']).calls, all);
   });
   await t.test('when the user resumes with another lane', (t) => {
     const s = failFinal(t);
