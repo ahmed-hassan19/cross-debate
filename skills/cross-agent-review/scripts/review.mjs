@@ -29,6 +29,7 @@ export const AGENT_CONFIG = ['.claude', '.codex', '.opencode', 'opencode.json', 
   '.agents', '.agent', '_agents', '_agent', '.gemini'];
 
 import { buildBrief } from './lib/briefs.mjs';
+import { INTENT_FILE, buildIntent, commitMessages, redactSubjects } from './lib/intent.mjs';
 import { reviewContextIndexEnabled, buildContextIndex } from './lib/context-index.mjs';
 
 const HELP = `debate.mjs review — two-model debate review of a GitHub PR or a local working tree
@@ -709,7 +710,10 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       save();
       throw new Error(`${secretHits.length} potential secret(s) in the diff; no reviewer ran: ${secretHits.map(h => `${h.file} (diff line ${h.diffLine}, ${h.pattern})`).join('; ')}`);
     }
-    const commits = text('git', ['-C', worktree, 'log', pr.emptyBase ? 'HEAD' : `${baseRef}..HEAD`, '--oneline']);
+    const subjects = redactSubjects(text('git', ['-C', worktree, 'log', pr.emptyBase ? 'HEAD' : `${baseRef}..HEAD`, '--oneline']));
+    const commits = subjects.text;
+    // A local change has no description of its own: its body is the same list of subjects.
+    if (opts.local) pr.body = redactSubjects(pr.body).text;
     const lineMap = diffLineMap(diff);
     // The worktree is this command's disposable checkout of possibly untrusted code. Agent configuration in it would
     // run when a reviewer starts (a headless Claude session loads project hooks), so it is removed first.
@@ -802,6 +806,18 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
     runLog.warnings = [];
     const warn = (list) => { for (const w of list) { log(w); runLog.warnings.push(w); } };
 
+    warn(subjects.warnings);
+
+    // A pull request states its intent in its title, body and linked issues; a local change does so in its commits and plan.
+    let intent = null;
+    if (opts.local) {
+      const authored = pr.emptyBase ? localSnapshot.sourceHead : `${baseRef}..${localSnapshot.sourceHead}`;
+      intent = buildIntent({ commits: commitMessages(worktree, authored), plan: opts.plan });
+      if (intent.file) fs.writeFileSync(path.join(inputDir, INTENT_FILE), intent.file, { flag: 'wx' });
+      runLog.intent = intent.log;
+      warn(intent.warnings);
+    }
+
     const shared = {};
     const who = {
       main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: repoDirForRoles, globalOnly: Boolean(opts.globalLanesOnly) }, shared),
@@ -880,6 +896,7 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       HEAD: pr.head,
       STANDARDS: standards,
       ...(contextIndexNote ? { CONTEXT_INDEX: contextIndexNote } : {}),
+      ...(intent?.section ? { AUTHOR_INTENT: intent.section } : {}),
     };
     const warnFailovers = (list) => {
       if (!list?.length) return;
@@ -954,7 +971,9 @@ export async function runReview(rawOpts, { quiet = false } = {}) {
       }
     };
 
-    const spec = opts.local ? 'none found, skip the Spec axis' : fetchSpec(target, pr, commits);
+    let spec = 'none found, skip the Spec axis';
+    if (!opts.local) spec = fetchSpec(target, pr, commits);
+    else if (intent.section) spec = 'the text under "Author\'s stated intent" below; check the Spec axis against it';
 
     const mainRoundContext = buildRoundContext({ incrementalActive, priorRounds, carriedBlockerIds, role: 'main' });
     const findings = await runStage('main', 'main', (candidate) => {

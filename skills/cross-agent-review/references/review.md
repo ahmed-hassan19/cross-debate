@@ -52,6 +52,10 @@ node "<cross-agent-review-dir>/scripts/debate.mjs" review <pr-url | number> [--d
   handed to all three reviewer stages as `.txt` copies. A nested file applies only at or below its directory.
   At most 20 are listed (root files first, then the nearest nested ones); the brief says how many were cut.
   A PR that edits them is held to the base rules; its edits are reviewed as code.
+- For `--local`, commit messages with a body reach all three stages as the author's stated intent, and the Spec check runs
+  against them. Candidate reviews ([code](code.md)) add the finished plan. The brief carries at most 6,000 characters of
+  messages and 16,000 of the plan; longer text is complete in `.debate-review/author-intent.md`. Attribution lines are removed.
+  A message or plan that seems to hold a secret is left out with a warning. Reviewers are told it is a claim, not evidence.
 - Efficiency findings are advisory and never block. Findings may carry a one-click GitHub `suggestion` when
   both reviewers stand behind the exact fix ([comment format](comment-format.md)).
 - The reviewers are two configured lanes, `review-main` and `review-debate` (from `~/.config/cross-agent-review/config.json`).

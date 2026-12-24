@@ -258,7 +258,7 @@ function matchingReviewBackgroundTask(backgroundTasks, runId, home) {
     let parsed;
     try {
       const schema = action === 'review'
-        ? { booleans: ['detach', 'retry'], values: ['run', 'timeout'] }
+        ? { booleans: ['detach', 'retry'], values: ['run', 'timeout', 'planRun'] }
         : { booleans: ['detach'], values: ['run', 'timeout', 'seat', 'session', 'reason', 'mainLane', 'debateLane', 'finalLane'] };
       parsed = parseArgs(argv.slice(4), schema);
     } catch { continue; }

@@ -1657,6 +1657,7 @@ test('claude Stop pauses for a matching running background review task while kee
   let res = stopWith([bgTask()]);
   assert.equal(res.output, null);
   assert.equal(res.note, 'background review task starting');
+  assert.equal(stopWith([bgTask({ command: `${reviewCmd} --plan-run none` })]).note, 'background review task starting');
   assert.equal(stopWith([bgTask({ command: `${reviewCmd} --retry` })]).output?.decision, 'block');
 
   // Running attempt with atomic pid: matching Claude background task passes cleanly.
@@ -2905,6 +2906,12 @@ test('code preflight: nothing_to_review, secrets (each pattern, redacted, includ
     assert.equal(common.scanDiffForSecrets(`--- a/removed.txt\n+++ b/removed.txt\n-${secret}\n`).length, 1);
     assert.equal(common.scanDiffForSecrets(`--- a/context.txt\n+++ b/context.txt\n ${secret}\n`).length, 1);
   }
+  // an obvious placeholder is reviewed instead of needing a waiver
+  b = begin();
+  fs.writeFileSync(path.join(repo, 'placeholder.txt'), `${'api_' + 'key='}"test"\n${'api' + 'Key: '}'YOUR_API_KEY'\n`);
+  commitAll(repo, 'feat: placeholder');
+  assert.equal(code.codePreflight(HOME, common.loadRun(HOME, b.runId), { skipLanes: true }).ok, true);
+  waive(b.runId);
   // an amendment that introduces a secret is caught on the next review
   b = begin();
   fs.writeFileSync(path.join(repo, 'clean.txt'), 'ok\n');

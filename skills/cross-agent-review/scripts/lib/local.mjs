@@ -521,6 +521,8 @@ export function snapshotWorkingTree(repoDir, { keep = false, base, parent = os.t
     return {
       dir: tmp,
       pr,
+      // The author's own last commit: `pr.head` can be the snapshot commit this function made on top of it.
+      sourceHead: userHead,
       cleanup: () => {
         if (keep) log(`keeping local snapshot at ${tmp}`);
         else fs.rmSync(tmp, { recursive: true, force: true });
