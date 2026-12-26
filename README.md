@@ -1,4 +1,4 @@
-<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. Get your ducks in a row before you ship. AI coding agents check each other’s plans and code. Three rubber ducks show one review: the red Codex duck reviews and says a retry can charge twice, the yellow OpenCode duck challenges that and says it’s true and has no test, and the green Claude Code duck decides: it checks orders.py:142 and fixes it.">
+<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. One model is not enough. AI coding agents check each other’s plans and code. Three rubber ducks show one review: the red Codex duck reviews and says a retry can charge twice, the yellow OpenCode duck challenges that and says it’s true and has no test, and the green Claude Code duck decides: it checks orders.py:142 and fixes it.">
 
 <p align="center">Works with <b>Claude Code</b>, <b>Codex</b> and <b>OpenCode</b> in the terminal, and with Claude Code in <a href="docs/setup.md#apps-t3-code-orca-and-others">T3 Code</a>. Cursor, Antigravity and Orca are experimental.</p>
 
