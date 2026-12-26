@@ -55,7 +55,7 @@ function setup(t) {
   const at = (...parts) => path.join(dir, ...parts);
   const repo = makeRepo(at('repo'), { 'app.py': 'def avg(items):\n    return sum(items) / len(items)\n', 'notes.txt': 'initial\n' });
   makeFakeBin(dir, { codex: STUB, opencode: STUB });
-  writeCrossDebateConfig(at('xdg'), { lead: { cli: 'codex', model: 'm-main' }, challenger: { cli: 'opencode', model: 'p/m-debate' }, options: { codeReviewJudge: true } });
+  writeCrossDebateConfig(at('xdg'), { lead: { cli: 'codex', model: 'm-main' }, challenger: { cli: 'opencode', model: 'p/m-debate' }, judge: { cli: 'codex', model: 'm-judge' } });
   const env = { ...process.env, PATH: `${at('bin')}:/usr/bin:/bin`, HOME: dir, DEBATE_HOME: at('home'), XDG_CONFIG_HOME: at('xdg'), DEBATE_CODEX_ISOLATE: '0', DEBATE_INCREMENTAL_CODE_REVIEW: '1', PAYLOADS_FILE: at('payloads.json') };
   const debate = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env });
   const cli = (...args) => { const r = debate('code', ...args); assert.equal(r.status, 0, r.stdout + r.stderr); return JSON.parse(r.stdout); };

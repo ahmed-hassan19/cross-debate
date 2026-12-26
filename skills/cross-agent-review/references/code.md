@@ -114,10 +114,10 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    Each explicitly authorized resume grants one attempt, not another automatic retry; the three-round cap stays.
    Do not retry deterministic preflight errors as model failures.
 
-   Which reviewers run: both, except that one reviewer checks the first round of a change that only touches docs or tests
-   (a run warning says so; disclose it). A third one, the judge, runs only if the user turned it on
-   (`options.codeReviewJudge`) and the two disagree. Without it a rejected finding arrives as `contested`, with the
-   objection in `debateReason`. You settle it in step 6.
+   Which reviewers run depends on the `mode` the user chose. With one reviewer, only that one reviews every round. Otherwise
+   both do, except that one reviewer checks the first round of a change that only touches docs or tests (a run warning
+   says so; disclose it). A third one, the judge, runs only in judge mode and when the two disagree. Without it a rejected
+   finding arrives as `contested`, with the objection in `debateReason`. You settle it in step 6.
 
 6. Validate every main/debate finding against the candidate, regardless of final agreed/contested/withdrawn status.
    For a `contested` one, check both the claim and the objection yourself. Never discard it only because a reviewer objected.

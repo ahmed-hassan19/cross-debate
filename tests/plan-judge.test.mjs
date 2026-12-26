@@ -158,6 +158,35 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, 
   assert.match(doctor.stdout, /lane plan-main: codex shared-main effort=high/);
   assert.match(doctor.stdout, /optional lane plan-judge: opencode stub\/model/);
 });
+test('with one reviewer, plans go to the Lead only, whichever lane the seat names for the Challenger', async () => {
+  const single = { version: 'cross-agent-review.config.v1', mode: 'single', lead: { cli: 'claude', model: 'lead' }, challenger: { cli: 'codex' } };
+  stub('claude', '2.1.0 (Claude Code)', `console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ses-1', total_cost_usd: 0.01, result: ${JSON.stringify(JSON.stringify(review(1)))} }));
+`);
+  for (const [lanes, model] of [[{ 'plan-main-codex': { cli: 'opencode', model: 'stub/model' } }, 'lead'], [{ 'plan-debate-codex': { cli: 'claude', model: 'mine' } }, 'mine']]) {
+    write(file, { ...single, lanes });
+    const preflight = plan.planPreflight('codex', cwd);
+    assert.equal(preflight.ok, true, preflight.reason);
+    assert.deepEqual(preflight.reviewers.map(who => [who.implementer, who.model]), [['claude', model]], 'the missing codex and opencode CLIs are never needed');
+    const id = common.createRun(home, plan.newPlanRun({ seat: 'codex', sessionId: 'test', cwd, sourcePath: null, origin: 'stdin', timeout: '2m' })).runId;
+    plan.startRound(home, id, body); plan.startAttempt(home, id, preflight.reviewers);
+    await plan.runAttempt(home, id, 1, 1);
+    assert.equal(get(id).status, 'awaiting_verdict');
+    assert.equal(plan.reviewDoc(get(id)).reviews.length, 1);
+    assert.deepEqual(dials('claude', ['--model']), [model]);
+  }
+});
+test('the judge for code also settles plan disputes, unless plans name their own or the mode has none', () => {
+  const pair = { version: 'cross-agent-review.config.v1', lead: { cli: 'claude' }, challenger: { cli: 'codex' } };
+  const judgeOf = config => { write(file, { ...pair, ...config }); return judge.judgeReadiness(cwd).entry?.model; };
+  const entry = { cli: 'opencode', model: 'stub/final' };
+  assert.equal(judgeOf({ lanes: { 'review-final': entry } }), 'stub/final');
+  const id = ready(), run = judge.prepareJudge(home, id, { payload: payload() });
+  assert.equal(run.rounds[0].judge.attempts.length, 1);
+  ingest(id, report(), { model: 'stub/final' }); assert.equal(get(id).status, 'awaiting_verdict');
+  assert.equal(judgeOf({ judge: entry }), 'stub/final');
+  assert.equal(judgeOf({ judge: entry, lanes: { 'plan-judge': { cli: 'opencode', model: 'stub/plans' } } }), 'stub/plans');
+  assert.equal(judgeOf({ judge: entry, mode: 'pair' }), undefined);
+});
 test('failed preflight during recovery preserves the saved request and free resume authorization', () => {
   const id = ready(); judge.prepareJudge(home, id, { payload: payload() }); ingest(id, {}, { status: 'failed', error: '429 rate limit' }); fleet(null);
   judge.prepareJudge(home, id, { resume: true, seat: 'codex', session: 'test', reason: 'user authorized: provider recovered' });

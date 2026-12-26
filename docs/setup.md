@@ -9,11 +9,12 @@ or edit real host settings on your behalf. Start with [the README](../README.md#
 npx --yes cross-agent-review settings
 ```
 
-One screen shows both reviewers, their models and effort, the backup used when a reviewer hits its usage limit, whether
-reviewers may check facts online, whether a [judge](configuration.md#judge-for-code-disputes) settles code disputes, and
-whether the current project is reviewed. Choose with the up and down arrows, change with left and right, press Enter to type a model name, and save with `s`. Settings the screen does not offer, such as
-separate reviewers per agent, stay as they are in `~/.config/cross-agent-review/config.json`; the screen says where they
-apply. In a terminal that cannot show it, the same command asks questions instead.
+One screen shows [how many reviewers](configuration.md#one-reviewer-two-or-two-and-a-judge) check your work, their models and
+effort, the backup used when a reviewer hits its usage limit, whether reviewers may check facts online, and whether the
+current project is reviewed. Choose with the up and down arrows, change with left and right, press Enter to type a model
+name, and save with `s`. Settings the screen does not offer, such as separate reviewers per agent, stay as they are in
+`~/.config/cross-agent-review/config.json`; the screen says where they apply. In a terminal that cannot show it, the same
+command asks questions instead.
 
 Rerun `npx --yes cross-agent-review` to update; Enter keeps your current reviewers. Use `--version` to see both the installer and installed skill versions.
 
@@ -44,13 +45,14 @@ ask for it: `Use cross-agent-review to review this plan.`
 
 Both reviewers read a plan at the same time, without seeing each other's findings. For code, the Challenger checks the
 Lead's findings and looks for missed problems. Your agent verifies every claim either way and settles what the reviewers
-disagree on, unless you turn on a [judge](configuration.md#judge-for-code-disputes) to rule on that first. If the right fix
-depends on a product decision, it can ask you first.
+disagree on, unless you chose a [judge](configuration.md#one-reviewer-two-or-two-and-a-judge) to rule on that first. If the
+right fix depends on a product decision, it can ask you first. With one reviewer, that reviewer reads the plan or the code
+and your agent rules on everything it finds.
 
 A change that only touches docs or tests gets one reviewer in its first round. If your agent then only edits docs after a
 review without blocking problems, there is no other round.
 
-A plan's score is the lower of the two reviewers' scores. Its review ends when:
+A plan's score is the lower of the two reviewers' scores, or the only reviewer's. Its review ends when:
 
 - it scores 8 or more out of 10 with no blocking findings, and your agent's only edits address non-blocking feedback or
   clarify assumptions that were settled;
@@ -79,9 +81,21 @@ npx --yes cross-agent-review review https://github.com/OWNER/REPO/pull/123 --dry
 Both use your model quota, and your agent hasn't verified these findings. Without `--dry-run`, the second command posts one
 comment review on GitHub.
 
+With one reviewer and without `--dry-run`, findings aren't posted at first, because no second reviewer has checked them. The
+command prints them, with another command that posts only the ones you or your agent confirm. A review without findings is
+posted right away.
+
+```sh
+npx --yes cross-agent-review review https://github.com/OWNER/REPO/pull/123 --confirm REVIEW-ID:F1,F3
+```
+
+Use the ID it printed, and `none` in place of the findings if none of them hold up. A new push to the pull request needs a new
+review.
+
 For a pull request from someone you don't know, use `--dry-run` only. Reviewers can read files outside the project, and a pull
 request can try to talk them into quoting one. A review that contains a key in a known format isn't posted, but the check
 can't recognize every secret. Posting also runs the reviewers again, so a clean dry run doesn't vouch for the posted text.
+`--confirm` is different: it runs nothing again and posts the findings as they were printed.
 
 ## Upgrade from cross-debate
 

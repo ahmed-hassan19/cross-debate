@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { parse } from '@rainbowatcher/toml-edit-js';
 import { install, prepareInstall, applyInstall, mergeCodex } from '../bin/cross-agent-review.mjs';
-import { chooseReviewers, proposeDefaultConfig } from '../skills/cross-agent-review/scripts/setup.mjs';
+import { chooseReviewers, defaultReviewers, proposeDefaultConfig, reviewerWarnings } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { shellQuote, resetOpencodeMajor } from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import { makeFakeBin } from './helpers/fake-cli.mjs';
 import { git, makeTmp } from './helpers/repo.mjs';
@@ -25,17 +25,24 @@ const json = file => JSON.parse(read(file));
 const CANCEL = Symbol('cancel');
 /**
  * A scripted installer: `keys` answer its question, `answers` its other prompts. Any prompt left without an answer fails,
- * except the reviewer choice after `c`. Keeps the notes by title and in order, and which keys each question offered.
+ * except the reviewer choice after `c`. The question for the number of reviewers gets `mode`. Keeps the notes by title and
+ * in order, which keys each question offered, and what the mode question preselected.
  */
-function wizard(keys, answers = {}) {
+function wizard(keys, { mode = 'pair', ...answers } = {}) {
   const ui = {
-    notes: {}, shown: [], offered: [], intro() {}, outro() {}, log: { info() {} }, isCancel: value => value === CANCEL,
+    notes: {}, shown: [], offered: [], modes: [], intro() {}, outro() {}, log: { info() {} }, isCancel: value => value === CANCEL,
     note: (text, title) => { ui.notes[title] = text; ui.shown.push(text); }, cancel: message => assert.fail(message),
     key: async question => { ui.offered.push(question.keys); return keys.shift() ?? assert.fail('the question came back once too often'); },
-    ...(keys.includes('c') ? { select: async () => 'default' } : {}), ...answers,
+    select: keys.includes('c') ? async () => 'default' : async ({ message }) => assert.fail(message), ...answers,
   };
-  return ui;
+  return { ...ui, select: withMode(ui.select, mode, ui.modes) };
 }
+/** Answers the question for the number of reviewers with `mode`, and passes every other one on. */
+const withMode = (select, mode, asked = []) => async (options) => {
+  if (options.message !== 'How many reviewers should check your work?') return select(options);
+  asked.push(options.initialValue);
+  return mode;
+};
 /** Puts these programs on the installer's PATH. */
 const addClis = scripts => makeFakeBin(home, scripts);
 const removeClis = (...names) => { for (const name of names) fs.rmSync(path.join(home, 'bin', name)); };
@@ -64,15 +71,102 @@ afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('a first installation asks one question, and quitting there leaves the fresh home untouched', async () => {
+test('a first installation asks for the number of reviewers, then one question, and quitting at either leaves the fresh home untouched', async () => {
   let cancelled = '';
+  assert.equal(await install(wizard([], { mode: CANCEL, cancel: message => { cancelled = message; } }), home), 0);
+  assert.match(cancelled, /Cancelled/);
+  assert.deepEqual(fs.readdirSync(home), ['bin']);
   const ui = wizard([CANCEL], { cancel: message => { cancelled = message; } });
   assert.equal(await install(ui, home), 0);
-  assert.deepEqual(ui.offered, [['enter', 'c', 'd']]);
+  assert.deepEqual([ui.modes, ui.offered], [['pair'], [['enter', 'c', 'd']]], 'two reviewers are preselected');
   assert.match(ui.shown[0], /^Your agents {3}Claude Code, Codex\nLead {10}Claude Code, its default model\nChallenger {4}Codex, its default model$/m);
   assert.match(ui.shown[0], /use your Claude Code and Codex quota\.\nStop them in one project with: npx --yes cross-agent-review off/);
   assert.match(cancelled, /Cancelled/);
   assert.deepEqual(fs.readdirSync(home), ['bin']);
+});
+
+test('one reviewer is one that the user does not code with, and the summary says when an agent reviews its own work', async () => {
+  for (const [agent, reviewer, own] of [['claude', 'codex', 'Codex'], ['codex', 'claude', 'Claude Code']]) {
+    fs.rmSync(config, { force: true });
+    let asked;
+    const ui = wizard(['enter'], { mode: 'single', select: async (options) => { asked = options; return agent; } });
+    assert.equal(await install(ui, home), 0);
+    assert.match(asked.message, /^Which agent do you code with most\?/);
+    assert.deepEqual([asked.initialValue, asked.options.map(option => option.label)], ['claude', ['Claude Code', 'Codex']]);
+    assert.deepEqual(json(config), { version: nativeCfg.version, lead: { cli: reviewer }, mode: 'single' });
+    assert.match(ui.shown[0], new RegExp(`^Reviewer {6}${own}, its default model$`, 'm'));
+    assert.doesNotMatch(ui.shown[0], /Lead|Challenger|same model/);
+    assert.match(ui.shown[0], new RegExp(`use your ${own} quota`));
+    assert.match(ui.shown[0], new RegExp(`When you work in ${own}, it reviews its own work, in a separate session\\.`));
+    // Undo the installation, so that the next one asks again.
+    for (const dir of ['.agents', '.claude', '.codex', 'state']) fs.rmSync(path.join(home, dir), { recursive: true, force: true });
+  }
+  assert.match(reviewerWarnings({ mode: 'single', lanes: { 'review-main': { implementer: 'native', provider: 'other' } } }, ['other'])[0], /^When you work in another agent, it reviews its own work/);
+  removeClis('codex');
+  const alone = wizard(['enter'], { mode: 'single' });
+  fs.rmSync(config);
+  assert.equal(await install(alone, home), 0, 'with one reviewer CLI there is nothing to ask');
+  assert.deepEqual(json(config).lead, { cli: 'claude' });
+});
+
+test('a third CLI becomes the judge; without one, setup asks for a judge that is another model', async () => {
+  addClis({ agy: '#!/bin/sh\n' });
+  let ui = wizard(['enter'], { mode: 'judge' });
+  assert.equal(await install(ui, home), 0);
+  assert.deepEqual(json(config), { version: nativeCfg.version, lead: { cli: 'claude' }, challenger: { cli: 'codex' }, judge: { cli: 'agy' } });
+  assert.match(ui.shown[0], /^Lead {10}Claude Code, .*\nChallenger {4}Codex, .*\nJudge {9}Antigravity, its default model$/m);
+  assert.match(ui.shown[0], /use your Claude Code, Codex, and Antigravity quota/);
+
+  removeClis('agy'); fs.rmSync(config);
+  const asked = [];
+  ui = wizard(['enter'], {
+    mode: 'judge',
+    select: async (options) => { asked.push(options); return options.message.includes('which CLI') ? 'claude' : 'other'; },
+    text: async ({ message, validate }) => { if (!message.includes('model')) return ''; assert.equal(validate('opus'), undefined); return 'opus'; },
+  });
+  assert.equal(await install(ui, home), 0);
+  assert.match(asked[0].message, /^Judge: which CLI\? A third model works best here\./);
+  assert.match(asked[1].message, /^Judge model\. Another reviewer uses Claude Code's default model, which could be one of these$/);
+  assert.ok(!asked[1].options.some(option => option.value === 'default'), 'the default would be the model the Lead uses');
+  assert.deepEqual(json(config).judge, { cli: 'claude', model: 'opus' });
+  assert.match(ui.shown[0], /^Judge {9}Claude Code, opus$/m);
+});
+
+test('the questions for another choice start from the current mode and keep the reviewers it does not use', async () => {
+  const judge = { cli: 'claude', model: 'opus' };
+  const choose = (current, mode, ...choices) => {
+    const asked = [], taken = [];
+    const text = async ({ message, validate }) => { if (message.includes('model')) taken.push(validate('sonnet'), validate('default')); return message.includes('model') ? 'haiku' : ''; };
+    return chooseReviewers({ isCancel: () => false, select: withMode(async () => choices.shift(), mode, asked), text }, { available: ['claude', 'codex'], current, agents: ['claude'] })
+      .then(chosen => ({ chosen, asked, taken }));
+  };
+  const saved = { ...nativeCfg, judge };
+  assert.deepEqual(await choose(saved, 'judge', 'default'), { chosen: saved, asked: ['judge'], taken: [] });
+  assert.deepEqual((await choose(saved, 'single', 'default')).chosen, { ...saved, mode: 'single' });
+  assert.deepEqual((await choose(saved, 'single', 'custom', 'codex', 'default', 'same')).chosen, { ...saved, lead: { cli: 'codex' }, mode: 'single' });
+  const custom = await choose({ ...nativeCfg, mode: 'single', lanes: { 'review-final': judge } }, 'judge',
+    'custom', 'claude', 'sonnet', 'codex', 'default', 'same', 'claude', 'other');
+  assert.deepEqual(custom.chosen, { version: nativeCfg.version, lead: { cli: 'claude', model: 'sonnet' }, challenger: { cli: 'codex' }, judge: { cli: 'claude', model: 'haiku' } }, 'a judge chosen here replaces the one under lanes');
+  assert.match(custom.taken[0], /already uses this model/);
+  const unnamed = await choose({ ...nativeCfg, mode: 'single' }, 'judge', 'custom', 'claude', 'default', 'codex', 'default', 'same', 'claude', 'other');
+  assert.match(unnamed.taken[1], /already uses this model/, 'the word default means the model of a reviewer without one');
+});
+
+test('the proposal keeps what is there and only fills what the mode misses', async () => {
+  const native = { cli: 'native', provider: 'claude', model: 'opus' };
+  const { config: proposed } = proposeDefaultConfig(['claude', 'codex'], { version: nativeCfg.version, lead: native });
+  assert.deepEqual(proposed.challenger, { cli: 'codex' }, 'the agent already starts Claude Code as the Lead');
+  const free = (current, mode) => proposeDefaultConfig(['claude', 'codex', 'agy'], { version: nativeCfg.version, ...current }, { mode }).config;
+  assert.deepEqual(free({ mode: 'single', lead: { cli: 'claude' }, judge: { cli: 'codex' } }, 'judge').challenger, { cli: 'agy' }, 'the judge already uses codex');
+  assert.deepEqual(free({ challenger: { cli: 'claude' } }).lead, { cli: 'codex' });
+  const half = { version: nativeCfg.version, lanes: { 'review-main': { cli: 'claude', model: 'opus' } }, challenger: { cli: 'codex' } };
+  const silent = { isCancel: () => false, select: async ({ message }) => assert.fail(message) };
+  assert.deepEqual(await defaultReviewers(silent, { available: ['claude', 'codex'], current: half, agents: ['claude'] }), { ...half, lead: { cli: 'claude', model: 'opus' } }, 'the reviewer of one lane also gets the other one');
+  let label;
+  const ui = { isCancel: () => false, select: withMode(async ({ options }) => { label = options[0].label; return 'default'; }, 'judge') };
+  const chosen = await chooseReviewers(ui, { available: ['claude', 'codex', 'agy'], current: nativeCfg, agents: ['claude'] });
+  assert.equal(label, 'Keep my current reviewers and add what is missing');
+  assert.deepEqual(chosen, { ...nativeCfg, judge: { cli: 'agy' } });
 });
 
 test('one key installs for every agent found, and details lists the files and asks again', async () => {
@@ -255,7 +349,7 @@ test('the default reviewer option says what it would use', async () => {
     [['claude', 'codex'], nativeCfg, 'Keep my current reviewers'],
   ]) {
     let label;
-    await chooseReviewers({ isCancel: () => false, select: async ({ options }) => { label = options[0].label; return 'default'; } }, { available, current: { version: nativeCfg.version, ...current } });
+    await chooseReviewers({ isCancel: () => false, select: withMode(async ({ options }) => { label = options[0].label; return 'default'; }, 'pair') }, { available, current: { version: nativeCfg.version, ...current } });
     assert.equal(label, expected);
   }
 });
@@ -507,7 +601,7 @@ test('the settings screen opens in a terminal, saves, and gives the terminal bac
   const entry = path.resolve('skills/cross-agent-review/scripts/debate.mjs');
   const [down, right, footer] = ['\x1b[B', '\x1b[C', 'q quit'];
   const output = await inTerminal(`"${process.execPath}" "${entry}" settings; echo "exit $?"; ${sttyTool} -a`, [
-    [footer, down], [footer, '\r'], ['Lead model (Enter keeps', 'opus\n'], [footer, down], [footer, right + right], [footer, 's'],
+    [footer, down], [footer, down], [footer, '\r'], ['Lead model (Enter keeps', 'opus\n'], [footer, down], [footer, right + right], [footer, 's'],
   ]);
   assert.match(output, /Saved to .*config\.json\r?\nexit 0/);
   assert.deepEqual(json(config).lead, { cli: 'claude', model: 'opus', effort: 'medium' });
@@ -515,7 +609,7 @@ test('the settings screen opens in a terminal, saves, and gives the terminal bac
   const modes = output.slice(output.indexOf('exit 0'));
   for (const mode of ['icanon', 'echo', 'isig']) assert.match(modes, new RegExp(`(?<![-\\w])${mode}\\b`), `${mode} must be back on`);
   // Ctrl-C arrives as a key while the screen is open, and must not leave the terminal silent either.
-  const cancelled = await inTerminal(`"${process.execPath}" "${entry}" settings; echo "exit $?"; ${sttyTool} -a`, [[footer, right], [footer, '\x03']]);
+  const cancelled = await inTerminal(`"${process.execPath}" "${entry}" settings; echo "exit $?"; ${sttyTool} -a`, [[footer, down], [footer, right], [footer, '\x03']]);
   assert.match(cancelled, /No settings changed\.\r?\nexit 0/);
   assert.match(cancelled.slice(cancelled.indexOf('exit 0')), /(?<![-\w])echo\b/);
   assert.equal(json(config).lead.cli, 'claude');
@@ -524,7 +618,7 @@ test('the settings screen opens in a terminal, saves, and gives the terminal bac
 test('in a terminal, single keys go from the question to the settings screen and back, and Enter installs', { skip: !scriptTool && 'needs the script command' }, async () => {
   const [question, agents, screen] = ['q quit', 'or q to cancel', 'q cancel'];
   const output = await inTerminal(`"${process.execPath}" "${path.resolve('bin/cross-agent-review.mjs')}"; echo "exit $?"; ${sttyTool} -a`, [
-    [question, 'c'], [agents, '1\n'], [screen, '\x1b[C'], [screen, 's'],
+    ['default 2, q to cancel', '\n'], [question, 'c'], [agents, '1\n'], [screen, '\x1b[B'], [screen, '\x1b[C'], [screen, 's'],
     [question, 'c'], [agents, '\n'], [screen, 'q'],
     [question, '\r'],
   ]);

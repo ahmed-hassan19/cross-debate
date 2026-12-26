@@ -7,9 +7,42 @@ Cross-Agent Review supports four built-in read-only reviewer CLIs: `claude`, `co
 Your seat is your host coding agent, or `other` for an [agent without its own setup](setup.md#agents-without-their-own-setup).
 Your agent can also [start reviewers itself](#native-reviewers).
 
-The installer configures two top-level roles: `lead` (`review-main` and `plan-debate`) and `challenger`
-(`review-debate` and `plan-main`). The settings screen changes these two. To use other reviewers for plans, for code or for
-one host, set them under `lanes` in the file; the screen names them and leaves them as they are.
+## One reviewer, two, or two and a judge
+
+The first installation asks how many reviewers should check your work. You can change it later in the
+[settings screen](setup.md#change-settings-or-turn-reviews-off-for-a-project), or with `mode` in `config.json`:
+
+| `mode` | Plans | Local commits | GitHub pull requests |
+|---|---|---|---|
+| `single` | the Lead | the Lead; your agent rules on every finding | the Lead; your agent confirms findings before they are posted |
+| `pair` (recommended) | both reviewers | both; your agent settles what they disagree on | both; the Lead makes the final call |
+| `judge` | both; your agent can ask the judge about a dispute | both; the judge settles what they disagree on | both; the judge makes the final call |
+
+One reviewer uses the least quota, but nothing challenges its findings except your agent. It is the same reviewer whichever
+agent wrote the code, so choose a CLI you don't code with. Setup suggests one, and warns you when an agent would review its
+own work.
+
+The judge should be a third model. If it is the same model as the Lead or the Challenger, it rules on its own findings.
+On local commits it runs only when there is something to settle: the Challenger rejected a finding or added one, or the two
+disagree on whether an earlier blocking problem is fixed. On pull requests it runs whenever there are findings.
+
+```json
+{
+  "version": "cross-agent-review.config.v1",
+  "lead": { "cli": "claude" },
+  "challenger": { "cli": "codex" },
+  "judge": { "cli": "opencode", "model": "provider/model-id" }
+}
+```
+
+You can leave `mode` out. A file that names a judge then means `judge`, and any other file means `pair`. Reviewers that the
+mode doesn't use stay in the file, so switching back restores them. Versions before 1.0 reject a file with `mode` or `judge`.
+
+## Roles and lanes
+
+`lead` fills the lanes `review-main` and `plan-debate`, `challenger` fills `review-debate` and `plan-main`, and `judge` fills
+`review-final` and `plan-judge`. To use other reviewers for plans, for code or for one host, set them under `lanes` in the
+file; the settings screen names them and leaves them as they are.
 
 | Lane | Default role | Purpose |
 |---|---|---|
@@ -17,10 +50,10 @@ one host, set them under `lanes` in the file; the screen names them and leaves t
 | `plan-main-<seat>` | Challenger | Overrides the primary plan reviewer for one host |
 | `plan-debate` | Lead reviewer | Secondary plan reviewer |
 | `plan-debate-<seat>` | Lead reviewer | Overrides the secondary plan reviewer for one host |
-| `plan-judge` | Optional advisor | Explicit plan-dispute escalation; shared across hosts |
-| `review-main` | Lead reviewer | Main code/PR reviewer (and the judge unless `review-final` is set) |
+| `plan-judge` | Judge | Advises on a plan dispute when your agent asks; shared across hosts |
+| `review-main` | Lead reviewer | Main code/PR reviewer, which also makes the final call on PRs without a judge |
 | `review-debate` | Challenger | Challenges code/PR findings and can add findings |
-| `review-final` | Optional judge | Judges what the two code/PR reviewers disagree on |
+| `review-final` | Judge | Rules on what the two code/PR reviewers disagree on |
 
 Give the Lead reviewer your strongest deep-thinking model with high effort, since it carries the heaviest review load.
 Give the Challenger a capable model from a different family; a lighter model saves quota, though very small models
@@ -52,7 +85,7 @@ npx --yes cross-agent-review setup doctor
 
 Configuration is global-only. Project-local `.delegate/config.json` and `.cross-agent-review/config.json` files are ignored.
 
-Inside `config.json`, explicit entries under `lanes` override the lanes expanded from `lead` and `challenger`.
+Inside `config.json`, explicit entries under `lanes` override the lanes expanded from `lead`, `challenger` and `judge`.
 For each plan pass, `<lane>-<seat>` wins by presence over its shared lane (`plan-main` or `plan-debate`);
 a broken seat override fails preflight instead of falling back to the shared lane.
 
@@ -68,7 +101,6 @@ a broken seat override fails preflight instead of falling back to the shared lan
 | `config.json` `options.incrementalCodeReview` (`DEBATE_INCREMENTAL_CODE_REVIEW`) | Review small non-contract Round 2+ code amendments incrementally with `.debate-review/round-delta.patch` (`false` by default; set `true` or `DEBATE_INCREMENTAL_CODE_REVIEW=1` to enable) |
 | `config.json` `options.webLookup` (`DEBATE_WEB_LOOKUP`) | Let reviewers check outside facts online ([what each may do](../skills/cross-agent-review/references/operations.md#web-lookup); `true` by default; set `false` or `DEBATE_WEB_LOOKUP=0` to disable) |
 | `config.json` `options.nativeReviewers` | Inside T3 Code and Orca, let your agent start the reviewers itself ([native reviewers](#native-reviewers); `false` by default) |
-| `config.json` `options.codeReviewJudge` | Let a third review settle what the two reviewers of a local code review disagree on ([judge](#judge-for-code-disputes); `false` by default, `true` when `review-final` is set) |
 | `DEBATE_INLINE_OPENCODE` | Inline `.debate-review/` inputs into OpenCode code-review prompts (`false` by default to avoid re-billing uncached turns; set `1` or `true` to enable) |
 | `~/.cache/debate-review/` | Standalone PR and local review artifacts |
 
@@ -82,7 +114,10 @@ A timeout or a bad response doesn't switch models. Each new round starts with yo
 
 The [settings screen](setup.md#change-settings-or-turn-reviews-off-for-a-project) sets one backup. For more control, edit
 `config.json`: `fallbackByCli` backs up every reviewer of a CLI, `fallbackLanes` a single lane, and `fallbacks` can sit
-directly on `lead`, `challenger` or an entry under `lanes`.
+directly on `lead`, `challenger`, `judge` or an entry under `lanes`. When the judge reaches its limit, backups that are the
+same model as one of the two reviewers are skipped, so that no backup judges findings it wrote itself. Reviews of GitHub pull
+requests replace a judge that your agent starts with one of its backups in the same way. If all of them are the same model as
+a reviewer, the first one judges anyway, and the review warns you.
 
 ```json
 {
@@ -127,39 +162,19 @@ Native reviewers are less strict than background ones:
 If your agent can't start a reviewer, the review runs in the background when that CLI is installed.
 Versions before 1.0 reject a config file that contains these settings.
 
-## Judge for plan disputes
+## Judge for plan disputes only
 
-Add `plan-judge` under `lanes` to enable explicit plan-dispute escalation:
+In judge mode the judge also advises on plan disputes. To use another model for those, or to have a plan judge without one
+for code, add `plan-judge` under `lanes`:
 
 ```json
 "plan-judge": { "cli": "opencode", "model": "provider/model-id", "variant": "high" }
 ```
 
-`plan-judge` has no seat overrides. When absent or when its CLI is missing, `setup doctor` prints an optional warning
-and does not block installation or normal reviews. Malformed entries still fail config loading.
+`plan-judge` has no seat overrides. When it is absent or its CLI is missing, `setup doctor` prints a warning and normal
+reviews still run. Malformed entries fail config loading.
 Judge usage is counted once under stage `judge` with its own attempt and failure counters. Served model stays
 `null` without explicit runtime evidence.
-
-## Judge for code disputes
-
-Your agent rules on every finding of a local code review, including the ones the two reviewers disagree on. You can have
-a third review settle those first. It is off by default, because it takes more time and tokens. Turn it on with **Judge
-code disputes** in the [settings screen](setup.md#change-settings-or-turn-reviews-off-for-a-project), or in `config.json`:
-
-```json
-"options": { "codeReviewJudge": true }
-```
-
-The judge runs only when the second reviewer rejects a finding or adds one, or when the two disagree on whether an earlier
-blocking problem is fixed. The `review-main` reviewer does it, or the backup that stood in for it. To use another one, add
-`review-final` under `lanes`, which also turns the judge on:
-
-```json
-"review-final": { "cli": "claude", "model": "opus", "effort": "high" }
-```
-
-Reviews of GitHub pull requests and `review --local` always end with this third review when there is something to settle,
-because no agent rules on their findings. Versions before 1.0 reject a config file that contains `codeReviewJudge`.
 
 Claude's native permission allowlist matches literal paths; `setup hooks --agent claude` prints entries for both
 the invoked catalog path and its resolved path. Workflow details live in [operations](../skills/cross-agent-review/references/operations.md).

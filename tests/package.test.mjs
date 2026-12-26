@@ -115,7 +115,7 @@ test('packed skill installs outside the checkout and runs without npm dependenci
     import assert from 'node:assert/strict';
     const { install } = await import(${JSON.stringify(pathToFileURL(entrypoint).href)});
     const ui = { intro() {}, note() {}, outro() {}, log: { info() {} }, isCancel: () => false,
-      key: async () => 'enter', cancel: message => assert.fail(message) };
+      select: async ({ initialValue }) => initialValue, key: async () => 'enter', cancel: message => assert.fail(message) };
     assert.equal(await install(ui, process.cwd()), 0);
   `], { cwd: project, env });
   const installed = path.join(home, '.agents/skills/cross-agent-review');

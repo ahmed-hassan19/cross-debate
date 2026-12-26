@@ -9,6 +9,9 @@ import {
   loadGlobalConfig,
   writeConfigAtomic,
   globalConfigPath,
+  isSameReviewer,
+  modeOf,
+  withMode,
 } from '../skills/cross-agent-review/scripts/lib/config.mjs';
 import { makeTmp } from './helpers/repo.mjs';
 
@@ -42,6 +45,10 @@ test('parseConfigDocument validates cross-agent-review.config.v1 schema and reje
     ['unknown option key', { options: { extra: true } }, /unknown key/],
     ['non-boolean option', { options: { planSessionReuse: 'true' } }, /must be a boolean/],
     ['non-string plugin', { opencodeKeepPlugins: [123] }, /array of paths/],
+    ['unknown mode', { mode: 'three' }, /mode must be one of: single, pair, judge/],
+    ['broken judge', { judge: { cli: 'opencode' } }, /judge: opencode requires model/],
+    ['judge mode without a judge', { mode: 'judge', lead: { cli: 'claude' }, challenger: { cli: 'codex' } }, /mode "judge" needs a judge/],
+    ['the option that mode replaced', { options: { codeReviewJudge: true } }, /unknown key "codeReviewJudge"/],
   ]) {
     const parsed = parseConfigDocument(JSON.stringify({ version: CONFIG_VERSION, ...document }), label);
     assert.equal(parsed.ok, false, `expected failure for ${label}`);
@@ -110,4 +117,42 @@ test('settings come from XDG_CONFIG_HOME: empty without a file, then the file of
   assert.deepEqual(reviewers(), [true, 'codex', 'claude'], 'a broken old file no longer matters');
   fs.rmSync(file);
   assert.throws(() => loadGlobalConfig(), error => error.message.includes(legacy), 'the message names the file that was read');
+});
+
+test('a config without a mode keeps two reviewers, or adds the judge it names; withMode writes only what the file does not already mean', () => {
+  const [lead, challenger, judge] = [{ cli: 'claude' }, { cli: 'codex' }, { cli: 'agy' }];
+  const pair = { version: CONFIG_VERSION, lead, challenger };
+  for (const [doc, expected] of [
+    [null, 'pair'], [pair, 'pair'], [{ ...pair, judge }, 'judge'], [{ ...pair, lanes: { 'review-final': judge } }, 'judge'],
+    [{ ...pair, lanes: { 'plan-judge': judge } }, 'pair'], [{ ...pair, judge, mode: 'pair' }, 'pair'], [{ ...pair, mode: 'single' }, 'single'],
+  ]) {
+    assert.equal(modeOf(doc), expected, JSON.stringify(doc));
+    assert.equal(materializeConfig(doc).mode, expected, JSON.stringify(doc));
+  }
+  assert.deepEqual(withMode({ ...pair, mode: 'single' }, 'pair'), pair);
+  assert.deepEqual(withMode({ ...pair, judge }, 'judge'), { ...pair, judge });
+  assert.deepEqual(withMode({ ...pair, judge }, 'pair'), { ...pair, judge, mode: 'pair' }, 'the judge is kept for switching back');
+});
+
+test('two reviewers are the same when only their effort differs, however the config writes it', () => {
+  const same = [[{ cli: 'claude' }, { implementer: 'claude', dials: {} }], [{ cli: 'opencode', model: 'p/m#high' }, { implementer: 'opencode', model: 'p/m', variant: 'low' }],
+    [{ cli: 'codex', effort: 'low' }, { cli: 'codex', effort: 'high' }], [{ cli: 'native', provider: 'claude', model: 'opus' }, { cli: 'claude', model: 'opus' }]];
+  for (const [a, b] of same) assert.equal(isSameReviewer(a, b), true, JSON.stringify([a, b]));
+  for (const [a, b] of [[{ cli: 'opencode', model: 'p/m#high' }, { cli: 'opencode', model: 'p/n#high' }], [{ cli: 'claude' }, { cli: 'codex' }], [{ cli: 'claude' }, undefined]]) assert.equal(isSameReviewer(a, b), false, JSON.stringify([a, b]));
+});
+
+test('the judge has its lane in every mode, plans only use it in judge mode, and an explicit lane wins', () => {
+  const doc = { version: CONFIG_VERSION, lead: { cli: 'claude' }, challenger: { cli: 'codex' }, judge: { cli: 'agy', model: 'j', fallbacks: ['backup'] } };
+  const [agy, codex] = [{ implementer: 'agy', source: 'global', model: 'j' }, { implementer: 'codex', source: 'global' }];
+  const { lanes, settings } = materializeConfig(doc);
+  assert.deepEqual([lanes['review-final'], lanes['plan-judge']], [agy, agy]);
+  assert.deepEqual(settings.fallbackLanes, { 'review-final': ['backup'] }, 'a plan judge has no automatic backup');
+  assert.deepEqual(materializeConfig({ ...doc, lanes: { 'plan-judge': { cli: 'codex' } } }).lanes['plan-judge'], codex);
+  const { 'review-final': final, 'plan-judge': plan } = materializeConfig({ ...doc, judge: undefined, lanes: { 'review-final': { cli: 'codex' } } }).lanes;
+  assert.deepEqual([final, plan], [codex, codex], 'a judge from before modes also settles plans');
+  const { 'review-final': codeOnly, 'plan-judge': kept } = materializeConfig({ ...doc, lanes: { 'review-final': { cli: 'codex' } } }).lanes;
+  assert.deepEqual([codeOnly, kept], [codex, agy], 'another judge for code leaves the one for plans');
+  for (const mode of ['pair', 'single']) {
+    assert.deepEqual(Object.keys(materializeConfig({ ...doc, mode }).lanes).sort(), ['plan-debate', 'plan-main', 'review-debate', 'review-final', 'review-main'], `${mode}: a backup may name any role's lane`);
+  }
 });

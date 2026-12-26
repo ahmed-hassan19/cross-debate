@@ -2,26 +2,25 @@
 // `runScreen` connects them to the terminal, and the caller decides what saving means.
 import os from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { AGY_MODEL_EFFORT, CLAUDE_EFFORT, materializeConfig, parseConfigDocument, validateReviewerSpec } from './config.mjs';
-import { planLaneNames } from './common.mjs';
+import { AGY_MODEL_EFFORT, CLAUDE_EFFORT, MODES, ROLE_LANES, isSameReviewer, materializeConfig, modeOf, parseConfigDocument, rolesOf, validateReviewerSpec, withMode } from './config.mjs';
+import { planBaseLanes, planLaneNames } from './common.mjs';
 import { agyEfforts, modelMenu } from './model-catalog.mjs';
 import { readKey, readLine, withRawMode } from './prompt.mjs';
-import { HOST_LABELS, REVIEWER_LABELS } from '../setup.mjs';
+import { HOST_LABELS, MODE_LABELS, REVIEWER_LABELS, proposeDefaultConfig, reviewerWarnings } from '../setup.mjs';
 
-const ROLES = { lead: 'Lead', challenger: 'Challenger' };
-const LANES = { lead: ['review-main', 'plan-debate'], challenger: ['review-debate', 'plan-main'] };
+const ROLES = { lead: 'Lead', challenger: 'Challenger', judge: 'Judge' };
 const DEFAULT = 'default';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const NOT_ISOLATED = 'These reviewers use your own settings and permissions, and are not isolated.';
-const JUDGE = 'A third review settles code findings that the two reviewers disagree on.';
+const JUDGE = 'The judge settles what the two reviewers disagree on. It has to be another model.';
 const plain = name => name.replace(' (experimental)', '');
 /** The end of a long path, so that the label it is in leaves room for the values. */
 const short = file => (file.length > 24 ? `…${file.slice(-23)}` : file);
 const tilde = file => (file.startsWith(`${os.homedir()}/`) ? `~${file.slice(os.homedir().length)}` : file);
 
 /** `project` is { path, enabled } or null outside Git. A proposal is for the installer, which writes the result itself. */
-export function createState({ config, clis, catalogs = {}, apps = [], project = null, proposal = false }) {
-  return { saved: config, config, clis, catalogs, apps, project: proposal ? null : project, reviewProject: project?.enabled,
+export function createState({ config, clis, catalogs = {}, apps = [], agents = [], project = null, proposal = false }) {
+  return { saved: config, config, clis, catalogs, apps, agents, filled: {}, project: proposal ? null : project, reviewProject: project?.enabled,
     followsOther: backupOf(config) === 'other',
     proposal, row: 0, typing: false, confirmQuit: false, message: '', done: null };
 }
@@ -31,8 +30,9 @@ export const configChanged = state => !isDeepStrictEqual(state.config, state.sav
 // ---------- values ----------
 
 /** Each CLI's backup is the other role's reviewer. Null when that is no backup, or cannot run in the background. */
-function otherReviewer({ lead, challenger }) {
-  if (!lead || !challenger || lead.cli === challenger.cli || [lead.cli, challenger.cli].includes('native')) return null;
+function otherReviewer(config) {
+  const { lead, challenger } = config;
+  if (modeOf(config) === 'single' || !lead || !challenger || lead.cli === challenger.cli || [lead.cli, challenger.cli].includes('native')) return null;
   const spec = ({ fallbacks, ...rest }) => rest;
   return { [lead.cli]: [spec(challenger)], [challenger.cli]: [spec(lead)] };
 }
@@ -49,6 +49,18 @@ function withReviewer(state, role, spec) {
   // hand stays as it is.
   return { ...state, config: state.followsOther ? withBackup(config, otherReviewer(config)) : config };
 }
+/**
+ * Another mode fills the roles it misses. A role that only an earlier mode filled in goes again unless somebody changed
+ * it, so that going back leaves the file as it was.
+ */
+function withChosenMode(state, mode) {
+  const before = Object.fromEntries(Object.entries(state.config).filter(([role, spec]) => !isDeepStrictEqual(spec, state.filled[role])));
+  // Without a reviewer CLI there is nothing to propose; the role stays empty and blocks saving.
+  const proposed = state.clis.length ? proposeDefaultConfig(state.clis, before, { mode, agent: state.agents[0] }).config : withMode(before, mode);
+  const config = mode === state.saved.mode ? { ...proposed, mode } : proposed;
+  const filled = Object.fromEntries(Object.entries(config).filter(([role]) => role in ROLES && !before[role]));
+  return { ...state, filled, message: mode === 'judge' ? JUDGE : '', config: state.followsOther ? withBackup(config, otherReviewer(config)) : config };
+}
 /** Going back to what the file says leaves the file as it was, instead of spelling out the default. */
 function withOption(state, key, value, byDefault) {
   const { [key]: _, ...options } = state.config.options ?? {};
@@ -56,9 +68,6 @@ function withOption(state, key, value, byDefault) {
   const { options: __, ...config } = state.config;
   return { ...state, config: Object.keys(options).length || state.saved.options ? { ...config, options } : config };
 }
-
-/** Naming the judge's reviewer turns it on, unless the option says otherwise. */
-const judgeByDefault = config => Boolean(config.lanes?.['review-final']);
 
 // ---------- rows ----------
 
@@ -86,7 +95,7 @@ function reviewerRows(state, role) {
   });
   const reviewer = {
     id: `${role}.cli`, label: 'Reviewer', value: cli, options: unique([...state.clis, started?.cli, cli]),
-    text: value => (!value ? 'not set' : value === 'native' ? `started by your agent (${(spec.cli === 'native' ? spec : started).provider})` : REVIEWER_LABELS[value]),
+    text: value => (!value ? (role === 'judge' && state.config.lanes?.['review-final'] ? 'set in config.json' : 'not set') : value === 'native' ? `started by your agent (${(spec.cli === 'native' ? spec : started).provider})` : REVIEWER_LABELS[value]),
     // The model and effort belong to the CLI, so they go with it, and come back with the one the file has.
     set: (current, value) => withReviewer(current, role, value === started?.cli ? started : { cli: value, ...(spec.fallbacks ? { fallbacks: spec.fallbacks } : {}) }),
   };
@@ -102,12 +111,13 @@ function reviewerRows(state, role) {
 }
 
 export function settingsRows(state) {
-  const { config } = state;
+  const { config } = state, mode = modeOf(config);
   const toggle = (id, label, value, set) => ({ id, label, value, options: [true, false], text: on => (on ? 'on' : 'off'), set });
   const apps = state.apps.join(' and ');
   const backup = backupOf(config);
   return [
-    ...Object.keys(ROLES).flatMap(role => reviewerRows(state, role).map(row => ({ ...row, group: ROLES[role] }))),
+    { id: 'mode', group: 'Mode', label: 'Who reviews', value: mode, options: MODES, text: value => MODE_LABELS[value], set: withChosenMode },
+    ...rolesOf(mode).flatMap(role => reviewerRows(state, role).map(row => ({ ...row, group: mode === 'single' ? 'Reviewer' : ROLES[role] }))),
     ...[
       {
         id: 'backup', label: 'Backup at usage limit', value: backup,
@@ -116,8 +126,6 @@ export function settingsRows(state) {
         set: (current, value) => ({ ...current, followsOther: value === 'other', config: withBackup(config, { none: null, other: otherReviewer(config), custom: state.saved.fallbackByCli }[value]) }),
       },
       toggle('web', 'Check facts online', config.options?.webLookup !== false, (current, on) => withOption(current, 'webLookup', on, true)),
-      toggle('judge', 'Judge code disputes', config.options?.codeReviewJudge ?? judgeByDefault(config),
-        (current, on) => ({ ...withOption(current, 'codeReviewJudge', on, judgeByDefault(config)), message: on ? JUDGE : '' })),
       ...(apps ? [toggle('native', `Watch reviewers in ${apps}`, config.options?.nativeReviewers === true,
         (current, on) => ({ ...withOption(current, 'nativeReviewers', on, false), message: on ? NOT_ISOLATED : '' }))] : []),
       ...(state.project ? [toggle('project', `Review ${short(tilde(state.project.path))}`, state.reviewProject, (current, on) => ({ ...current, reviewProject: on }))] : []),
@@ -125,37 +133,37 @@ export function settingsRows(state) {
   ];
 }
 
-/** Which reviews do not use the two reviewers above, because `lanes` names others for them. */
+/** Which reviews do not use the reviewers above, because `lanes` names others for them. */
 export function laneNotes(config) {
   if (!config.lanes) return [];
-  const { lanes } = materializeConfig(config);
-  const { lanes: rows } = materializeConfig({ ...config, lanes: undefined });
+  const { mode, lanes } = materializeConfig(config);
+  const { lanes: rows } = materializeConfig({ ...config, mode, lanes: undefined });
   const describe = lane => (lane ? [lane.provider ?? REVIEWER_LABELS[lane.implementer], lane.model].filter(Boolean).join(' ') : 'nobody');
   const note = (what, names, from) => (names.some((name, i) => !isDeepStrictEqual(lanes[name], rows[from[i]]))
     ? [`${what} use ${names.map(name => describe(lanes[name])).join(' and ')}, set in config.json`] : []);
-  const plans = ['plan-main', 'plan-debate'], code = ['review-main', 'review-debate'];
+  const plans = planBaseLanes(mode), code = ['review-main', 'review-debate'].slice(0, plans.length);
+  const disputes = mode !== 'judge' ? [] : isDeepStrictEqual(lanes['review-final'], lanes['plan-judge']) ? [['Disputes', 'review-final']] : [['Code disputes', 'review-final'], ['Plan disputes', 'plan-judge']];
   return [
     ...note('Code reviews', code, code),
     ...note('Plans', plans, plans),
+    ...disputes.flatMap(([what, lane]) => note(what, [lane], [lane])),
     ...Object.entries(HOST_LABELS).flatMap(([host, label]) => {
-      const names = planLaneNames(host, lanes);
+      const names = planLaneNames(host, { lanes, mode });
       return isDeepStrictEqual(names, plans) ? [] : note(`Plans on ${plain(label)}`, names, plans);
     }),
   ];
 }
 
-function warnings({ config: { lead, challenger } }) {
-  const isSame = lead && challenger && lead.cli === challenger.cli && lead.model === challenger.model && lead.provider === challenger.provider;
-  return isSame ? ['Both reviewers use the same model. Two model families catch more.'] : [];
-}
-
 /** Why the settings cannot be saved yet, or null. */
 function problem({ config }) {
+  const { mode, lanes } = materializeConfig(config);
+  const missing = rolesOf(mode).find(role => ROLE_LANES[role].some(lane => !lanes[lane]));
+  if (missing) return mode === 'single' ? 'Choose a reviewer first.' : `Choose a reviewer for ${ROLES[missing]} first.`;
   const parsed = parseConfigDocument(JSON.stringify(config), 'settings');
   if (!parsed.ok) return parsed.error.replace(/^settings: /, '');
-  const { lanes } = materializeConfig(config);
-  const missing = Object.keys(ROLES).find(role => LANES[role].some(lane => !lanes[lane]));
-  return missing ? `Choose a reviewer for ${ROLES[missing]} first.` : null;
+  // One written by hand under `lanes` only gets a warning, so that other settings can still be saved.
+  const repeated = mode === 'judge' && !config.lanes?.['review-final'] && ['lead', 'challenger'].find(role => isSameReviewer(lanes[ROLE_LANES[role][0]], lanes['review-final']));
+  return repeated ? `Choose another model for the Judge: the ${ROLES[repeated]} already uses this one.` : null;
 }
 
 // ---------- keys ----------
@@ -206,7 +214,7 @@ export function render(state, { color = true, columns = 80 } = {}) {
   let active = 0;
   rows.forEach((row, i) => {
     if (row.group !== rows[i - 1]?.group) {
-      if (row.group === 'Everything else') lines.push(...laneNotes(state.config).flatMap(note => wrapped(note)).map(dim), ...warnings(state).flatMap(text => wrapped(text, '  ! ')));
+      if (row.group === 'Everything else') lines.push(...laneNotes(state.config).flatMap(note => wrapped(note)).map(dim), ...reviewerWarnings(materializeConfig(state.config), state.agents).flatMap(text => wrapped(text, '  ! ')));
       lines.push('', heading(row.group));
     }
     const isActive = i === state.row, value = row.text(row.value);

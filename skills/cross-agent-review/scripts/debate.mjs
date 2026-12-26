@@ -3,12 +3,12 @@
 import path from 'node:path';
 import { SEATS, runCli, isMainModule, usage, parseArgs, printJson, resolveCwdArg, repositoryScope, changeRepositoryScope, debateHome, ensureHome, statsCommand, skillVersion } from './lib/common.mjs';
 
-const HELP = `debate.mjs — plan cross-review, local candidate review with a push gate, and two-model PR review
+const HELP = `debate.mjs — plan cross-review, local candidate review with a push gate, and PR review
 
 Usage:
   debate.mjs plan <command> ...       cross-review a final plan (plan --help)
   debate.mjs code <command> ...       review a local candidate commit, approve pushes (code --help)
-  debate.mjs review <pr|--local> ...  two-model debate review of a GitHub PR or working tree (review --help)
+  debate.mjs review <pr|--local> ...  review a GitHub PR or working tree (review --help)
   debate.mjs native submit ...        hand back the answer of a reviewer you started (native --help)
   debate.mjs settings                 change reviewers and options on one screen, in your own terminal
   debate.mjs on|off [--cwd <dir>]     turn automatic reviews on or off for a repository (scope enable|disable)

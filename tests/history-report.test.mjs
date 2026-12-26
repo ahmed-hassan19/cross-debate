@@ -105,6 +105,12 @@ test('a window leaves out later reviews from every source, and keeps one whose s
   const report = aggregateHistory(readHistory({ ...options, until: '2026-02-01T00:00:00.000Z' }));
   assert.deepEqual([report.workflows.code.runs, report.statsOnly.runs, report.standalone.records, report.coverage.startedAfterWindow], [2, 1, 1, 3]);
   assert.equal(report.coverage.selected.standalone, 1);
+  const alone = standalone();
+  Object.assign(alone.stages.debate, { skipped: true, seconds: 0 });
+  Object.assign(alone.stages.final, { shortCircuited: true, seconds: 0 });
+  write(path.join(options.reviewCache, 'owner__repo/3/abcdef012345/run.json'), alone);
+  const { standalone: withAlone } = aggregateHistory(readHistory(options));
+  assert.deepEqual([withAlone.records, withAlone.withMainAndDebate, withAlone.recordedStageSeconds.recorded], [3, 2, 7], 'stages that did not run are not counted');
   assert.match(renderMarkdown(report), /Reviews that started at or after 2026-02-01T00:00:00\.000Z are left out: 3\./);
 });
 

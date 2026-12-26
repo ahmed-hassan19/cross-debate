@@ -42,7 +42,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, 
     : `console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's-' + stage, usage: { input_tokens: 7, output_tokens: 3 }, result: answer }));`}
 `;
 
-const CONFIG = { lead: { cli: 'codex', model: 'lead' }, challenger: { cli: 'claude', model: 'rival' }, lanes: { spare: { cli: 'codex', model: 'spare' } }, options: { codeReviewJudge: true } };
+const CONFIG = { lead: { cli: 'codex', model: 'lead' }, challenger: { cli: 'claude', model: 'rival' }, judge: { cli: 'codex', model: 'judge' }, lanes: { spare: { cli: 'codex', model: 'spare' } } };
 
 /** A repository with a candidate that changes `file`, ready to be reviewed. */
 function setup(t, { file = 'app.js' } = {}) {
@@ -78,9 +78,9 @@ function setup(t, { file = 'app.js' } = {}) {
   assert.equal(begun.status, 0, begun.stderr);
   const { runId } = begun.doc;
   /** Fix the confirmed blocker in the candidate and record the verdict. */
-  const fix = () => {
+  const fix = (isFixed = true) => {
     commit('fixed\n', '--amend', '--no-edit');
-    fs.writeFileSync(at('verdicts.json'), JSON.stringify({ review_rating: 7, verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'real', evidence: `${file}:1`, change: 'fixed', fixed: true }], contest_rulings: [], assumptions: [], missed: [] }));
+    fs.writeFileSync(at('verdicts.json'), JSON.stringify({ review_rating: 7, verdicts: [{ id: 'R1:F1', verdict: 'confirm', reason: 'real', evidence: `${file}:1`, change: 'fixed', fixed: isFixed }], contest_rulings: [], assumptions: [], missed: [] }));
     assert.equal(cli(['verdict', '--run', runId, '--round', '1', '--verdicts', at('verdicts.json')]).doc.next, 'continue');
   };
   const review = (args = [], extraEnv) => cli(args[0] === 'resume'
@@ -88,17 +88,17 @@ function setup(t, { file = 'app.js' } = {}) {
     : ['review', '--run', runId, ...args], extraEnv);
   /** Run the review backend with the options a candidate review gives it, plus `opts`. */
   const backend = (opts) => {
-    const all = { local: true, repoDir: repo, base, globalLanesOnly: true, candidate: { judge: true, singleReviewer: null }, native: null, outDir: fs.mkdtempSync(at('backend-')), ...opts };
+    const all = { local: true, repoDir: repo, base, globalLanesOnly: true, finalLane: 'review-final', candidate: { judge: true, singleReviewer: null }, native: null, outDir: fs.mkdtempSync(at('backend-')), ...opts };
     const res = node(['--input-type=module', '-e', 'const { runReview } = await import(process.argv[1]); await runReview(JSON.parse(process.argv[2]), { quiet: true });', REVIEW, JSON.stringify(all)]);
     assert.equal(res.status, 0, res.stderr);
     return res.calls;
   };
   /** The plain `review --local` command, which shows its review instead of handing it to a candidate. */
-  const standalone = () => {
+  const standalone = (...args) => {
     const outDir = fs.mkdtempSync(at('standalone-'));
-    const res = node([CLI, 'review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', outDir]);
+    const res = node([CLI, 'review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', outDir, ...args]);
     assert.equal(res.status, 0, res.stderr);
-    return { calls: res.calls, hasFinalDir: fs.existsSync(path.join(outDir, 'final')), final: JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8')).stages.final };
+    return { calls: res.calls, stdout: res.stdout, hasFinalDir: fs.existsSync(path.join(outDir, 'final')), ...JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8')).stages };
   };
   return { home, runId, configure, rules, commit, review, fix, backend, standalone, run: () => loadRun(home, runId) };
 }
@@ -106,7 +106,7 @@ function setup(t, { file = 'app.js' } = {}) {
 const BLOCKER = { ...NOTE, severity: 'blocking' };
 const PATCH = { suggestion: 'export const div = (a, b) => (b ? a / b : 0);' };
 const BOTH = ['main:lead', 'debate:rival'];
-const ALL = [...BOTH, 'final:lead'];
+const ALL = [...BOTH, 'final:judge'];
 const disputed = finding => payloads(finding, 'refute');
 const dispositions = doc => doc.findings.map(f => [f.id, f.status, f.severity]);
 
@@ -136,10 +136,57 @@ test('the judge runs only when it is on and the reviewers really disagree', (t) 
   assert.equal(lowered.doc.findings[0].debateNote, 'Lowered from blocking by the second reviewer: checked', 'the agent is told');
   assert.deepEqual(review({}, disputed(BLOCKER)).calls, ALL);
   const contested = [BOTH, [['R1:F1', 'contested', 'blocking']]];
-  assert.deepEqual(review({ options: {} }, disputed(BLOCKER)).result, contested, 'off by default');
-  const lanes = { 'review-final': { cli: 'codex', model: 'judge' } };
-  assert.deepEqual(review({ options: {}, lanes }, disputed(BLOCKER)).calls, [...BOTH, 'final:judge'], 'naming a judge turns it on');
-  assert.deepEqual(review({ options: { codeReviewJudge: false }, lanes }, disputed(BLOCKER)).result, contested, 'an explicit no wins');
+  assert.deepEqual(review({ judge: undefined }, disputed(BLOCKER)).result, contested, 'off by default');
+  const lanes = { 'review-final': { cli: 'codex', model: 'by-hand' } };
+  assert.deepEqual(review({ judge: undefined, lanes }, disputed(BLOCKER)).calls, [...BOTH, 'final:by-hand'], 'naming a judge turns it on');
+  assert.deepEqual(review({ mode: 'pair' }, disputed(BLOCKER)).result, contested, 'two reviewers without the judge');
+});
+
+test('with one reviewer, only the Lead reviews every round, also when it still sees an earlier blocker', (t) => {
+  const s = setup(t);
+  s.configure({ mode: 'single', challenger: undefined });
+  s.rules({ payloads: payloads(BLOCKER) });
+  const { doc, calls } = s.review();
+  assert.deepEqual(calls, ['main:lead']);
+  assert.deepEqual([dispositions(doc), doc.findings[0].debateVerdict], [[['R1:F1', 'agreed', 'blocking']], null]);
+  assert.deepEqual(Object.keys(s.run().rounds[0].attempts[0].reviewers), ['main']);
+  s.fix(false);
+  const again = payloads(NOTE);
+  again.main = { ...again.main, findings: [], prior_blockers: [{ id: 'R1:F1', status: 'still_present', evidence: 'app.js:1 still divides' }] };
+  s.rules({ payloads: again });
+  const second = s.review();
+  assert.deepEqual(second.calls, ['main:lead'], second.stderr);
+  assert.deepEqual(s.run().rounds[1].review.priorBlockers.map(p => [p.id, p.status]), [['R1:F1', 'still_present']]);
+  assert.equal(s.run().warnings.some(w => /only one reviewer ran/.test(w)), false, 'the user chose it');
+});
+
+test('with one reviewer, a second reviewer the user resumes with runs for that review', (t) => {
+  const s = setup(t);
+  s.configure({ mode: 'single' });
+  s.rules({ payloads: payloads(NOTE), crash: ['main'] });
+  s.review();
+  s.review(['--retry']);
+  s.rules({ payloads: payloads(NOTE) });
+  const refused = s.review(['resume', '--final-lane', 'review-final']);
+  assert.deepEqual(refused.calls, []);
+  assert.match(refused.stdout, /--final-lane needs a second reviewer/);
+  assert.equal(s.run().rounds[0].attempts.length, 2, 'the refused resume used nothing up');
+  assert.deepEqual(s.review(['resume', '--debate-lane', 'review-debate']).calls, BOTH);
+});
+
+test('review --local uses one reviewer, two, or the judge, as the mode says', (t) => {
+  const s = setup(t);
+  s.rules({ payloads: disputed(BLOCKER) });
+  assert.deepEqual(s.standalone().calls, ALL);
+  s.configure({ mode: 'pair' });
+  assert.deepEqual(s.standalone().calls, [...BOTH, 'final:lead'], 'nobody rules on the findings afterwards, so the Lead does');
+  s.configure({ mode: 'single', challenger: undefined });
+  const single = s.standalone();
+  assert.deepEqual([single.calls, single.final.shortCircuited, single.debate.skipped], [['main:lead'], true, true]);
+  assert.match(single.stdout, /reviewer `codex`/);
+  assert.doesNotMatch(single.stdout, /both reviewers|second/);
+  assert.match(single.stdout, /\*\*P1\.\*\* b can be zero/);
+  assert.deepEqual(s.standalone('--debate', 'claude').calls.map(call => call.split(':')[0]), ['main', 'debate', 'final'], 'a second reviewer on the command line runs once');
 });
 
 test('one reviewer checks the first round of a docs-only or tests-only change', (t) => {
@@ -181,7 +228,7 @@ test('a retry reuses the stages that finished before one failed', async (t) => {
     assert.equal(failed.doc.failureDetails.failureClass, 'bad_output');
     s.rules({ payloads: disputed(BLOCKER) });
     const { calls, doc } = s.review(['--retry']);
-    assert.deepEqual(calls, ['debate:rival', 'final:lead']);
+    assert.deepEqual(calls, ['debate:rival', 'final:judge']);
     assert.equal(doc.runStatus, 'awaiting_verdict');
     assert.deepEqual(reused(doc), ['main<1']);
     assert.deepEqual(doc.findings.map(f => [f.id, f.status, f.lane]), [['R1:F1', 'agreed', 'review-main']]);
@@ -193,10 +240,10 @@ test('a retry reuses the stages that finished before one failed', async (t) => {
     const s = setup(t);
     s.rules({ payloads: disputed(BLOCKER), crash: ['final'] });
     assert.deepEqual(s.review().calls, ALL);
-    assert.deepEqual(s.review(['--retry']).calls, ['final:lead']);
+    assert.deepEqual(s.review(['--retry']).calls, ['final:judge']);
     s.rules({ payloads: disputed(BLOCKER) });
     const { calls, doc } = s.review(['resume']);
-    assert.deepEqual(calls, ['final:lead']);
+    assert.deepEqual(calls, ['final:judge']);
     assert.deepEqual(reused(doc), ['main<1', 'debate<1']);
     const { agents, tokens } = statsRowFromRun(s.run());
     assert.deepEqual(agents.map(a => a.stage), ['main', 'debate', 'final', 'final', 'final']);
@@ -209,7 +256,7 @@ test('a retry reuses the stages that finished before one failed', async (t) => {
     assert.deepEqual(s.review().calls, ['main:lead', 'main:spare', 'debate:rival']);
     s.rules({ payloads: disputed(BLOCKER), limited: ['lead'] });
     const { calls, doc } = s.review(['--retry']);
-    assert.deepEqual(calls, ['debate:rival', 'final:spare']);
+    assert.deepEqual(calls, ['debate:rival', 'final:judge']);
     assert.equal(doc.agents.find(a => a.stage === 'main').lane, 'spare');
   });
 });
@@ -226,17 +273,17 @@ test('a retry never reuses a stale stage', async (t) => {
   await t.test('when a reviewer changed', (t) => {
     const s = failFinal(t);
     s.configure({ challenger: { cli: 'claude', model: 'other' } });
-    assert.deepEqual(s.review(['--retry']).calls, ['debate:other', 'final:lead']);
+    assert.deepEqual(s.review(['--retry']).calls, ['debate:other', 'final:judge']);
   });
   await t.test('when an earlier answer changed', (t) => {
     const s = failFinal(t);
     s.configure({ lead: { cli: 'codex', model: 'other' } });
     s.rules({ payloads: disputed({ ...BLOCKER, claim: 'something else' }) });
-    assert.deepEqual(s.review(['--retry']).calls, ['main:other', 'debate:rival', 'final:other']);
+    assert.deepEqual(s.review(['--retry']).calls, ['main:other', 'debate:rival', 'final:judge']);
   });
   await t.test('when a review option changed', (t) => {
     const s = failFinal(t);
-    s.configure({ options: { ...CONFIG.options, webLookup: false } });
+    s.configure({ options: { webLookup: false } });
     assert.deepEqual(s.review(['--retry']).calls, ALL);
   });
   await t.test('when the inputs changed', (t) => {
@@ -249,7 +296,7 @@ test('a retry never reuses a stale stage', async (t) => {
     const [first, second] = [plan('11111111-1111-4111-8111-111111111111', '# Return zero for zero'), plan('22222222-2222-4222-8222-222222222222', '# Throw for zero')];
     s.rules({ payloads: disputed(BLOCKER), crash: ['final'] });
     assert.deepEqual(s.review(['--plan-run', first]).calls, ALL);
-    assert.deepEqual(s.review(['--retry']).calls, ['final:lead'], 'the random tag around the intent does not count');
+    assert.deepEqual(s.review(['--retry']).calls, ['final:judge'], 'the random tag around the intent does not count');
     // The plan of the run changes between the attempts, as --plan-run would do on a retry.
     const file = path.join(s.home, 'runs', s.runId, 'run.json');
     fs.writeFileSync(file, JSON.stringify({ ...s.run(), code: { ...s.run().code, planRunId: second } }));
@@ -260,7 +307,7 @@ test('a retry never reuses a stale stage', async (t) => {
     const s = failFinal(t);
     s.rules({ payloads: disputed({ ...BLOCKER, claim: 'something else' }), crash: ['final'] });
     s.review(['--retry']);
-    assert.deepEqual(s.review(['resume', '--main-lane', 'spare']).calls, ['main:spare', 'debate:rival', 'final:spare']);
+    assert.deepEqual(s.review(['resume', '--main-lane', 'spare']).calls, ['main:spare', 'debate:rival', 'final:judge']);
   });
   await t.test('when an attempt broke the read-only rule', (t) => {
     const s = failFinal(t);
@@ -275,7 +322,7 @@ test('a retry never reuses a stale stage', async (t) => {
     const earlier = path.join(s.home, 'runs', s.runId, s.run().rounds[0].attempts[0].dir, 'backend');
     // The same earlier attempt, given straight to the backend, because a retry on another commit is refused.
     const again = () => s.backend({ reuseFrom: [{ attempt: 1, dir: earlier }] });
-    assert.deepEqual(again(), ['final:lead']);
+    assert.deepEqual(again(), ['final:judge']);
     s.commit('export const div = (a, b) => a / b;\n', '--amend', '-m', 'reworded');
     const refused = s.review(['--retry']);
     assert.notEqual(refused.status, 0);
