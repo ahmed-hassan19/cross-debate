@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import * as common from '../skills/cross-agent-review/scripts/lib/common.mjs';
 import * as code from '../skills/cross-agent-review/scripts/code.mjs';
 import { handleHook } from '../skills/cross-agent-review/scripts/hooks.mjs';
-import { reviewerReadiness, reviewFinalReadiness } from '../skills/cross-agent-review/scripts/setup.mjs';
+import { reviewerReadiness } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { makeFakeBin, writeCrossDebateConfig } from './helpers/fake-cli.mjs';
 import { commitAll, git, makeRepo, makeTmp } from './helpers/repo.mjs';
 
@@ -89,7 +89,7 @@ const FINAL_LANES = {
 };
 const LEAD_WITH_FALLBACK = { ...LEAD, fallbacks: ['fallback-main'] };
 
-test('review runs the final stage on review-final when it is configured, and otherwise on whichever reviewer did the main stage', () => {
+test('review runs the final stage on the judge when there is one, whoever leads, and otherwise on whichever reviewer did the main stage', () => {
   const { repo, base } = candidate('repo');
   const { 'review-final': _, ...withoutFinal } = FINAL_LANES;
   const manual = ['--main-lane', 'alt-main', '--debate-lane', 'review-debate'];
@@ -99,8 +99,8 @@ test('review runs the final stage on review-final when it is configured, and oth
     ['configured', { args: ['--global-lanes-only'] }, ['main codex m-main xhigh', 'debate opencode p/m-debate high', 'final codex m-final high'], ['review-final', 'review-final']],
     ['configured, with its own fallback chain', { limits: ['m-main', 'm-final'] },
       ['main codex m-main xhigh', 'main claude m-fb-main', 'debate opencode p/m-debate high', 'final codex m-final high', 'final claude m-fb-final'], ['review-final', 'fallback-final']],
-    ['a CLI named with --main keeps the final stage', { args: ['--main', 'claude', '--debate', 'codex'] }, ['main claude', 'debate codex', 'final claude'], [undefined, null]],
-    ['a lane named with --main-lane keeps the final stage', { args: manual }, ['main claude m-alt-main', 'debate opencode p/m-debate high', 'final claude m-alt-main'], [undefined, 'alt-main']],
+    ['a CLI named with --main leaves the judge', { args: ['--main', 'claude', '--debate', 'codex'] }, ['main claude', 'debate codex', 'final codex m-final high'], ['review-final', 'review-final']],
+    ['a lane named with --main-lane leaves the judge', { args: manual }, ['main claude m-alt-main', 'debate opencode p/m-debate high', 'final codex m-final high'], ['review-final', 'review-final']],
     ['--final-lane wins over --main-lane', { args: [...manual, '--final-lane', 'alt-final'] }, ['main claude m-alt-main', 'debate opencode p/m-debate high', 'final opencode p/m-alt-final medium'], ['alt-final', 'alt-final']],
   ]) {
     configure(lanes, LEAD_WITH_FALLBACK);
@@ -193,7 +193,39 @@ test('code resume --final-lane replaces the final reviewer, and the Stop hook ac
   assert.deepEqual([finalAgent(attempt).lane, finalAgent(attempt).model], ['alt-final', 'p/m-alt-final']);
 });
 
-test('code resume --main-lane alone also moves the final stage to that lane, although review-final is configured', () => {
+test('a judge at its usage limit never falls back to a reviewer whose dispute it settles', () => {
+  const { repo, base } = candidate('repo');
+  const review = (lanes, limits) => {
+    configure(lanes, LEAD_WITH_FALLBACK);
+    rules({ rateLimitModels: limits });
+    fs.rmSync(process.env.CALL_LOG, { force: true });
+    const r = runCli('review', '--local', '--repo-dir', repo, '--base', base, '--out-dir', path.join(root, 'out'));
+    return { ...r, final: fs.readFileSync(process.env.CALL_LOG, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(c => c.stage === 'final').map(c => c.model) };
+  };
+  const judge = (...fallbacks) => ({ ...FINAL_LANES, 'review-final': { cli: 'codex', model: 'm-final', fallbacks } });
+  const challenger = { cli: 'opencode', model: 'p/m-debate', variant: 'low' };
+  const next = review(judge(challenger, 'review-main', 'fallback-final'), ['m-final']);
+  assert.equal(next.status, 0, next.stderr);
+  assert.deepEqual(next.final, ['m-final', 'm-fb-final'], 'the same model with another effort is the same reviewer');
+  const none = review(judge(challenger), ['m-final']);
+  assert.notEqual(none.status, 0);
+  assert.deepEqual(none.final, ['m-final']);
+  const replaced = review(judge('fallback-main', 'fallback-final'), ['m-main', 'm-final']);
+  assert.deepEqual(replaced.final, ['m-final', 'm-fb-final'], 'nor to the backup that stood in for one');
+  const lead = review({ ...FINAL_LANES, 'review-final': { cli: 'claude', model: 'm-fb-main' } }, ['m-main']);
+  assert.deepEqual([lead.status, lead.final], [0, ['m-fb-main']]);
+  assert.match(lead.stderr, /the judge uses the same model as the main reviewer.*reviewer diversity is reduced/);
+
+  // A review with background reviewers only skips a judge that the agent starts, and its first backup takes over.
+  const native = (...fallbacks) => ({ ...FINAL_LANES, 'review-final': { cli: 'native', provider: 'cursor', model: 'composer', fallbacks } });
+  const promoted = review(native(challenger, 'fallback-final'), []);
+  assert.deepEqual([promoted.status, promoted.final], [0, ['m-fb-final']], promoted.stderr);
+  const seated = review(native(challenger), []);
+  assert.deepEqual([seated.status, seated.final], [0, ['p/m-debate']], 'better than losing two finished reviews');
+  assert.match(seated.stderr, /the judge uses the same model as the debate reviewer.*reviewer diversity is reduced/);
+});
+
+test('code resume --main-lane leaves the judge in place', () => {
   configure(FINAL_LANES);
   const run = codeRun('sess-resume-main');
   rules({ failStages: ['main'] });
@@ -201,35 +233,33 @@ test('code resume --main-lane alone also moves the final stage to that lane, alt
   run.review('--retry');
   rules();
   const attempt = run.resume('--main-lane', 'alt-main');
-  assert.equal(attempt.reviewers.final, undefined);
-  assert.deepEqual([finalAgent(attempt).lane, finalAgent(attempt).model], ['alt-main', 'm-alt-main']);
+  assert.equal(attempt.reviewers.main.lane, 'alt-main');
+  assert.equal(attempt.reviewers.final.lane, 'review-final');
+  assert.deepEqual([finalAgent(attempt).lane, finalAgent(attempt).model], ['review-final', 'm-final']);
 });
 
-test('setup leaves out an unconfigured review-final, reports a configured one, and only warns when its CLI is missing', async () => {
+test('setup checks the judge only when the mode uses it, and then it has to work', async () => {
   const { repo } = candidate('repo');
-  const lead = { cli: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' };
-  const readiness = async (reviewFinal) => {
-    writeCrossDebateConfig(process.env.XDG_CONFIG_HOME, { lead, challenger: { cli: 'claude' }, ...(reviewFinal ? { lanes: { 'review-final': reviewFinal } } : {}) });
-    const ready = await reviewerReadiness(repo, { seats: ['claude'] });
-    assert.equal(ready.ok, true);
-    assert.equal(ready.optionalChecks[0].lane, 'plan-judge');
-    return ready.optionalChecks.slice(1);
+  const pair = { lead: { cli: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' }, challenger: { cli: 'claude' } };
+  const judge = { cli: 'opencode', model: 'p/m-final' };
+  const readiness = async (config) => {
+    writeCrossDebateConfig(process.env.XDG_CONFIG_HOME, { ...pair, ...config });
+    const { ok, checks } = await reviewerReadiness(repo, { seats: ['claude'] });
+    return [ok, checks.find(check => check.lane === 'review-final')?.ok];
   };
-  const doctor = (line) => {
+  const doctor = (status, line) => {
     const r = runCli('setup', 'doctor', '--agent', 'claude', '--cwd', repo);
-    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(r.status, status, r.stdout + r.stderr);
     assert.match(r.stdout, line);
   };
-  assert.deepEqual(await readiness(null), []);
-  assert.equal(reviewFinalReadiness(repo), null);
-
-  const [configured] = await readiness({ cli: 'codex', model: 'gpt-6.3-astra', effort: 'high' });
-  assert.deepEqual([configured.lane, configured.ok, configured.entry.effort], ['review-final', true, 'high']);
-  doctor(/✓ optional lane review-final: codex gpt-6\.3-astra effort=high/);
+  assert.deepEqual(await readiness({}), [true, undefined]);
+  assert.deepEqual(await readiness({ judge }), [true, true]);
+  doctor(0, /✓ lane review-final: opencode p\/m-final/);
+  assert.deepEqual(await readiness({ lanes: { 'review-final': { cli: 'codex', model: 'gpt-6.3-astra' } } }), [true, true]);
+  doctor(0, /! code pairing: The judge uses the same model as the Lead/);
 
   fs.rmSync(path.join(bin, 'opencode'));
-  const [missing] = await readiness({ cli: 'opencode', model: 'p/m-final' });
-  assert.deepEqual([missing.lane, missing.ok], ['review-final', false]);
-  assert.match(missing.error, /not on PATH/i);
-  doctor(/! optional lane review-final:/);
+  assert.deepEqual(await readiness({ judge, mode: 'pair' }), [true, undefined], 'an unused judge may be missing');
+  assert.deepEqual(await readiness({ judge }), [false, false]);
+  doctor(1, /✗ lane review-final: .*not on PATH/);
 });

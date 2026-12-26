@@ -32,6 +32,10 @@ GitHub renders those alert blockquotes with colour; anything else shows a plain 
 <final.summary>
 ```
 
+With one reviewer the marker says `debate=none`, the line above the summary names only that reviewer, and contested is always 0.
+The summary is left out when it may describe a finding that is not shown, because it was not confirmed or was below
+the confidence limit.
+
 ## Inline comment
 
 ````
@@ -51,7 +55,7 @@ _<debate_note>_
 ````
 
 A contested finding's first line reads `**<level>, contested. The second reviewer disagreed; the
-main reviewer holds it, reasons below.** <claim>`.
+main reviewer holds it, reasons below.** <claim>`. With one reviewer it is `**<level>.** <claim>`.
 
 The `suggestion` block appears only on agreed findings that the debate reviewer confirmed (or `D*`
 findings), when the final stage kept the original file and lines and the anchor covers exactly those

@@ -89,9 +89,11 @@ export function hasSymlinkParent(root, rel, { strict = false } = {}) {
   }
   return false;
 }
+/** The plan lanes a mode uses. A single reviewer is the Lead, whose plan lane is the second one. */
+export const planBaseLanes = mode => (mode === 'single' ? [PLAN_LANES.debate] : Object.values(PLAN_LANES));
 /** Seat-specific plan lanes win by presence; validate each chosen binding separately. */
-export function planLaneNames(seat, lanes) {
-  return Object.values(PLAN_LANES).map(lane => (Object.hasOwn(lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane));
+export function planLaneNames(seat, { lanes, mode }) {
+  return planBaseLanes(mode).map(lane => (Object.hasOwn(lanes, `${lane}-${seat}`) ? `${lane}-${seat}` : lane));
 }
 /** Rewrite `*Path` fields in a relay result.json after moving its directory from `fromDir` to `toDir`. */
 export function relocateResultPaths(doc, fromDir, toDir) {
@@ -1133,10 +1135,8 @@ export function reviewContextIndexEnabled(_home, env = process.env) {
   const fromEnv = parseBoolEnv('DEBATE_REVIEW_CONTEXT_INDEX', env);
   return fromEnv !== null ? fromEnv : readSettings().reviewContextIndex !== false;
 }
-/** Whether a third review settles what the two code reviewers disagree on: off unless config.json says so or names a review-final lane. */
-export function codeReviewJudgeEnabled({ lanes, settings }) {
-  return settings.codeReviewJudge ?? Object.hasOwn(lanes, OPTIONAL_CODE_FINAL_LANE);
-}
+/** Whether a third reviewer settles what the two code reviewers disagree on. */
+export const codeReviewJudgeEnabled = config => config.mode === 'judge';
 /** Resolve per-role plan reviewer session reuse toggle: DEBATE_PLAN_SESSION_REUSE env overrides config.json options (default true). */
 export function planSessionReuseEnabled(_home, env = process.env) {
   const fromEnv = parseBoolEnv('DEBATE_PLAN_SESSION_REUSE', env);

@@ -1,4 +1,4 @@
-// plan.mjs — `debate.mjs plan`: cross-review a final plan with two reviewer lanes, record orchestrator verdicts, and
+// plan.mjs — `debate.mjs plan`: cross-review a final plan with the user's reviewers, record orchestrator verdicts, and
 // finish with a fence-aware review block whose digest the hooks verify. Commands print one JSON document; diagnostics
 // go to stderr. Exit 0: structured result (including reviewer/preflight failures); 2: usage/config error; 1: internal.
 // Importing this module has no side effects.
@@ -8,11 +8,11 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, PLAN_LANES, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, usage, nowIso, printJson, isPidAlive,
+  RUN_SCHEMA, MAX_ROUNDS, SEATS, SESSION_RE, CLI, SKILL_DIR, cliCommand, usage, nowIso, printJson, isPidAlive,
   debateHome, ensureHome, requireWritableHome, writeAtomic, writeJson, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, validateSeat, sessionIdFor, sessionKey, validateRunId, resolveCwdArg, readPlanArg,
   parseDuration, splitPlan, checkReceipt, renderWithBlock, runRelayAsync, spawnDetached, codexIsolationEnabled,
-  addUsage, emptyUsage, planLaneNames, relocateResultPaths,
+  addUsage, emptyUsage, planBaseLanes, planLaneNames, relocateResultPaths,
   repoIdentity, headSha, usageFromRelayDir, extractJson, validatePlanReview, validateVerdictDoc, verdictDeclaresChange, missedDeclaresChange,
   orchestratorUsageFromTranscript, upsertStatsRow, statsRowFromRun, statsCommand, parseArgs, loadLaneConfig, readSettings, planSessionReuseEnabled,
 } from './lib/common.mjs';
@@ -53,7 +53,8 @@ Usage:
   stats [--kind plan|code] [--seat <seat>] [--since 30d] [--json]
 
 --native asks the agent to start the reviewers; it needs options.nativeReviewers in the user's config (native --help).
-Each plan lane uses its <lane>-<seat> override when configured, else plan-main or plan-debate.
+Each plan lane uses its <lane>-<seat> override when configured, else plan-main or plan-debate. With one reviewer (mode
+single), only plan-debate runs.
 
 Environment: DEBATE_HOME (default ~/.local/share/debate). --help never launches a model.
 `;
@@ -120,7 +121,7 @@ export function reviewDoc(run, extra = {}) {
 
 /** Seat-specific lanes win by presence; each chosen lane then resolves strictly. */
 export function planLanes(seat, cwd) {
-  return planLaneNames(seat, loadLaneConfig(cwd).lanes);
+  return planLaneNames(seat, loadLaneConfig(cwd));
 }
 export function planPreflight(seat, cwd, override = null, home = debateHome()) {
   if (!SEATS.includes(seat)) return { ok: false, reason: `unsupported seat ${seat}` };
@@ -131,9 +132,9 @@ export function planPreflight(seat, cwd, override = null, home = debateHome()) {
   try {
     config = loadLaneConfig(cwd);
     settings = readSettings(home);
-    lanes = planLaneNames(seat, config.lanes);
+    lanes = planLaneNames(seat, config);
   } catch (e) { return { ok: false, reason: `lane configuration: ${e.message}` }; }
-  const baseLanes = Object.values(PLAN_LANES);
+  const baseLanes = planBaseLanes(config.mode);
   const reviewers = [];
   for (let i = 0; i < lanes.length; i++) {
     const role = i === 0 ? 'primary' : `secondary-${i}`;

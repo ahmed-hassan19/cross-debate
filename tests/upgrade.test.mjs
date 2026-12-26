@@ -196,11 +196,12 @@ test('the upgrade waits for a running review, and ignores finished, dead and ver
 
 /** Runs the installer with these keys, and returns the notes, questions and preselected agents it showed. */
 async function upgradeWith({ keys = ['enter'], hosts } = {}) {
-  const shown = { notes: {}, questions: [], offered: null };
+  const shown = { notes: {}, questions: [], selects: [], offered: null };
   const ui = {
     intro() {}, log: { info() {}, warn() {} }, isCancel: value => value === 'cancel', note: (text, title) => { shown.notes[title] = text; },
     key: async question => { shown.questions.push(question); return keys.shift(); }, cancel() {},
-    multiselect: async ({ initialValues }) => { shown.offered = initialValues; return hosts ?? initialValues; }, select: async () => 'default', confirm: async () => false,
+    multiselect: async ({ initialValues }) => { shown.offered = initialValues; return hosts ?? initialValues; },
+    select: async ({ message, initialValue }) => { shown.selects.push(message); return initialValue ?? 'default'; }, confirm: async () => false,
   };
   assert.equal(await install(ui, home), 0);
   return shown;
@@ -219,7 +220,9 @@ test('the installer names what it removes, which agents to restart, and where th
 
 test('Enter offers to keep the current reviewers, and keeps every reviewer setting', async () => {
   installOld(['claude']);
-  const { questions } = await upgradeWith();
+  const { questions, selects, notes } = await upgradeWith();
+  assert.deepEqual(selects, [], 'an upgrade does not ask for the number of reviewers');
+  assert.match(notes[''], /^Judge {9}claude, started by your agent, opus\n +Disputes use claude opus, set in config\.json$/m, 'a judge from an older version is still in use');
   assert.equal(questions[0].message, 'Install?  Enter keep my current reviewers · c change · d details · q quit');
   assert.deepEqual({ ...json(config), version: null }, { ...oldConfig, version: null });
 

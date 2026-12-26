@@ -14,9 +14,10 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
 1. Draft the complete plan. Claude uses its assigned plan file; other hosts may pass the plan on stdin (`--plan -`).
    Both reviewers read the same plan snapshot in parallel. Each lane uses its seat-specific binding
    (`plan-main-<seat>` or `plan-debate-<seat>`) when configured and otherwise uses `plan-main` or `plan-debate`.
-   Implementers, models, and effort settings come from those fleet
-   lane bindings. Both reports must complete. Their findings and assumptions are combined; secondary finding IDs
-   are namespaced automatically, and the combined plan rating is the lower of the two ratings.
+   Implementers, models, and effort settings come from those fleet lane bindings. If the user chose one reviewer,
+   only the `plan-debate` lane runs, and its rating is the plan's rating. Otherwise both reports must complete.
+   Their findings and assumptions are combined; secondary finding IDs are namespaced automatically, and the
+   combined plan rating is the lower of the two ratings.
    If this is an unchanged, previously finished plan denied after another prompt, use step 8's cheap re-stamp.
    Otherwise start one run; retain its runId for every later command.
    Claude: invoke this Bash command with run_in_background: true:
@@ -33,7 +34,7 @@ When `wait` returns `nativeRequests`, you start those reviewers: follow [native]
    `sourceId`. Omit the flag to include the full entries in each review too.
    Poll at reasonable intervals and keep the user informed.
 
-2. Read every retained finding from both reviewers and its cited files. Confirm, modify, or discard each
+2. Read every retained finding from every reviewer and its cited files. Confirm, modify, or discard each
    claim with evidence.
    Resolve every reviewer contest yourself. A second model's agreement is not verification.
    Record issues you independently find as missed; rate review usefulness from 1 to 10.

@@ -9,11 +9,11 @@ import { spawnSync } from 'node:child_process';
 import { initSync, parse, edit } from '@rainbowatcher/toml-edit-js';
 import {
   HOST_LABELS, REVIEWER_LABELS, ROLES_NOTE as rolesNote, hostHomes, hostSkillDir,
-  hookEntries, mergeHooks, opencodePlugin, chooseReviewers, proposeDefaultConfig, hasOnlyNativeReviewers, reviewerReadiness,
+  hookEntries, mergeHooks, opencodePlugin, chooseMode, chooseReviewers, defaultReviewers, hasOnlyNativeReviewers, reviewerReadiness, reviewerWarnings,
   LEGACY_NAME, hasLegacyHooks, marker, installedHosts,
 } from '../skills/cross-agent-review/scripts/setup.mjs';
 import { SKILL_DIR, debateHome, repositoryScope, writeAtomic, skillVersion, runningReview, automationOff, onPath, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN } from '../skills/cross-agent-review/scripts/lib/common.mjs';
-import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, globalConfigPath, activeConfigPath, legacyConfigPath, parseConfigDocument, validateReviewerSpec } from '../skills/cross-agent-review/scripts/lib/config.mjs';
+import { CONFIG_VERSION, REVIEWER_CLIS as reviewerCLIs, ROLE_LANES, rolesOf, globalConfigPath, activeConfigPath, legacyConfigPath, parseConfigDocument } from '../skills/cross-agent-review/scripts/lib/config.mjs';
 import { trustCodexHooks } from '../skills/cross-agent-review/scripts/lib/codex-hooks.mjs';
 import { createPrompt } from '../skills/cross-agent-review/scripts/lib/prompt.mjs';
 import { laneNotes, runScreen } from '../skills/cross-agent-review/scripts/lib/settings-screen.mjs';
@@ -246,31 +246,19 @@ function defaultHosts() {
   return hooked.length || ownedSkill(installDir()) || ownedSkill(legacyInstallDir()) ? hooked : installedHosts();
 }
 
-/** The reviewers already chosen, or the first two CLIs with their default models. OpenCode has no default model, so it asks. */
-async function defaultReviewers(ui, available, current) {
-  if (hasOnlyNativeReviewers(current)) return current;
-  const proposal = proposeDefaultConfig(available, current);
-  if (!Object.keys(proposal.templates).length) return proposal.config;
-  const opencodeModel = await ui.text({
-    message: 'Which model should OpenCode review with? Enter provider/model',
-    validate: model => (validateReviewerSpec({ cli: 'opencode', model: model || undefined }, 'opencode') ? 'Enter the provider/model ID from your OpenCode configuration' : undefined),
-  });
-  if (ui.isCancel(opencodeModel)) throw new Error('cancelled');
-  return proposeDefaultConfig(available, current, { opencodeModel }).config;
-}
-
 /** What is about to be installed, in a few lines. */
 function summary({ hosts, config, readiness, plan, hostError, before }) {
-  const { lanes } = readiness;
-  const both = [lanes['review-main'], lanes['review-debate']];
+  const { mode, lanes } = readiness;
+  const names = mode === 'single' ? ['Reviewer'] : ['Lead', 'Challenger', 'Judge'];
+  const seated = rolesOf(mode).map(role => lanes[ROLE_LANES[role][0]]);
   const isAutomatic = hosts.some(host => host !== 'other' && !isGitGateOnly(host));
-  const used = [...both, ...readiness.checks.map(check => check.entry)].filter(Boolean);
+  const used = [...seated, ...readiness.checks.map(check => check.entry)].filter(Boolean);
   const unavailable = readiness.checks.filter(check => !check.ok);
   const unavailableOverrides = unavailable.map(check => check.lane).filter(lane => Object.hasOwn(config.lanes ?? {}, lane));
   const kept = before.keeps(config) ? 'reviewers, other settings' : before.exists ? 'other settings' : null;
   return [
     `Your agents   ${hosts.map(host => labels[host]).join(', ')}`,
-    ...both.map((lane, i) => `${['Lead', 'Challenger'][i].padEnd(14)}${lane ? describe(lane) : 'not set'}`),
+    ...seated.map((lane, i) => `${names[i].padEnd(14)}${lane ? describe(lane) : 'not set'}`),
     ...laneNotes(config).map(note => `              ${note}`),
     '',
     ...(plan?.movesFromOldName ? [`This moves cross-debate to its new name. Your ${kept ? `${kept} and review history are` : 'review history is'} kept.`]
@@ -280,8 +268,7 @@ function summary({ hosts, config, readiness, plan, hostError, before }) {
     ...(isAutomatic
       ? [`Reviews will run in every Git project and use your ${list([...new Set(used.map(reviewerName))])} quota.`, `Stop them in one project with: ${installCommand} off`]
       : ['Reviews run when you ask for one.']),
-    ...(both.every(Boolean) && both[0].implementer === both[1].implementer && both[0].model === both[1].model && both[0].provider === both[1].provider
-      ? ['Both reviewers use the same model, so they will tend to miss the same things. Press c to pick another.'] : []),
+    ...reviewerWarnings(readiness, hosts),
     ...(readiness.pullRequestGaps.length ? [`GitHub PR reviews will not run: ${readiness.pullRequestGaps.join(', ')} has only native reviewers. Add a fallback with a CLI to use them.`] : []),
     ...(readiness.ok && !hostError ? [] : ['', 'This has to be fixed first:', ...(hostError ? [`  ${hostError}`, '  Or press c to leave that agent out.'] : []), ...unavailable.map(check => `  ${check.error}`),
       ...(unavailableOverrides.length ? [`  To change ${list(unavailableOverrides)}, edit "lanes" in ${compact(before.file)} and rerun.`] : [])]),
@@ -339,7 +326,8 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
     let hosts = defaultHosts();
     if (!hosts.length) hosts = await chooseHosts([]);
     if (ui.isCancel(hosts)) throw new Error('cancelled');
-    let config = await defaultReviewers(ui, available, checked.document);
+    const mode = before.exists ? undefined : await chooseMode(ui, checked.document);
+    let config = await defaultReviewers(ui, { available, current: checked.document, mode, agents: hosts });
     let plan;
     for (let key = null; key !== 'enter';) {
       const readiness = await reviewerReadiness(cwd, { globalConfig: config, seats: hosts });
@@ -357,7 +345,7 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
       const chosen = await chooseHosts(hosts);
       if (ui.isCancel(chosen)) continue;
       hosts = chosen;
-      config = await changeReviewers(ui, available, config);
+      config = await changeReviewers(ui, { available, current: config, agents: hosts });
     }
     let backup = applyInstall(plan);
     let trusted = false;
@@ -379,10 +367,10 @@ export async function install(ui = createPrompt(), cwd = process.cwd()) {
 }
 
 /** The settings screen, or questions where the terminal cannot show it. Leaving either changes nothing. */
-async function changeReviewers(ui, available, config) {
-  if (ui.readsKeys) return runScreen(await screenState(config, { proposal: true }))?.config ?? config;
-  try { return await chooseReviewers(ui, { available, current: config }); }
-  catch (error) { if (error.message === 'cancelled') return config; throw error; }
+async function changeReviewers(ui, { available, current, agents }) {
+  if (ui.readsKeys) return runScreen(await screenState(current, { proposal: true, agents }))?.config ?? current;
+  try { return await chooseReviewers(ui, { available, current, agents }); }
+  catch (error) { if (error.message === 'cancelled') return current; throw error; }
 }
 
 async function main(argv) {

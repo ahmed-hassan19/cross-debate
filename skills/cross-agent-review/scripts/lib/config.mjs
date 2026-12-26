@@ -31,8 +31,10 @@ export const CLI_REGISTRY = Object.freeze({
 
 const TOP_LEVEL_KEYS = new Set([
   'version',
+  'mode',
   'lead',
   'challenger',
+  'judge',
   'lanes',
   'fallbackLanes',
   'fallbackByCli',
@@ -40,7 +42,29 @@ const TOP_LEVEL_KEYS = new Set([
   'options',
 ]);
 
-const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup', 'nativeReviewers', 'codeReviewJudge']);
+const OPTION_KEYS = new Set(['reviewContextIndex', 'planSessionReuse', 'incrementalCodeReview', 'webLookup', 'nativeReviewers']);
+
+/** Who reviews: the Lead alone, the Lead and the Challenger, or both and a judge for what they disagree on. */
+export const MODES = ['single', 'pair', 'judge'];
+const namesJudge = doc => Boolean(doc?.judge || doc?.lanes?.['review-final']);
+/** Without `mode`, naming a judge is enough to use it, as before 1.0. */
+export const modeOf = doc => doc?.mode ?? (namesJudge(doc) ? 'judge' : 'pair');
+export function withMode(doc, mode) {
+  if (modeOf(doc) === mode) return doc;
+  const { mode: _replaced, ...rest } = doc;
+  return modeOf(rest) === mode ? rest : { ...rest, mode };
+}
+
+/** The lanes each role fills: its code review lane, then its plan lane. */
+export const ROLE_LANES = { lead: ['review-main', 'plan-debate'], challenger: ['review-debate', 'plan-main'], judge: ['review-final'] };
+export const rolesOf = mode => Object.keys(ROLE_LANES).slice(0, 1 + MODES.indexOf(mode));
+/** Whether two reviewers are the same model behind the same CLI, whatever their effort. Takes config entries or lanes. */
+export function isSameReviewer(a, b) {
+  // Both can also carry the effort in the model name.
+  const effort = { agy: AGY_MODEL_EFFORT, opencode: /#.*$/ };
+  const key = ({ provider, cli, implementer, model = '' }) => `${provider ?? cli ?? implementer} ${model.replace(effort[cli ?? implementer] ?? '', '')}`;
+  return Boolean(a && b) && key(a) === key(b);
+}
 
 function configPath(name) {
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
@@ -183,12 +207,10 @@ export function parseConfigDocument(raw, label = 'config') {
   for (const key of Object.keys(doc)) {
     if (!TOP_LEVEL_KEYS.has(key)) return { ok: false, error: `${label}: unknown field ${JSON.stringify(key)}` };
   }
-  if (doc.lead !== undefined) {
-    const err = validateReviewerSpec(doc.lead, 'lead', label);
-    if (err) return { ok: false, error: err };
-  }
-  if (doc.challenger !== undefined) {
-    const err = validateReviewerSpec(doc.challenger, 'challenger', label);
+  if (doc.mode !== undefined && !MODES.includes(doc.mode)) return { ok: false, error: `${label}: mode must be one of: ${MODES.join(', ')}` };
+  for (const role of ['lead', 'challenger', 'judge']) {
+    if (doc[role] === undefined) continue;
+    const err = validateReviewerSpec(doc[role], role, label);
     if (err) return { ok: false, error: err };
   }
   if (doc.lanes !== undefined) {
@@ -199,6 +221,7 @@ export function parseConfigDocument(raw, label = 'config') {
       if (err) return { ok: false, error: err };
     }
   }
+  if (doc.mode === 'judge' && !namesJudge(doc)) return { ok: false, error: `${label}: mode "judge" needs a judge (or lanes.review-final)` };
   try {
     validateFallbackLanes(doc.fallbackLanes, label);
     validateFallbackByCli(doc.fallbackByCli, label);
@@ -230,8 +253,9 @@ export function toLaneEntry(spec) {
   return entry;
 }
 
-/** Materialize effective lanes and settings from a parsed cross-agent-review.config.v1 document. */
+/** Materialize the mode, effective lanes and settings from a parsed cross-agent-review.config.v1 document. */
 export function materializeConfig(doc) {
+  const mode = modeOf(doc);
   const lanes = Object.create(null);
   const fallbackLanes = Object.create(null);
 
@@ -240,10 +264,8 @@ export function materializeConfig(doc) {
     lanes[laneName] = toLaneEntry(spec);
     if (spec.fallbacks !== undefined) fallbackLanes[laneName] = spec.fallbacks;
   };
-  assignDerived('review-main', doc?.lead);
-  assignDerived('plan-debate', doc?.lead);
-  assignDerived('review-debate', doc?.challenger);
-  assignDerived('plan-main', doc?.challenger);
+  // Also the lanes of roles that the mode does not use: a backup may name them.
+  for (const [role, names] of Object.entries(ROLE_LANES)) for (const lane of names) assignDerived(lane, doc?.[role]);
 
   if (doc?.lanes) {
     for (const [name, spec] of Object.entries(doc.lanes)) {
@@ -251,6 +273,7 @@ export function materializeConfig(doc) {
       if (spec.fallbacks !== undefined) fallbackLanes[name] = spec.fallbacks;
     }
   }
+  if (mode === 'judge') lanes['plan-judge'] ??= doc.judge ? toLaneEntry(doc.judge) : { ...lanes['review-final'] };
   if (doc?.fallbackLanes) {
     for (const [name, list] of Object.entries(doc.fallbackLanes)) {
       fallbackLanes[name] = list;
@@ -266,10 +289,9 @@ export function materializeConfig(doc) {
     ...(doc?.options?.incrementalCodeReview !== undefined ? { incrementalCodeReview: doc.options.incrementalCodeReview } : {}),
     ...(doc?.options?.webLookup !== undefined ? { webLookup: doc.options.webLookup } : {}),
     ...(doc?.options?.nativeReviewers !== undefined ? { nativeReviewers: doc.options.nativeReviewers } : {}),
-    ...(doc?.options?.codeReviewJudge !== undefined ? { codeReviewJudge: doc.options.codeReviewJudge } : {}),
   };
 
-  return { lanes: { ...lanes }, settings };
+  return { mode, lanes: { ...lanes }, settings };
 }
 
 export function readConfigFile(file = activeConfigPath()) {
@@ -282,12 +304,13 @@ export function readConfigFile(file = activeConfigPath()) {
 
 export function loadGlobalConfig(file = activeConfigPath()) {
   const loaded = readConfigFile(file);
-  const { lanes, settings } = materializeConfig(loaded?.document ?? null);
+  const { mode, lanes, settings } = materializeConfig(loaded?.document ?? null);
   return {
     version: CONFIG_VERSION,
     globalPath: file,
     globalPresent: Boolean(loaded),
     document: loaded?.document ?? null,
+    mode,
     lanes,
     settings,
   };

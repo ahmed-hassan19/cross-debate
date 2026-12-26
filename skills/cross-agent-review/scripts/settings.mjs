@@ -8,9 +8,9 @@ import { installedApps } from './lib/apps.mjs';
 import { discoverModelCatalog } from './lib/model-catalog.mjs';
 import { canReadKeys, createPrompt } from './lib/prompt.mjs';
 import { configChanged, createState, projectChanged, runScreen } from './lib/settings-screen.mjs';
-import { chooseReviewers, requireTty } from './setup.mjs';
+import { chooseReviewers, installedHosts, requireTty } from './setup.mjs';
 
-const HELP = `debate.mjs settings — choose reviewers, backup, online checks and whether this project is reviewed
+const HELP = `debate.mjs settings — choose how many reviewers and which, backup, online checks and whether this project is reviewed
 
 Usage:
   settings [--cwd <dir>]     needs an interactive terminal
@@ -36,11 +36,11 @@ export function saveSettings(state, opened, cwd) {
 }
 
 /** What the screen starts from. Asking the CLIs for their models takes a moment, so it says so. */
-export async function screenState(config, { project = null, proposal = false } = {}) {
+export async function screenState(config, { project = null, proposal = false, agents = installedHosts() } = {}) {
   const clis = REVIEWER_CLIS.filter(onPath);
   process.stdout.write('Asking your reviewer CLIs which models they have...\n');
   const catalogs = Object.fromEntries(await Promise.all(clis.map(async cli => [cli, await discoverModelCatalog(cli)])));
-  return createState({ config, clis, catalogs, apps: installedApps().map(app => app.label), project, proposal });
+  return createState({ config, clis, catalogs, apps: installedApps().map(app => app.label), agents, project, proposal });
 }
 
 async function askQuestions(opened, cwd) {

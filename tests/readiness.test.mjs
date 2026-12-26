@@ -76,6 +76,33 @@ test('doctor checks the plan lane and hooks of the selected host, or of every ho
   assert.match(invalid.stdout, /--agent must be/);
 });
 
+test('doctor names the mode, and needs only the reviewers that the mode uses', () => {
+  fs.mkdirSync(path.join(home, '.claude'));
+  const check = (config) => {
+    write(globalFile, JSON.stringify({ version: nativeCfg('claude').version, lead: { cli: 'claude' }, challenger: { cli: 'codex' }, ...config }));
+    const { status, stdout } = doctor();
+    return { status, stdout, lanes: [...stdout.matchAll(/^. lane (\S+):/gm)].map(match => match[1]) };
+  };
+  const single = check({ mode: 'single', judge: { cli: 'codex', model: 'third' } });
+  assert.equal(single.status, 0, single.stdout);
+  assert.deepEqual(single.lanes, ['plan-debate', 'review-main']);
+  assert.match(single.stdout, /✓ config: .*config\.json \(one reviewer\)/);
+  assert.match(single.stdout, /seat claude: plan reviewer claude \(the seat's own CLI/);
+  assert.match(single.stdout, /! code pairing: When you work in Claude Code, it reviews its own work, in a separate session\./);
+
+  const pair = check({});
+  assert.equal(pair.status, 1);
+  assert.match(pair.stdout, /config: .*\(two reviewers\)[^]*✗ lane review-debate: codex .*not on PATH/);
+
+  addClis({ claude: NEVER_CALLED, codex: NEVER_CALLED });
+  const judge = check({ judge: { cli: 'agy' } });
+  assert.equal(judge.status, 1);
+  assert.match(judge.stdout, /config: .*\(two reviewers and a judge\)[^]*✗ lane review-final: agy .*not on PATH/);
+  const same = check({ lanes: { 'review-final': { cli: 'codex' } } });
+  assert.equal(same.status, 0, same.stdout);
+  assert.match(same.stdout, /! code pairing: The judge uses the same model as the Challenger/);
+});
+
 test('doctor reports Git default, legacy skill warning, and Codex manual settings without parsing TOML', () => {
   write(path.join(home, '.codex/config.toml'), 'deliberately invalid TOML');
   fs.mkdirSync(path.join(home, '.agents/skills/debate'), { recursive: true });

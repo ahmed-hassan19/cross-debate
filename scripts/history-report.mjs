@@ -216,7 +216,7 @@ export function aggregateHistory(history, { repeats = null } = {}) {
   const statsOnly = history.workflows.filter(x => x.source.endsWith('StatsOnly')).map(x => x.record);
   const dates = [...history.workflows.map(x => date(x.record.createdAt || x.record.startedAt)), ...history.standalone.map(r => date(r.startedAt))].filter(Boolean).sort();
   const standalone = history.standalone;
-  const stages = standalone.flatMap(r => Object.values(r.stages));
+  const stages = standalone.flatMap(r => Object.values(r.stages)).filter(s => !s.skipped && !s.shortCircuited);
   const finalFindings = standalone.flatMap(r => r.stages.final?.doc.findings || []);
   return { schema: 'cross-debate.history-report.v1', dataset: { until: history.until, earliestStart: dates[0] || null, latestStart: dates.at(-1) || null, startsRecorded: dates.length },
     coverage: history.coverage, planWithoutRepeats: repeats && withoutRepeats(raw.filter(r => r.kind === 'plan'), repeats),
@@ -225,7 +225,7 @@ export function aggregateHistory(history, { repeats = null } = {}) {
       recordedRounds: measure(statsOnly.map(r => r.rounds)), wallElapsedSeconds: measure(statsOnly.map(r => r.durationSec)) },
     standalone: { records: standalone.length, local: standalone.filter(r => r.local).length, pr: standalone.filter(r => !r.local).length,
       withFinishedTimestamp: standalone.filter(r => date(r.finishedAt)).length,
-      withMainAndDebate: standalone.filter(r => r.stages.main && r.stages.debate).length,
+      withMainAndDebate: standalone.filter(r => r.stages.main && r.stages.debate && !r.stages.debate.skipped).length,
       withRenderedReview: standalone.filter(r => object(r.posted)).length,
       sourceFindingOccurrences: standalone.reduce((n, r) => n + (r.stages.main?.doc.findings.length || 0) + (r.stages.debate?.doc.new_findings?.length || 0), 0),
       finalDispositions: distribution(finalFindings.map(f => f.status), ['agreed', 'contested', 'withdrawn']),

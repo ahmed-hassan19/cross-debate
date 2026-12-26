@@ -1,4 +1,4 @@
-<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. Get your ducks in a row before you ship. AI coding agents check each other’s plans and code. Three rubber ducks show one review: the red Codex duck reviews and says a retry can charge twice, the yellow OpenCode duck challenges that and says it’s true and has no test, and the green Claude Code duck decides: it checks orders.py:142 and fixes it.">
+<img src="docs/assets/hero.svg" width="960" alt="Cross-Agent Review. One model is not enough. AI coding agents check each other’s plans and code. Three rubber ducks show one review: the red Codex duck reviews and says a retry can charge twice, the yellow OpenCode duck challenges that and says it’s true and has no test, and the green Claude Code duck decides: it checks orders.py:142 and fixes it.">
 
 <p align="center">Works with <b>Claude Code</b>, <b>Codex</b> and <b>OpenCode</b> in the terminal, and with Claude Code in <a href="docs/setup.md#apps-t3-code-orca-and-others">T3 Code</a>. Cursor, Antigravity and Orca are experimental.</p>
 
@@ -40,8 +40,8 @@ You need Node.js 22+, Git and at least one signed-in reviewer CLI: `claude`, `co
 npx cross-agent-review
 ```
 
-The installer finds your agents, suggests two reviewers and asks once before changing anything. Restart your agent when
-it’s done.
+The installer finds your agents, asks how many reviewers you want, suggests which ones and asks before changing anything.
+Restart your agent when it’s done.
 
 > [!IMPORTANT]
 > Reviews run automatically in every Git project and use your model plans’ quota. Run `npx cross-agent-review off` in a
@@ -53,9 +53,10 @@ it’s done.
 npx cross-agent-review settings
 ```
 
-<img src="docs/assets/settings.svg" width="720" alt="The settings screen in the terminal. Lead: Claude Code. Challenger: Codex. Each has a model and effort. Below: backup at usage limit, check facts online, judge code disputes, and reviews on or off for this project.">
+<img src="docs/assets/settings.svg" width="720" alt="The settings screen in the terminal. Who reviews: two reviewers. Lead: Claude Code. Challenger: Codex. Each has a model and effort. Below: backup at usage limit, check facts online, and reviews on or off for this project.">
 
-One CLI is enough to start. Reviewers from different model families catch more.
+Choose one reviewer to save quota, two so that each catches what the other misses (recommended), or two and a judge, a third
+model that settles their disagreements. One CLI is enough to start, but different model families catch more.
 
 ## Try it
 

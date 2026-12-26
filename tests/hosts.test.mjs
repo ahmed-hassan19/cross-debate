@@ -828,7 +828,7 @@ test('setup wizard writes native config.json on confirm and writes nothing on ca
     const CANCEL = Symbol('cancel');
     const cancelUi = {
       intro() {}, note() {}, outro() {}, log: { info() {}, warn() {} }, isCancel: v => v === CANCEL,
-      select: async () => 'default', confirm: async () => CANCEL, cancel() {},
+      select: async ({ initialValue }) => initialValue ?? 'default', confirm: async () => CANCEL, cancel() {},
     };
     assert.equal(await setup.runSetup(cancelUi), 0);
     assert.equal(fs.existsSync(file), false);
@@ -836,7 +836,7 @@ test('setup wizard writes native config.json on confirm and writes nothing on ca
     let confirmCount = 0;
     const acceptUi = {
       intro() {}, note() {}, outro() {}, log: { info() {}, warn() {} }, isCancel: () => false,
-      select: async () => 'default', confirm: async () => (++confirmCount === 1), cancel() {},
+      select: async ({ initialValue }) => initialValue ?? 'default', confirm: async () => (++confirmCount === 1), cancel() {},
     };
     await setup.runSetup(acceptUi);
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));

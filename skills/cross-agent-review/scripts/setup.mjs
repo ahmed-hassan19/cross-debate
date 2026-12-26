@@ -6,12 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  CLI, SEATS, PLAN_LANES, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, CLI_REGISTRY,
+  CLI, SEATS, OPTIONAL_CODE_FINAL_LANE,
   onPath, reviewerInstalled, planLaneNames, usage, parseArgs, debateHome, probeWritable,
   loadLaneConfig, skillVersion, repositoryScope, opencodeMajor, opencodeVersion, opencodeHasSessionHooks, OPENCODE_SESSION_HOOKS_MIN, readSettings,
 } from './lib/common.mjs';
 import {
-  CONFIG_VERSION, REVIEWER_CLIS, CLAUDE_EFFORT,
+  CONFIG_VERSION, REVIEWER_CLIS, CLAUDE_EFFORT, ROLE_LANES, isSameReviewer, modeOf, rolesOf, withMode,
   globalConfigPath, activeConfigPath, parseConfigDocument, readConfigFile, materializeConfig, writeConfigAtomic, validateReviewerSpec,
 } from './lib/config.mjs';
 import { resolveReviewOverride, resolveFallbackChain, diagnostic } from './lib/recovery.mjs';
@@ -32,8 +32,8 @@ Usage:
 
 Recommended installer: npx --yes cross-agent-review (Node 22+) in your own terminal.
 Global reviewer config lives at ~/.config/cross-agent-review/config.json (or $XDG_CONFIG_HOME/cross-agent-review/config.json).
-Edit config.json directly for advanced overrides (fallbacks, fallbackByCli, opencodeKeepPlugins, plan-judge,
-review-final, or workflow options), then run "setup doctor" to validate it.
+Edit config.json directly for advanced overrides (lanes, fallbacks, fallbackByCli, opencodeKeepPlugins or
+workflow options), then run "setup doctor" to validate it.
 --write shows the change and asks y/N in an interactive terminal, keeping a *.debate-bak backup.
 doctor checks the agents this computer has unless --agent selects one. It never launches reviewers or verifies sign-in.
 `;
@@ -54,19 +54,19 @@ const anyOf = (values) => new Intl.ListFormat('en', { type: 'disjunction' }).for
 
 export const ROLES = [
   {
-    name: 'Lead reviewer', code: 'review-main', plan: 'plan-debate', effort: 'high',
+    key: 'lead', name: 'Lead reviewer', effort: 'high',
     cli: 'Your most capable, deep-thinking model works best here.',
     about: [
       'Goes through your code changes and pull requests first and writes down every',
-      'problem it finds. After the Challenger has pushed back, it takes a second look',
-      'and makes the final call on which problems are real. On plans, it gives a',
-      'second, independent opinion.',
+      'problem it finds. On pull requests it also makes the final call after the',
+      'Challenger has pushed back, unless there is a judge. On plans, it gives a',
+      'second, independent opinion. With one reviewer, it is the only one.',
       'Best fit: your most capable model, one built for deep thinking (a frontier or',
       '"reasoning" model), with high effort. This role does the most work.',
     ],
   },
   {
-    name: 'Challenger', code: 'review-debate', plan: 'plan-main', effort: 'medium or high',
+    key: 'challenger', name: 'Challenger', effort: 'medium or high',
     cli: 'A different model family from the Lead works best here.',
     about: [
       'Plays the skeptic. It questions each of the Lead reviewer\'s findings, flags the',
@@ -78,11 +78,27 @@ export const ROLES = [
       'models tend to just agree.',
     ],
   },
+  {
+    key: 'judge', name: 'Judge', effort: 'high',
+    cli: 'A third model works best here.',
+    about: [
+      'Optional. Settles what the other two disagree on, so that neither of them rules',
+      'on its own finding.',
+      'Best fit: a third model, about as capable as the Lead.',
+    ],
+  },
 ];
 
+const MODE_OPTIONS = [
+  { value: 'single', label: 'One reviewer', hint: 'uses the least quota' },
+  { value: 'pair', label: 'Two reviewers', hint: 'recommended, each catches what the other misses' },
+  { value: 'judge', label: 'Two reviewers and a judge', hint: 'a third model settles disagreements' },
+];
+export const MODE_LABELS = Object.fromEntries(MODE_OPTIONS.map(({ value, label }) => [value, label]));
+
 export const ROLES_NOTE = [
-  'Cross-Agent Review asks two AI reviewers to look over your work before your agent shows it',
-  'to you. They run in the background, through CLIs you already have signed in.',
+  'Cross-Agent Review asks one or two AI reviewers to look over your work before your agent',
+  'shows it to you. They run in the background, through CLIs you already have signed in.',
   ...ROLES.flatMap(role => ['', role.name, ...role.about.map(line => `  ${line}`)]),
   '',
   'Effort is how long a model thinks before it answers. Higher effort is more',
@@ -90,7 +106,7 @@ export const ROLES_NOTE = [
   'CLI\'s own default.',
   '',
   'Your agent then checks every claim against the actual code before acting on it.',
-  'Agreement between the two reviewers is not treated as proof.',
+  'Agreement between reviewers is not treated as proof.',
 ].join('\n');
 
 // ---------- shared ----------
@@ -171,9 +187,9 @@ function dialMessage(role, cli, efforts) {
   return `${role.name} effort: ${levels} (${role.effort} recommended; Enter for the CLI default)`;
 }
 
-function defaultLabel(complete, available) {
-  if (complete) return 'Keep my current reviewers';
-  const askModel = available.slice(0, 2).includes('opencode') ? ' OpenCode will ask for a model.' : '';
+function defaultLabel(mode, available) {
+  if (mode === 'single') return 'Pick one for me, with its default model';
+  const askModel = `${available.slice(0, 2).includes('opencode') ? ' OpenCode will ask for a model.' : ''}${mode === 'judge' ? ' A third CLI judges, or you choose a judge next.' : ''}`;
   if (available.length === 1) return `Use ${available[0]} for both roles (works, but two model families catch more).${askModel}`;
   const [lead, challenger] = available;
   return `Use ${lead} + ${challenger} with their default models. ${REVIEWER_LABELS[lead]} leads, ${REVIEWER_LABELS[challenger]} challenges.${askModel}`;
@@ -184,55 +200,102 @@ function sameReviewerSpec(a, b) {
     && (a.effort ?? null) === (b.effort ?? null) && (a.variant ?? null) === (b.variant ?? null);
 }
 
-/** Merge chosen Lead/Challenger pairs into a cross-agent-review.config.v1 document, preserving unrelated settings. */
-export function applyReviewerPairs(current, { planPair, codePair, custom = false }) {
-  const next = structuredClone(current || { version: CONFIG_VERSION });
-  next.version = CONFIG_VERSION;
-  const existingLanes = materializeConfig(next).lanes;
-  const [codeLead, codeChallenger] = codePair;
-  const [planLead, planChallenger] = planPair;
-
-  if (custom || !next.lead) next.lead = codeLead;
-  if (custom || !next.challenger) next.challenger = codeChallenger;
-
-  const lanes = next.lanes ? { ...next.lanes } : {};
-  const planDiffers = !sameReviewerSpec(planLead, codeLead) || !sameReviewerSpec(planChallenger, codeChallenger);
-  if (custom) {
-    if (planDiffers) {
-      lanes['plan-debate'] = planLead;
-      lanes['plan-main'] = planChallenger;
-    } else {
-      delete lanes['plan-debate'];
-      delete lanes['plan-main'];
-    }
-    delete lanes['review-main'];
-    delete lanes['review-debate'];
-    for (const name of Object.keys(lanes)) {
-      if (name.startsWith('plan-main-')) lanes[name] = planChallenger;
-      if (name.startsWith('plan-debate-')) lanes[name] = planLead;
-    }
-  } else {
-    if (!existingLanes['plan-debate'] && !next.lead) lanes['plan-debate'] = planLead;
-    if (!existingLanes['plan-main'] && !next.challenger) lanes['plan-main'] = planChallenger;
-  }
+/** Merge chosen reviewers (the Lead, then the Challenger if there is one) into a config, keeping everything unrelated. */
+export function applyReviewerPairs(current, { planPair, codePair, judge = null }) {
+  const next = { ...structuredClone(current || {}), version: CONFIG_VERSION };
+  const lanes = { ...next.lanes };
+  codePair.forEach((code, i) => {
+    const { key } = ROLES[i], [codeLane, planLane] = ROLE_LANES[key], plan = planPair[i];
+    next[key] = code;
+    delete lanes[codeLane];
+    if (sameReviewerSpec(plan, code)) delete lanes[planLane]; else lanes[planLane] = plan;
+    for (const name of Object.keys(lanes)) if (name.startsWith(`${planLane}-`)) lanes[name] = plan;
+  });
+  if (judge) { next.judge = judge; delete lanes[OPTIONAL_CODE_FINAL_LANE]; }
   if (Object.keys(lanes).length) next.lanes = lanes;
   else delete next.lanes;
   return next;
 }
 
-const REVIEW_LANES = [...Object.values(PLAN_LANES), ...CODE_REVIEW_LANES];
-/** The agent starts every reviewer itself, so this setup needs no reviewer CLI. */
-export const hasOnlyNativeReviewers = (document) => {
-  const { lanes } = materializeConfig(document);
-  return REVIEW_LANES.every(name => lanes[name]?.implementer === 'native');
+const usedLanes = (document) => {
+  const { mode, lanes } = materializeConfig(document);
+  return rolesOf(mode).flatMap(role => ROLE_LANES[role]).map(name => lanes[name]);
 };
+/** The agent starts every reviewer itself, so this setup needs no reviewer CLI. */
+export const hasOnlyNativeReviewers = document => usedLanes(document).every(lane => lane?.implementer === 'native');
+
+/** Ask through `ui`; leaving any question cancels the whole flow. */
+const asker = ui => async (type, options) => {
+  const answer = await ui[type](options);
+  if (ui.isCancel(answer)) throw new Error('cancelled');
+  return answer;
+};
+
+export const chooseMode = (ui, current) => asker(ui)('select', { message: 'How many reviewers should check your work?', options: MODE_OPTIONS, initialValue: modeOf(current) });
+
+/** Ask for one reviewer. `taken` are the reviewers whose model it must not repeat. */
+async function askReviewer(ask, { role, name, available, catalogs, initial, known, base, taken = [] }) {
+  const cli = await ask('select', {
+    message: `${name}: which CLI? ${role.cli}`,
+    options: available.map(value => ({ value, label: REVIEWER_LABELS[value] })),
+    initialValue: initial,
+  });
+  const isTaken = model => taken.some(other => isSameReviewer(other, buildReviewer({ cli, model })));
+  const problemWith = model => specError(buildReviewer({ cli, model })) ?? (isTaken(model) ? 'One of the two reviewers already uses this model' : undefined);
+  let model;
+  if (cli === 'opencode') {
+    model = await ask('text', {
+      message: `${name} model: OpenCode provider/model`,
+      validate: value => (!/^[^/\s]+\/\S+$/.test(value || '') ? 'Enter the provider/model ID from your OpenCode configuration' : problemWith(value)),
+    });
+  } else {
+    if (!catalogs.has(cli)) catalogs.set(cli, await discoverModelCatalog(cli));
+    model = await ask('select', {
+      message: `${name} model${isTaken() ? `. Another reviewer uses ${REVIEWER_LABELS[cli]}'s default model, which could be one of these` : ''}`,
+      options: modelMenu(cli, catalogs.get(cli), known?.implementer === cli ? known.model : null).filter(({ value }) => !isTaken(value)),
+      initialValue: 'default',
+    });
+    if (model === 'other') model = await ask('text', { message: 'Enter another model ID', validate: value => problemWith(value || '') });
+  }
+  const dial = cli === 'opencode' ? 'variant' : 'effort';
+  const efforts = cli === 'agy' ? agyEfforts(catalogs.get(cli) ?? [], model) : null;
+  const value = efforts?.length !== 0 ? await ask('text', {
+    message: dialMessage({ ...role, name }, cli, efforts),
+    defaultValue: 'none',
+    validate: v => (efforts && v && v !== 'none' && !efforts.includes(v) ? `${model} supports ${anyOf(efforts)}` : undefined) ?? specError(buildReviewer({ cli, model: model || 'default', dial, value: v || 'none' })),
+  }) : 'none';
+  return buildReviewer({ base, cli, model: model || 'default', dial, value: value || 'none' });
+}
+
+/** Fill the roles the mode still misses with the installed CLIs, asking only for what has no default. */
+export async function defaultReviewers(ui, { available, current, mode = modeOf(current), agents }) {
+  const wanted = withMode(current, mode);
+  if (hasOnlyNativeReviewers(wanted)) return wanted;
+  const ask = asker(ui);
+  const agent = mode === 'single' && agents.length > 1 && available.length > 1 && !materializeConfig(current).lanes['review-main'] ? await ask('select', {
+    message: 'Which agent do you code with most? Setup picks a different one as the reviewer.',
+    options: agents.map(value => ({ value, label: HOST_LABELS[value] ?? 'Another agent' })), initialValue: agents[0],
+  }) : agents[0];
+  let { config, templates } = proposeDefaultConfig(available, current, { mode, agent });
+  if (Object.keys(templates).length) {
+    const opencodeModel = await ask('text', {
+      message: 'Which model should OpenCode review with? Enter provider/model',
+      validate: model => (specError({ cli: 'opencode', model: model || undefined }) ? 'Enter the provider/model ID from your OpenCode configuration' : undefined),
+    });
+    ({ config } = proposeDefaultConfig(available, current, { mode, agent, opencodeModel }));
+  }
+  if (mode !== 'judge' || materializeConfig(config).lanes[OPTIONAL_CODE_FINAL_LANE]) return config;
+  return withMode({ ...config, judge: await askReviewer(ask, judgeQuestion(config, available)) }, mode);
+}
+
+function judgeQuestion(config, available, taken = usedLanes(config).filter(Boolean)) {
+  const free = available.find(cli => !taken.some(other => (other.cli ?? other.implementer) === cli));
+  return { role: ROLES[2], name: ROLES[2].name, available, catalogs: new Map(), initial: config.judge?.cli ?? free ?? available[0], known: materializeConfig(config).lanes[OPTIONAL_CODE_FINAL_LANE], base: config.judge, taken };
+}
+
 /** Shared interactive reviewer selection used by both `npx cross-agent-review` and `debate.mjs setup`. */
-export async function chooseReviewers(ui, { available, current }) {
-  const ask = async (type, options) => {
-    const answer = await ui[type](options);
-    if (ui.isCancel(answer)) throw new Error('cancelled');
-    return answer;
-  };
+export async function chooseReviewers(ui, { available, current, agents = installedHosts() }) {
+  const ask = asker(ui);
   const withNative = async (config) => {
     const apps = installedApps().map(app => app.label).join(' and ');
     if (!apps) return config;
@@ -242,109 +305,90 @@ export async function chooseReviewers(ui, { available, current }) {
     });
     return nativeReviewers || config.options?.nativeReviewers ? { ...config, options: { ...config.options, nativeReviewers } } : config;
   };
-  const effective = materializeConfig(current).lanes;
-  const complete = REVIEW_LANES.every(name => effective[name]);
-  if (!available.length && complete) return structuredClone(current);
+  if (!available.length && usedLanes(current).every(Boolean)) return structuredClone(current);
+  const mode = await chooseMode(ui, current);
+  const wanted = withMode(current, mode), used = usedLanes(wanted), isComplete = used.every(Boolean);
+  const label = isComplete ? 'Keep my current reviewers' : used.some(Boolean) ? 'Keep my current reviewers and add what is missing' : defaultLabel(mode, available);
   const choice = await ask('select', {
     message: 'Who should review your work?',
     options: [
-      { value: 'default', label: defaultLabel(complete, available), hint: 'recommended' },
+      { value: 'default', label, hint: 'recommended' },
       { value: 'custom', label: 'Choose reviewers and models for plans and code' },
     ],
   });
+  if (choice === 'default') return withNative(isComplete ? structuredClone(wanted) : await defaultReviewers(ui, { available, current, mode, agents }));
 
-  if (complete && choice === 'default') return withNative(structuredClone(current));
-
-  const catalogs = new Map();
+  const { lanes } = materializeConfig(current), catalogs = new Map();
   const choosePair = async (stage, initial = []) => {
     const pair = [];
-    for (const [i, role] of ROLES.entries()) {
-      const name = choice === 'custom' ? `${stage === 'plan' ? 'Plan' : 'Code'} review · ${role.name}` : role.name;
-      const cli = choice === 'custom' ? await ask('select', {
-        message: `${name}: which CLI? ${role.cli}`,
-        options: available.map(value => ({ value, label: REVIEWER_LABELS[value] })),
-        initialValue: initial[i]?.cli ?? available[i % available.length],
-      }) : available[i % Math.min(2, available.length)];
-      let model = 'default';
-      if (cli === 'opencode') {
-        model = await ask('text', {
-          message: `${name} model: OpenCode provider/model`,
-          validate: value => (!/^[^/\s]+\/\S+$/.test(value || '')
-            ? 'Enter the provider/model ID from your OpenCode configuration'
-            : specError(buildReviewer({ cli, model: value }))),
-        });
-      } else if (choice === 'custom') {
-        const existing = effective[stage === 'plan' ? role.plan : role.code];
-        if (!catalogs.has(cli)) catalogs.set(cli, await discoverModelCatalog(cli));
-        const selection = await ask('select', {
-          message: `${name} model`,
-          options: modelMenu(cli, catalogs.get(cli), existing?.implementer === cli ? existing.model : null),
-          initialValue: 'default',
-        });
-        model = selection === 'other' ? await ask('text', {
-          message: 'Enter another model ID',
-          validate: value => specError(buildReviewer({ cli, model: value || '' })),
-        }) : selection;
-      }
-      const dial = cli === 'opencode' ? 'variant' : 'effort';
-      const efforts = cli === 'agy' ? agyEfforts(catalogs.get(cli) ?? [], model) : null;
-      const value = choice === 'custom' && efforts?.length !== 0 ? await ask('text', {
-        message: dialMessage({ ...role, name }, cli, efforts),
-        defaultValue: 'none',
-        validate: v => (efforts && v && v !== 'none' && !efforts.includes(v) ? `${model} supports ${anyOf(efforts)}` : undefined) ?? specError(buildReviewer({ cli, model: model || 'default', dial, value: v || 'none' })),
-      }) : 'none';
-      const base = stage === 'code' ? (i === 0 ? current?.lead : current?.challenger) : {};
-      pair.push(buildReviewer({ base, cli, model: model || 'default', dial, value: value || 'none' }));
+    for (const [i, role] of ROLES.slice(0, mode === 'single' ? 1 : 2).entries()) {
+      pair.push(await askReviewer(ask, {
+        role, name: `${stage === 'plan' ? 'Plan' : 'Code'} review · ${mode === 'single' ? 'Reviewer' : role.name}`, available, catalogs,
+        initial: initial[i]?.cli ?? available[i % available.length], known: lanes[ROLE_LANES[role.key][stage === 'plan' ? 1 : 0]], base: stage === 'code' ? current?.[role.key] : {},
+      }));
     }
     return pair;
   };
-
   const planPair = await choosePair('plan');
-  const codePair = choice === 'custom' && await ask('select', {
+  const codePair = await ask('select', {
     message: 'Code reviews: use the same reviewers as plans?',
     options: [
       { value: 'same', label: 'Yes, same CLIs, models, and effort' },
       { value: 'separate', label: 'No, choose code reviewers separately', hint: 'for example, lighter models or lower effort' },
     ],
   }) === 'separate' ? await choosePair('code', planPair) : planPair;
+  const judge = mode === 'judge' ? await askReviewer(ask, judgeQuestion(current, available, [...planPair, ...codePair])) : null;
+  return withNative(withMode(applyReviewerPairs(current, { planPair, codePair, judge }), mode));
+}
 
-  return withNative(applyReviewerPairs(current, { planPair, codePair, custom: choice === 'custom' }));
+/** What is worth knowing about the reviewers in use: one that checks its own agent's work, or two that are the same model. */
+export function reviewerWarnings({ mode, lanes }, agents) {
+  const [lead, challenger, judge] = rolesOf(mode).map(role => lanes[ROLE_LANES[role][0]]);
+  if (mode === 'single') {
+    const own = agents.find(agent => agent === (lead?.provider ?? lead?.implementer));
+    return own ? [`When you work in ${(HOST_LABELS[own] ?? 'another agent').replace(' (experimental)', '')}, it reviews its own work, in a separate session.`] : [];
+  }
+  return [
+    ...(isSameReviewer(lead, challenger) ? ['Both reviewers use the same model. Two model families catch more.'] : []),
+    ...(isSameReviewer(judge, lead) || isSameReviewer(judge, challenger) ? [`The judge uses the same model as the ${isSameReviewer(judge, lead) ? 'Lead' : 'Challenger'}. A third model judges more independently.`] : []),
+  ];
 }
 
 // ---------- reviewers (non-interactive proposal) ----------
 
-export function proposeDefaultConfig(available, current = null, { opencodeModel = null } = {}) {
+/**
+ * Fill the roles that `mode` uses and nobody has yet, or that only have one of their two lanes. A single reviewer is
+ * preferably not the CLI of `agent`, the agent whose work it checks. A judge is only proposed when a third CLI can
+ * judge with its default model.
+ */
+export function proposeDefaultConfig(available, current = null, { mode = modeOf(current), agent = null, opencodeModel = null } = {}) {
   const order = REVIEWER_CLIS.filter(c => available.includes(c));
-  const leadCli = order[0];
-  const challengerCli = order.find(c => c !== leadCli) ?? leadCli;
-  const warnings = order.length === 1 ? [`only ${order[0]} is available: supported single-CLI setup; identical model choices limit reviewer diversity`] : [];
-  const next = structuredClone(current || { version: CONFIG_VERSION });
-  next.version = CONFIG_VERSION;
-  const existing = materializeConfig(next).lanes;
-  const needsLead = !existing['review-main'] && !existing['plan-debate'] && !next.lead;
-  const needsChallenger = !existing['review-debate'] && !existing['plan-main'] && !next.challenger;
-  if (!order.length && !hasOnlyNativeReviewers(next)) throw usage(`no reviewer CLI found on PATH (${REVIEWER_CLIS.join(', ')})`);
-  const makeSpec = (cli) => (cli === 'opencode' ? (opencodeModel ? { cli, model: opencodeModel } : null) : { cli });
-  const templates = {};
+  const warnings = order.length === 1 && mode !== 'single' ? [`only ${order[0]} is available: supported single-CLI setup; identical model choices limit reviewer diversity`] : [];
+  const next = { ...structuredClone(current || {}), version: CONFIG_VERSION };
+  if (!order.length && !hasOnlyNativeReviewers(withMode(next, mode))) throw usage(`no reviewer CLI found on PATH (${REVIEWER_CLIS.join(', ')})`);
+  const { lanes } = materializeConfig(next), templates = {};
+  const existing = Object.fromEntries(rolesOf(mode).map(role => [role, ROLE_LANES[role].filter(name => lanes[name])]));
+  const used = Object.values(existing).flat().map(name => lanes[name].provider ?? lanes[name].implementer);
   let added = false;
-
-  if (needsLead) {
-    const spec = makeSpec(leadCli);
-    if (spec) { next.lead = spec; added = true; }
-    else templates.lead = { cli: 'opencode', model: '<provider/model>' };
+  for (const [role, names] of Object.entries(existing)) {
+    if (names.length === ROLE_LANES[role].length) continue;
+    if (names.length) { next[role] = structuredClone(next.lanes[names[0]]); added = true; continue; }
+    const free = order.find(cli => !used.includes(cli) && !(mode === 'single' && cli === agent));
+    const cli = free ?? (role === 'judge' ? null : order[0]);
+    if (!cli || (role === 'judge' && cli === 'opencode')) continue;
+    used.push(cli);
+    if (cli === 'opencode' && !opencodeModel) { templates[role] = { cli, model: '<provider/model>' }; continue; }
+    next[role] = cli === 'opencode' ? { cli, model: opencodeModel } : { cli };
+    added = true;
   }
-  if (needsChallenger) {
-    const spec = makeSpec(challengerCli);
-    if (spec) { next.challenger = spec; added = true; }
-    else templates.challenger = { cli: 'opencode', model: '<provider/model>' };
-  }
-  return { config: next, added, templates, warnings };
+  return { config: withMode(next, mode), added, templates, warnings };
 }
 
 /** Per seat, which CLIs review its plans, flagging a secondary that repeats the primary reviewer's model or the seat's own CLI. */
-export function seatPairs(lanes, seats) {
+export function seatPairs(lanes, seats, mode) {
   return seats.map(seat => {
-    const [first, second] = planLaneNames(seat, lanes).map(name => lanes[name]);
+    const [first, second] = planLaneNames(seat, { lanes, mode }).map(name => lanes[name]);
+    if (mode === 'single') return `seat ${seat}: plan reviewer ${first?.provider ?? first?.implementer ?? 'missing'}${first?.implementer === seat ? " (the seat's own CLI; review runs in a separate session)" : ''}`;
     const primary = first?.implementer ?? null;
     const secondary = second?.implementer ?? null;
     const repeatsPrimary = secondary && secondary === primary && (second.model ?? null) === (first.model ?? null);
@@ -370,10 +414,10 @@ export async function reviewersCommand(flags, ask = null) {
     out.write(`\nopencode reviewers need a model; rerun with --opencode-model <provider/model>. Template:\n${JSON.stringify(proposal.templates, null, 2)}\n`);
     throw usage('--opencode-model <provider/model> is required for the opencode reviewers above; nothing was written');
   }
-  const mergedLanes = materializeConfig(parsed.document).lanes;
-  if (!proposal.added) out.write('lead and challenger reviewers are already configured; nothing to add\n');
+  const { lanes: mergedLanes, mode } = materializeConfig(parsed.document);
+  if (!proposal.added) out.write('reviewers are already configured; nothing to add\n');
   else out.write(`\nreviewers to configure:\n${JSON.stringify(parsed.document, null, 2)}\n`);
-  for (const line of seatPairs(mergedLanes, available.filter(cli => AGENTS.includes(cli)))) out.write(`${line}\n`);
+  for (const line of seatPairs(mergedLanes, available.filter(cli => AGENTS.includes(cli)), mode)) out.write(`${line}\n`);
   if (flags.write && proposal.added) {
     const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
     confirmAndWrite(file, before, `${JSON.stringify(parsed.document, null, 2)}\n`, (f) => writeConfigAtomic(f, parsed.document), ask);
@@ -701,29 +745,10 @@ export function hooksCommand(flags, ask = null) {
 
 // ---------- doctor & readiness ----------
 
-/** Optional Stage 3 adjudication lane readiness; returns null when review-final is not configured. */
-export function reviewFinalReadiness(cwd, config) {
-  try {
-    config ??= loadLaneConfig(cwd);
-    const entry = config.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? config.lanes[OPTIONAL_CODE_FINAL_LANE] : null;
-    if (!entry) return null;
-    resolveReviewOverride(cwd, OPTIONAL_CODE_FINAL_LANE, { config });
-    const bin = CLI_REGISTRY[entry.implementer]?.binary ?? entry.implementer;
-    if (bin !== 'native' && !onPath(bin)) throw usage(`${entry.implementer} is not on PATH`);
-    return { lane: OPTIONAL_CODE_FINAL_LANE, ok: true, entry };
-  } catch (error) {
-    return {
-      lane: OPTIONAL_CODE_FINAL_LANE,
-      ok: false,
-      entry: config?.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? config.lanes[OPTIONAL_CODE_FINAL_LANE] : undefined,
-      error: diagnostic(error.message),
-    };
-  }
-}
-
+const codeLanes = mode => rolesOf(mode).map(role => ROLE_LANES[role][0]);
 /** Code lanes that a GitHub PR review cannot use: it skips native reviewers, so each lane needs another one in its chain. */
 function pullRequestGaps(cwd, config, settings) {
-  return [...CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE].filter(lane => config.lanes[lane]?.implementer === 'native'
+  return codeLanes(config.mode).filter(lane => config.lanes[lane]?.implementer === 'native'
     && resolveFallbackChain(cwd, lane, { config, settings }).every(({ implementer }) => implementer === 'native'));
 }
 /** Check the effective reviewers without writing settings or launching a reviewer. */
@@ -735,19 +760,19 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
       const parsed = parseConfigDocument(JSON.stringify(globalConfig), 'proposed reviewer settings');
       if (!parsed.ok) throw new Error(parsed.error);
       const materialized = materializeConfig(parsed.document);
-      config = { version: CONFIG_VERSION, globalPath: globalConfigPath(), globalPresent: true, lanes: materialized.lanes, settings: materialized.settings };
+      config = { version: CONFIG_VERSION, globalPath: globalConfigPath(), globalPresent: true, ...materialized };
       settings = materialized.settings;
     } else {
       config = loadLaneConfig(cwd);
       settings = config.settings ?? readSettings();
     }
   } catch (error) {
-    return { ok: false, fallbackOk: false, lanes: {}, checks: [{ lane: 'configuration', ok: false, error: error.message }], fallbackChecks: [], optionalChecks: [] };
+    return { ok: false, fallbackOk: false, mode: 'pair', lanes: {}, checks: [{ lane: 'configuration', ok: false, error: error.message }], fallbackChecks: [], optionalChecks: [] };
   }
 
   const names = new Set([
-    ...seats.flatMap(seat => planLaneNames(seat, config.lanes)),
-    ...CODE_REVIEW_LANES,
+    ...seats.flatMap(seat => planLaneNames(seat, config)),
+    ...codeLanes(config.mode),
   ]);
   const checks = [...names].map(lane => {
     const entry = config.lanes[lane];
@@ -793,17 +818,17 @@ export async function reviewerReadiness(cwd, { globalConfig, seats = AGENTS } = 
       : null
   ));
 
-  const finalCheck = reviewFinalReadiness(cwd, config);
   const fallbackOk = fallbackChecks.every(check => check.ok);
   return {
     ok: checks.every(check => check.ok),
     fallbackOk,
     nativeReviewers: settings?.nativeReviewers === true,
     pullRequestGaps: fallbackOk ? pullRequestGaps(cwd, config, settings) : [],
+    mode: config.mode,
     lanes: config.lanes,
     checks,
     fallbackChecks,
-    optionalChecks: [judgeReadiness(cwd, config), ...(finalCheck ? [finalCheck] : [])],
+    optionalChecks: [judgeReadiness(cwd, config)],
   };
 }
 
@@ -834,13 +859,13 @@ export async function doctorCommand(flags) {
   add(gitv.status === 0 ? 'ok' : 'fail', 'git', gitv.status === 0 ? gitv.stdout.trim() : 'not found');
   const gh = spawnSync('gh', ['auth', 'status'], { encoding: 'utf8' });
   add(gh.status === 0 ? 'ok' : 'warn', 'gh', gh.error ? 'not installed (needed for PR review and approve-delete)' : gh.status === 0 ? 'authenticated' : 'not authenticated (needed for PR review and approve-delete)');
-  add('ok', 'config', activeConfigPath());
   for (const name of [LEGACY_NAME, 'debate']) {
     const legacyDir = path.join(os.homedir(), '.agents', 'skills', name);
     if (fs.existsSync(legacyDir)) add('warn', 'legacy skill', `old ${legacyDir} directory found; ${name === LEGACY_NAME ? 'run npx --yes cross-agent-review in your own terminal to finish the move' : 'remove it if you no longer need the old skill name'}`);
   }
   const available = REVIEWER_CLIS.filter(onPath);
-  const { ok: isReady, lanes, checks, fallbackChecks = [], optionalChecks = [], nativeReviewers, pullRequestGaps: gaps = [] } = await reviewerReadiness(cwd, { seats });
+  const { ok: isReady, mode, lanes, checks, fallbackChecks = [], optionalChecks = [], nativeReviewers, pullRequestGaps: gaps = [] } = await reviewerReadiness(cwd, { seats });
+  add('ok', 'config', `${activeConfigPath()} (${MODE_LABELS[mode].toLowerCase()})`);
   add(available.length ? 'ok' : isReady ? 'warn' : 'fail', 'reviewer CLIs', available.join(', ') || `none on PATH${isReady ? '; your agent starts every reviewer itself' : ''}`);
   const scope = repositoryScope(cwd);
   add(scope.warnings.length ? 'warn' : 'ok', 'automatic reviews', !scope.identity ? 'off: not a Git repository' : scope.warnings.length ? scope.warnings.join('; ') : scope.enabled ? `on: ${scope.configured === null ? 'Git default' : 'explicitly enabled'}${scope.effective ? '' : ' (session off)'}${scope.effective && !scope.gitGate ? ' (git gate off)' : ''}` : 'off: explicit project opt-out');
@@ -865,9 +890,8 @@ export async function doctorCommand(flags) {
   if (fallbackChecks.some(check => !check.ok)) add('warn', 'repair fallbacks', `fix or remove invalid fallback entries in ${activeConfigPath()}`);
   if (nativeReviewers) add('ok', 'native reviewers', `on: inside ${APPS.map(app => app.label).join(' and ')} your agent starts the reviewers itself, with your own settings and permissions`);
   if (gaps.length) add('warn', 'GitHub PR reviews', `cannot run: ${gaps.join(', ')} ${gaps.length === 1 ? 'has' : 'have'} only native reviewers, and those reviews need isolated ones; add a claude, codex, opencode or agy fallback`);
-  for (const line of seatPairs(lanes, seats)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
-  if (lanes['review-main'] && lanes['review-debate'] && lanes['review-main'].implementer === lanes['review-debate'].implementer
-    && lanes['review-main'].model === lanes['review-debate'].model) add('warn', 'code pairing', 'supported; identical CLI/model choices limit reviewer diversity');
+  for (const line of seatPairs(lanes, seats, mode)) add(line.includes('limited model diversity') ? 'warn' : 'ok', 'plan pairing', line);
+  for (const line of reviewerWarnings({ mode, lanes }, seats)) add('warn', 'code pairing', line);
   add('warn', 'reviewer sign-in', 'unverified; sign in using each configured CLI in your own terminal (doctor does not launch reviewers)');
   const writable = probeWritable(debateHome());
   add(writable ? 'fail' : 'ok', 'DEBATE_HOME', writable || debateHome());

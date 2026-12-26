@@ -27,12 +27,12 @@ export function suggestionBlock(text) {
  * One inline comment. The HTML marker stays first so babysit-pr and the re-run check find it.
  * `suggestion` is passed only after the caller checked the anchor covers exactly the replaced lines.
  */
-export function renderInline(f, suggestion) {
+export function renderInline(f, suggestion, { isSingle = false } = {}) {
   const level = levelOf(f);
   const quote = (text) => text.split('\n').map(l => `> ${l}`.trimEnd()).join('\n');
   let body = `<!-- debate-review:${f.id} status=${f.status} severity=${f.severity} level=${level} -->\n`;
   body += `> [!${ALERT[level]}]\n`;
-  body += quote(`**${level}, ${statusPhrase(f)}** ${f.claim}`) + '\n\n';
+  body += quote(`**${level}${isSingle ? '.' : `, ${statusPhrase(f)}`}** ${f.claim}`) + '\n\n';
   if (f.evidence) body += `${f.evidence}\n\n`;
   if (f.recommendation) body += `Suggested: ${f.recommendation}\n\n`;
   if (suggestion !== undefined) body += `${suggestionBlock(suggestion)}\n\n`;
@@ -51,13 +51,13 @@ export function renderBody({ who, finalDoc, posted, unanchored }) {
   let body = `<!-- debate-review head=${finalDoc.head} main=${who.main.implementer} debate=${second} agreed=${agreed} contested=${contested} p0=${counts.P0} p1=${counts.P1} p2=${counts.P2} -->\n`;
   body += `| Level | Count |\n| --- | ---: |\n`;
   body += `| P0 | ${counts.P0} |\n| P1 | ${counts.P1} |\n| P2 | ${counts.P2} |\n| contested | ${contested} |\n\n`;
-  body += `**debate-review** on \`${finalDoc.head.slice(0, 7)}\`, main \`${who.main.implementer}\`, second \`${second}\`.\n\n`;
+  body += `**debate-review** on \`${finalDoc.head.slice(0, 7)}\`, ${who.debate ? `main \`${who.main.implementer}\`, second \`${second}\`` : `reviewer \`${who.main.implementer}\``}.\n\n`;
   body += `${finalDoc.summary || ''}\n`;
 
   if (unanchored.length > 0) {
     body += `\nFindings outside the diff (could not be anchored inline):\n`;
     for (const f of unanchored) {
-      body += `\n- **${levelOf(f)}, ${f.status}.** \`${f.file}:${f.line_start}\` ${f.claim}`;
+      body += `\n- **${levelOf(f)}${who.debate ? `, ${f.status}` : ''}.** \`${f.file}:${f.line_start}\` ${f.claim}`;
     }
     body += '\n';
   }

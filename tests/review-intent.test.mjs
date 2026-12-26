@@ -52,7 +52,7 @@ function setup({ lanes } = {}) {
     GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com',
   };
   for (const d of [repo, env.HOME]) fs.mkdirSync(d, { recursive: true });
-  writeCrossDebateConfig(env.XDG_CONFIG_HOME, { options: { codeReviewJudge: true }, ...(lanes ?? { lead: { cli: 'codex' }, challenger: { cli: 'claude' } }) });
+  writeCrossDebateConfig(env.XDG_CONFIG_HOME, { judge: { cli: 'codex', model: 'judge' }, ...(lanes ?? { lead: { cli: 'codex' }, challenger: { cli: 'claude' } }) });
   common.ensureHome(env.DEBATE_HOME);
   const exec = (cmd, args) => {
     const r = spawnSync(cmd, args, { cwd: repo, env, encoding: 'utf8' });
@@ -115,7 +115,7 @@ test('OpenCode and a rate-limit backup receive the intent too', () => {
   t.commit('feat: x\n\nREQ-BODY: keep order.');
   t.cli('review', '--local', '--base', 'HEAD~1');
   const rows = t.briefs();
-  assert.deepEqual(rows.map(r => `${r.stage}:${r.cli}`), ['main:codex', 'main:claude', 'debate:opencode', 'final:claude']);
+  assert.deepEqual(rows.map(r => `${r.stage}:${r.cli}`), ['main:codex', 'main:claude', 'debate:opencode', 'final:codex']);
   for (const { stage, cli, brief } of rows) assert.ok(brief.includes('REQ-BODY') && brief.includes(LABEL), `${stage}:${cli}`);
 });
 

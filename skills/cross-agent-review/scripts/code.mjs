@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  RUN_SCHEMA, MAX_ROUNDS, CODE_REVIEW_LANES, OPTIONAL_CODE_FINAL_LANE, SHA_RE, usage, nowIso, log, printJson, newEventId,
+  RUN_SCHEMA, MAX_ROUNDS, OPTIONAL_CODE_FINAL_LANE, SHA_RE, usage, nowIso, log, printJson, newEventId,
   debateHome, ensureHome, requireWritableHome, readJsonIfExists, createRun, loadRun, updateRun, runDir,
   loadSession, updateSession, loadLedger, updateLedger, auditEvent, validateSeat, sessionIdFor, sessionKey, ownsCandidate, validateSessionId, validateRunId,
   resolveCwdArg, parseDuration, git, gitText, repoIdentity, headSha, emptyTreeSha, resolveCommit, treeOf, parentsOf, branchOf, isAncestor,
@@ -373,13 +373,12 @@ function beginCommand(flags) {
   return 0;
 }
 
-/** The judge of a disagreement between the reviewers. A lane the user resumed with counts as turning it on for this run. */
-const judgeEnabled = (run, config) => Boolean(run.laneOverrides?.final) || codeReviewJudgeEnabled(config);
-function effectiveFinalLane(run, config) {
-  if (!judgeEnabled(run, config)) return null;
-  if (run.laneOverrides?.final) return run.laneOverrides.final;
-  if (run.laneOverrides?.main && run.laneOverrides.main !== 'review-main') return null;
-  return config?.lanes && Object.hasOwn(config.lanes, OPTIONAL_CODE_FINAL_LANE) ? OPTIONAL_CODE_FINAL_LANE : null;
+/** The lane of each stage this run has. A lane the user resumed with adds its stage; a judge needs two reviewers. */
+function stageLanes(run, config) {
+  const { main, debate, final } = run.laneOverrides ?? {};
+  const second = debate || (config.mode === 'single' ? null : 'review-debate');
+  const judge = second && (final || (codeReviewJudgeEnabled(config) ? OPTIONAL_CODE_FINAL_LANE : null));
+  return { main: main || 'review-main', ...(second ? { debate: second } : {}), ...(judge ? { final: judge } : {}) };
 }
 
 // ---------- preflight ----------
@@ -423,19 +422,10 @@ export function codePreflight(home, run, { skipLanes = false } = {}) {
       config = loadLaneConfig(root);
       settings = readSettings(home);
     } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
-    for (const lane of CODE_REVIEW_LANES) {
-      const stage = lane === 'review-main' ? 'main' : 'debate';
-      const chosen = run.laneOverrides?.[stage] || lane;
+    for (const lane of Object.values(stageLanes(run, config))) {
       try {
-        const selected = resolveReviewOverride(root, chosen, { globalOnly: true, config });
-        reviewers.push(selected.reviewer, ...resolveFallbackChain(root, chosen, { config, settings, primaryImplementer: selected.reviewer.implementer }));
-      } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
-    }
-    const finalLane = effectiveFinalLane(run, config);
-    if (finalLane) {
-      try {
-        const selected = resolveReviewOverride(root, finalLane, { globalOnly: true, config });
-        reviewers.push(selected.reviewer, ...resolveFallbackChain(root, finalLane, { config, settings, primaryImplementer: selected.reviewer.implementer }));
+        const selected = resolveReviewOverride(root, lane, { globalOnly: true, config });
+        reviewers.push(selected.reviewer, ...resolveFallbackChain(root, lane, { config, settings, primaryImplementer: selected.reviewer.implementer }));
       } catch (e) { return { ok: false, status: 'lane_config', reason: e.message, warnings }; }
     }
   }
@@ -488,13 +478,7 @@ export function startCodeAttempt(home, runId, { retry = false, resume = null, pi
     const attemptNo = round.attempts.length + 1;
     const config = loadLaneConfig(run.cwd);
     const lanes = config.lanes;
-    const finalLane = effectiveFinalLane(run, config);
-    const stageLanes = [
-      ['main', run.laneOverrides?.main || 'review-main'],
-      ['debate', run.laneOverrides?.debate || 'review-debate'],
-      ...(finalLane ? [['final', finalLane]] : []),
-    ];
-    const reviewers = Object.fromEntries(stageLanes.map(([stage, lane]) => {
+    const reviewers = Object.fromEntries(Object.entries(stageLanes(run, config)).map(([stage, lane]) => {
       const entry = lanes[lane];
       return [stage, { lane, implementer: entry?.implementer ?? null, model: entry?.model ?? entry?.dials?.model ?? null }];
     }));
@@ -605,7 +589,7 @@ export function ingestCodeReview(home, runId, roundNo, attemptNo, backendDir, { 
       if (/reviewer diversity is reduced|^author intent:/i.test(w)) run.warnings.push(`round ${roundNo}: ${w}`);
     }
     const skipped = backendRun?.stages?.debate?.skipped;
-    if (skipped) run.warnings.push(`round ${roundNo}: only one reviewer ran, because the change only touches ${skipped}`);
+    if (typeof skipped === 'string') run.warnings.push(`round ${roundNo}: only one reviewer ran, because the change only touches ${skipped}`);
     run.warnings.push(...nativeWarnings(attempt.agents).map(warning => `round ${roundNo}: ${warning}`));
     attempt.seconds = seconds;
     attempt.backend = { dir: backendDir, exitCode, baseSha: backendRun && backendRun.base ? backendRun.base.sha : null, snapshotCommit: backendRun ? backendRun.snapshotCommit ?? null : null, finishedAt: backendRun ? backendRun.finishedAt ?? null : null };
@@ -659,8 +643,7 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
   let native = null;
   try {
     native = openNative(home, run, attempt, roundNo);
-    const config = loadLaneConfig(run.code.worktreeRoot);
-    const finalLane = effectiveFinalLane(run, config);
+    const lanes = stageLanes(run, loadLaneConfig(run.code.worktreeRoot));
     const kind = roundNo === 1 ? changeKind(changedFiles(run.code.worktreeRoot, run.code.baseSha, round.candidateCommit)) : 'code';
     let plan = null;
     if (run.code.planRunId) {
@@ -672,11 +655,11 @@ export async function runCodeAttempt(home, runId, roundNo, attemptNo) {
       local: true,
       repoDir: run.code.worktreeRoot,
       base: run.code.baseSha,
-      mainLane: run.laneOverrides?.main || 'review-main',
-      debateLane: run.laneOverrides?.debate || 'review-debate',
-      ...(finalLane ? { finalLane } : {}),
+      mainLane: lanes.main,
+      debateLane: lanes.debate,
+      finalLane: lanes.final,
       globalLanesOnly: true,
-      candidate: { judge: judgeEnabled(run, config), singleReviewer: kind === 'code' ? null : kind },
+      candidate: { judge: Boolean(lanes.final), singleReviewer: kind === 'code' ? null : kind },
       outDir: backendDir,
       reuseFrom: reusableAttempts(home, run, round, attemptNo),
       timeout: run.timeout,
@@ -749,6 +732,7 @@ async function reviewCommand(flags) {
       flags.overrides.final = flags.finalLane;
     }
     run.laneOverrides = { ...run.laneOverrides, ...flags.overrides };
+    if (flags.overrides.final && !stageLanes(run, loadLaneConfig(run.code.worktreeRoot)).final) throw usage('--final-lane needs a second reviewer, and one reviewer is configured; add --debate-lane <lane>');
   }
   if (flags.timeout) { if (!parseDuration(flags.timeout)) throw usage('--timeout must be a duration like 30m'); updateRun(home, run.runId, (r) => { r.timeout = flags.timeout; return r; }); }
   requireActive(home, run);
